@@ -22,6 +22,7 @@ declare -a RULES=(
   "libcrux_ml_kem|crates/hux-crypto/src/kem/ml_kem.rs"
   "libcrux_curve25519|crates/hux-crypto/src/kem/x25519.rs"
   "libcrux_sha3|crates/hux-crypto/src/hash/shake.rs"
+  "blake3|crates/hux-crypto/src/hash/blake3_256.rs"
   "fips205|crates/hux-crypto/src/sig/slh_dsa.rs"
   "rand_core_06|crates/hux-crypto/src/sig/slh_dsa.rs"
   # Not a cryptographic vendor, but the same rule for the same reason: one encoder (ADR-0011,

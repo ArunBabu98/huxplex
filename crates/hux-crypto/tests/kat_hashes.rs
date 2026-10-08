@@ -22,8 +22,8 @@
 //! safely once a network exists.
 //!
 //! The ML-DSA-44 and ML-KEM-768 vectors are in `tests/kat/` (`kat_ml_dsa_ml_kem.rs`,
-//! `kat_differential.rs`, and `src/kat_tests.rs` for the pinned-nonce signatures). BLAKE3 arrives
-//! with G2b.
+//! `kat_differential.rs`, and `src/kat_tests.rs` for the pinned-nonce signatures); BLAKE3's, from
+//! the reference implementation, are in `tests/kat_blake3.rs` (G2b).
 
 use hux_crypto::{hash::shake::shake256_32, kem::kem768_derive_session_key};
 

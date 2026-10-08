@@ -13,16 +13,17 @@
 //! that implication is false for most of a chain's lifetime.
 //!
 //! **[`Kem`] landed with the hybrid KEX** (G1 task B5), once there were two implementations —
-//! ML-KEM-768 and X25519 + ML-KEM-768 — for its shape to be drawn from. **`Hasher` is still
-//! deliberately absent**: SHAKE-256 is its only implementation until BLAKE3 arrives at G2b, and a
-//! trait written against one implementation encodes that implementation's shape.
+//! ML-KEM-768 and X25519 + ML-KEM-768 — for its shape to be drawn from. **[`Hasher`] landed with
+//! BLAKE3 at G2b** (task E1), for the same reason: it was deferred until SHAKE-256 had a second
+//! implementation beside it, so the trait did not encode one hash's shape.
 
 use rand::Rng;
 use zeroize::Zeroizing;
 
 use crate::{
     error::CryptoResult,
-    suite::{KemId, SignatureSchemeId, SuiteError},
+    hash::domain::HashDomain,
+    suite::{HashId, KemId, SignatureSchemeId, SuiteError},
 };
 
 /// Each scheme's trait implementation lives beside its primitive, so registering a scheme is
@@ -202,4 +203,60 @@ pub fn encapsulate(kem: &dyn Kem, encapsulation_key: &[u8]) -> CryptoResult<(Vec
     let mut randomness = Zeroizing::new(vec![0u8; kem.sizes().encaps_randomness]);
     rand::rng().fill_bytes(&mut randomness);
     kem.encapsulate_derand(encapsulation_key, &randomness)
+}
+
+/// A 256-bit hash, **always domain-separated**: there is no method that hashes without a
+/// [`HashDomain`], so no consensus hash can be computed in an unnamed domain (G2b decision D1).
+pub trait Hasher {
+    fn id(&self) -> HashId;
+
+    /// The 32-byte digest of `data` in `domain`.
+    fn hash(&self, domain: HashDomain, data: &[u8]) -> [u8; 32];
+}
+
+/// BLAKE3-256 in `derive_key` mode, keyed by the domain string.
+pub struct Blake3_256;
+
+impl Hasher for Blake3_256 {
+    fn id(&self) -> HashId {
+        HashId::Blake3_256
+    }
+
+    fn hash(&self, domain: HashDomain, data: &[u8]) -> [u8; 32] {
+        crate::hash::blake3_256::blake3_256_in_context(domain.as_str(), data)
+    }
+}
+
+/// SHAKE-256 over `u16_be(len(domain)) ‖ domain ‖ data`, squeezed to 32 bytes. The length prefix
+/// makes the domain/data boundary unambiguous. No protocol hash uses it today; it exists so the
+/// trait is drawn over both of ADR-0010's hashes rather than one.
+pub struct Shake256;
+
+impl Hasher for Shake256 {
+    fn id(&self) -> HashId {
+        HashId::Shake256
+    }
+
+    fn hash(&self, domain: HashDomain, data: &[u8]) -> [u8; 32] {
+        let tag = domain.as_str().as_bytes();
+        let len = u16::try_from(tag.len()).expect("registered domains are short");
+        let mut input = Vec::with_capacity(2 + tag.len() + data.len());
+        input.extend_from_slice(&len.to_be_bytes());
+        input.extend_from_slice(tag);
+        input.extend_from_slice(data);
+        crate::hash::shake::shake256_32(&input)
+    }
+}
+
+/// Resolves a hash identifier to its implementation. Total: every registered hash is implemented.
+pub fn hasher(id: HashId) -> &'static dyn Hasher {
+    match id {
+        HashId::Shake256 => &Shake256,
+        HashId::Blake3_256 => &Blake3_256,
+    }
+}
+
+/// The hash for state, commitments and identifiers in suite v1: BLAKE3-256 (ADR-0010).
+pub fn state_hasher() -> &'static dyn Hasher {
+    hasher(HashId::Blake3_256)
 }

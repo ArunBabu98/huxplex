@@ -91,7 +91,7 @@ impl KemId {
 pub enum HashId {
     /// SHAKE-256, FIPS 202. Identity and XOF use (`PeerId`).
     Shake256 = 1,
-    /// BLAKE3, 256-bit. Bulk state and Merkle hashing — **not yet implemented**.
+    /// BLAKE3, 256-bit. Bulk state and Merkle hashing (G2b).
     Blake3_256 = 2,
 }
 

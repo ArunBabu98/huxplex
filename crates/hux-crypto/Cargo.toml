@@ -16,6 +16,7 @@ libcrux-ml-kem.workspace = true
 hkdf.workspace = true
 sha2.workspace = true
 libcrux-sha3.workspace = true
+blake3.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 bip32.workspace = true
