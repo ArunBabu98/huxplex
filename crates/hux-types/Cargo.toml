@@ -15,3 +15,6 @@ hux-crypto.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

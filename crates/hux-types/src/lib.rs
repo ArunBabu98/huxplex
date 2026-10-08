@@ -6,8 +6,9 @@
 //!
 //! Gate **G2a** ([ADR-0022](../../../docs/adr/0022-g2-split-wire-and-consensus-encoding.md))
 //! brings the wire envelopes (`GossipMessage`, `DhtEntry`, in `hux-network`) under the codec.
-//! The consensus types — `Resource`, `Transaction`, `Block`, `Vote` — join this crate at **G2b**,
-//! through the same codec.
+//! The consensus types — `Resource`, `Transaction`, `Block`, `Vote` — are in [`consensus`]
+//! (**G2b**), through the same codec.
 
 pub mod codec;
+pub mod consensus;
 pub mod wire;
