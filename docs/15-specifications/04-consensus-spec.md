@@ -41,23 +41,25 @@ invalid.
 
 ## 3. Messages
 
-```
-Vote {
-    suite:    SuiteId,
-    height:   u64,
-    round:    u32,
-    phase:    enum { PrePrepare, Prepare, Commit },
-    block_id: Hash32,
-    voter:    PeerId,
-    sig:      Signature,   // ML-DSA-44 over (height,round,phase,block_id) with the phase context
-}
+✅ *Frozen 2026-10-08 at G2b* — `crates/hux-types/src/consensus/vote.rs`, golden encodings in
+`crates/hux-types/tests/consensus/`.
 
-QuorumCertificate {
-    height, round, phase, block_id,
-    signers: [PeerId],     // >= 2f+1 distinct
-    sigs:    [Signature],  // matching; aggregation is a future optimization (R: ML-DSA agg)
-}
 ```
+VotePhase         = code: u8   (1 PrePrepare, 2 Prepare, 3 Commit; 0 never)
+Vote              = suite: (role = QuorumCert, version) ‖ height: u64 ‖ round: u32 ‖ phase
+                  ‖ block_id: [u8; 32] ‖ voter: ValidatorId ([u8; 32]) ‖ sig
+                    sig: ML-DSA-44 over every preceding field, under the context of the vote's
+                    OWN phase: huxplex-{network}:block:{preprepare|prepare|commit}:v1
+QuorumCertificate = suite ‖ height ‖ round ‖ phase ‖ block_id
+                  ‖ signers: len ‖ ValidatorId…   // strictly ascending: sorted, no repeats
+                  ‖ sigs: len ‖ sig…              // same length; sigs[i] is signers[i]'s
+```
+
+The phase is both inside the signed bytes and the selector of the context, so a vote relabelled
+to another phase cannot verify. Signers are sorted so a certificate over one set of votes has
+exactly one encoding. `ValidatorId` is opaque at G2b; how it is derived is validator
+registration's (G6) — see the G2b plan, decision D5. Aggregation remains future work: a QC is
+`(2f + 1) × 2,420 B` of signatures until then.
 
 A validator MUST verify, for every received vote: suite supported; signer ∈ validator set;
 signature valid under the correct phase context; `(height, round)` not stale; and the vote does

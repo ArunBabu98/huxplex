@@ -10,8 +10,10 @@
 > encodes through `to_canonical` / `from_canonical`, and nothing else in the workspace names
 > `postcard`.
 >
-> **Status: plan, 2026-10-08 — not started.** Confirm the open decisions (§ *Decisions needed*)
-> before E3.
+> **Status, 2026-10-08: E1–E7 and E9 implemented, green locally** on branch
+> `g2b/consensus-encoding` (not pushed, not yet in CI). **E8 — the fuzz target in CI — is the one
+> task left**, and with it G2b's exit. Decisions D1–D5 accepted the same day; D5's derivation
+> clause is deferred, see § *As built*.
 
 ## Why this gate is load-bearing
 
@@ -67,15 +69,15 @@ These are the G2a rules, restated as acceptance criteria so no type quietly skip
 
 | ID | Task | Acceptance |
 |---|---|---|
-| **E1** | `Hasher` trait and **BLAKE3** in `hux-crypto` (`hash/blake3.rs`), deferred to this gate by G1 decision (2) because BLAKE3 is the second hash. `blake3` added to `check-primitive-encapsulation.sh`. | BLAKE3 official test vectors as a KAT (`tests/kat/`), reproduced by a second implementation; the encapsulation check **fails on an injected `blake3::` call** outside `hash/blake3.rs`; SHAKE-256 also served through `Hasher` with no change to its KATs |
-| **E2** | Scalars: `Hash32`, `ShardId = u16`, `Amount = u128`, `SuiteId` → **`WireSuite`** (see D2) | Unit tests: each round-trips; `Hash32` refuses any length but 32 |
-| **E3** | `Resource`; `ResourceCommitment = H_commit(Codec(Resource))`; `Nullifier = H_null(Codec(Resource) ‖ spender_binding)` | G2-T1/T2 over `Resource`; commitment and nullifier are fixed functions pinned by golden vectors; changing any one field changes both |
-| **E4** | `TxWeight`, `LogicProof`, `TxBody`, `Transaction { body, witnesses }`; `TxId = H_tx(Codec(TxBody))`; witness signing over `Codec(TxBody)` under `huxplex-{network}:tx:v1` | **G2-T3**; a witness verifies under `tx:v1` and under no other context; `|nullifiers| == |consumed|` is **not** checked here (that is the STF, G3) |
-| **E5** | `CausalStamp`, `BlockHeader`, `Block { header, body, qc }`; `BlockId = H_block(Codec(BlockHeader))` | G2-T1/T2 incl. an unsorted and a duplicate-key `vclock`, both refused as `NonCanonical` |
-| **E6** | `VotePhase`, `Vote`, `QuorumCertificate`; vote signatures under the `block:{phase}:v1` context of the vote's own phase | G2-T1/T2; a `Prepare` vote's signature does not verify relabelled as `Commit` (the phase is in the signed bytes **and** selects the context); QC `signers`/`sigs` length mismatch refused at decode |
-| **E7** | Gate tests over **every** type, and golden encodings | G2-T1…T4 below; one golden vector per top-level type, committed, decoded and re-encoded byte for byte |
+| **E1** ✅ | `Hasher` trait and **BLAKE3** in `hux-crypto` (`hash/blake3.rs`), deferred to this gate by G1 decision (2) because BLAKE3 is the second hash. `blake3` added to `check-primitive-encapsulation.sh`. | BLAKE3 official test vectors as a KAT (`tests/kat/`), reproduced by a second implementation; the encapsulation check **fails on an injected `blake3::` call** outside `hash/blake3.rs`; SHAKE-256 also served through `Hasher` with no change to its KATs |
+| **E2** ✅ | Scalars: `Hash32`, `ShardId = u16`, `Amount = u128`, `SuiteId` → **`WireSuite`** (see D2) | Unit tests: each round-trips; `Hash32` refuses any length but 32 |
+| **E3** ✅ | `Resource`; `ResourceCommitment = H_commit(Codec(Resource))`; `Nullifier = H_null(Codec(Resource) ‖ spender_binding)` | G2-T1/T2 over `Resource`; commitment and nullifier are fixed functions pinned by golden vectors; changing any one field changes both |
+| **E4** ✅ | `TxWeight`, `LogicProof`, `TxBody`, `Transaction { body, witnesses }`; `TxId = H_tx(Codec(TxBody))`; witness signing over `Codec(TxBody)` under `huxplex-{network}:tx:v1` | **G2-T3**; a witness verifies under `tx:v1` and under no other context; `|nullifiers| == |consumed|` is **not** checked here (that is the STF, G3) |
+| **E5** ✅ | `CausalStamp`, `BlockHeader`, `Block { header, body, qc }`; `BlockId = H_block(Codec(BlockHeader))` | G2-T1/T2 incl. an unsorted and a duplicate-key `vclock`, both refused as `NonCanonical` |
+| **E6** ✅ | `VotePhase`, `Vote`, `QuorumCertificate`; vote signatures under the `block:{phase}:v1` context of the vote's own phase | G2-T1/T2; a `Prepare` vote's signature does not verify relabelled as `Commit` (the phase is in the signed bytes **and** selects the context); QC `signers`/`sigs` length mismatch refused at decode |
+| **E7** ✅ | Gate tests over **every** type, and golden encodings | G2-T1…T4 below; one golden vector per top-level type, committed, decoded and re-encoded byte for byte |
 | **E8** | `cargo-fuzz` targets — one per `Codec::decode`, wire types included — and a CI job running each for a bounded time | G2 exit: *fuzz target in CI*. The job runs on nightly in its own directory, so the 1.85 pin of the workspace is untouched; a seeded crash input proves the target reaches the decoder |
-| **E9** | Freeze the layouts in the specs | Data-model §3 and consensus §3 rewritten from *shapes* to *layouts*, field by field, with the widths; open question #1 closed |
+| **E9** ✅ | Freeze the layouts in the specs | Data-model §3 and consensus §3 rewritten from *shapes* to *layouts*, field by field, with the widths; open question #1 closed |
 
 ### Sequencing
 
@@ -108,6 +110,32 @@ before a golden vector freezes it.
 | **D3** | `proofs` vs `witnesses`. For signature logic (the v1 default) the proof *is* an ML-DSA signature, so a signature in `proofs` would be inside `TxId` | v1 `LogicProof = { Signature { witness: u16 } \| Program { bytes } }` — a signature proof **references** a witness by index; signatures live only in `witnesses` | Otherwise G2-T3 passes on `witnesses` while `TxId` still covers signatures through `proofs`, and pruning breaks |
 | **D4** | `spender_binding` in `Nullifier` is undefined (HRM spec open question) | G2b takes it as an opaque `Hash32` argument; G3 defines what is bound | The encoding can be frozen without deciding the semantics; the hash input layout cannot change later |
 | **D5** | Whose QC does `Block.qc` carry, and does `voter` / `signers` hold a transport `PeerId`? | `qc` certifies the **parent** (HotStuff-2 shape, ADR-0004); `voter` is a `ValidatorId = SHAKE-256(QuorumCert pk)[..32]`, not the transport `PeerId` | A transport `PeerId` derives from the `Transport` key; votes are signed by the `QuorumCert` key. Using the transport id repeats the DHT role/purpose drift (open item 1) in consensus |
+
+## As built (2026-10-08)
+
+| Task | Commit | Where | Note |
+|---|---|---|---|
+| E1 | `6db55ed` | `hux-crypto/src/hash/{blake3_256,domain}.rs`, `traits::Hasher` | module named `blake3_256` so the encapsulation rule can name the crate exactly; the injected-call check fails as it should. Built `pure` — no C, so nothing for G0-7 to pin. KAT: the BLAKE3 team's vectors (tag 1.8.2), both modes |
+| E2–E7 | `d266df4` | `hux-types/src/consensus/`, `tests/consensus_encoding.rs`, `tests/consensus/` | 20 tests; golden encodings for seven samples plus a pinned commitment, `TxId` and `BlockId` |
+| E9 | this commit | data-model §3, consensus §3 | layouts, not shapes; the table of changes from the old shapes is in data-model §3 |
+
+**Two deviations from this plan's own text**, both recorded rather than silent:
+
+1. **Rule 1 ("one private wire struct per type") is relaxed.** Types derive serde directly, with
+   field adapters (`wire::suite`, `wire::signature(s)`) that encode exactly as the G2a `Wire*`
+   newtypes. A private wire struct remains only where an invariant needs `try_from`
+   (`LogicProof`, `VotePhase`, `QuorumCertificate`). One layout per type either way; half the code.
+2. **D5's derivation is not implemented.** `ValidatorId = SHAKE-256(QuorumCert pk)[..32]` would
+   change a validator's identity every time its hot key rotates — ADR-0014 rotates it every
+   50,000 signatures or 7 days. The `Identity` key (long-lived, SLH-DSA) is the natural root,
+   with registration binding the current `QuorumCert` key to it. Encoding-wise `ValidatorId` is 32
+   opaque bytes either way, so the freeze does not depend on the answer. **Owner: protocol, at
+   G6.**
+
+Checks that live in `Deserialize`, so nesting cannot bypass them: the descriptor's role (a
+relabelled transaction inside a block is refused), tag codes, QC signer order and count, map key
+order (via the re-encode check). Mutation-checked: hashing witnesses into `TxId`, dropping the role
+check, and dropping the signer-order check each fail their test.
 
 ## G2b exit
 
