@@ -26,6 +26,13 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
   invariance of root *and* stored nodes, and golden roots derived from the formula.
 - **`tx_root`** (G3 · S4): `hux_types::consensus::tx_root` and `Block::compute_tx_root`, a Merkle
   tree over the body's `TxId`s with odd-node promotion (no CVE-2012-2459 duplication), pinned.
+- **The state-transition function** (G3 · S5): `hux_state::stf::validate`, a pure validity
+  predicate with ten ordered checks (HRM §2, decisions D7–D10) and a named `InvalidTx` for each;
+  `PendingState`, the overlay a block is applied into; `StateStore` with an in-memory
+  implementation and stale-commit refusal; signature logic (`logic`); `LedgerParams` with the
+  §3.4 weight coefficients and devnet limits; a transaction `builder` that reaches the weight
+  fixed point. **G3-T1** (double spend in all four shapes) and **G3-T3** (conservation under 400
+  adversarial steps) are green locally.
 - **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
   `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
   (ADR-0010 rule 1), including G2b's four.

@@ -10,8 +10,9 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S4 built and verified locally
-> (2026-12-15, see § *As built*); S5–S10 not started. Not yet run in CI.
+> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S5 built and verified locally
+> (2026-12-15, see § *As built*), so **G3-T1 and G3-T3 are green locally**; S6–S10 not started.
+> Not yet run in CI.
 
 ## Why this gate is load-bearing
 
@@ -73,7 +74,7 @@ and they are open to the owner's review in the G3 PR:
 | **S2** ✅ | **Seven hash domains** (`smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`, `state-root`, `spender-binding`, `builtin-logic`), appended to `HashDomain::ALL`; crypto spec table | Domain sweep test: every pair of domains gives different outputs on the same input |
 | **S3** ✅ | **Sparse Merkle set** (D3), `hux-state/src/smt.rs`: insert, remove and contains in O(depth) over a `NodeSource` with a write overlay, plus a naive recursive `reference_root` | Differential: 200 random histories, 12,000 insert/remove steps, agree with the reference after every step; root independent of order; golden roots for ∅, one key, two keys diverging at bit 0 and at bit 255; a rebuilt tree has identical stored nodes |
 | **S4** ✅ | **`tx_root`** (D5) in `hux-types` | Empty, one, two, three (promotion) and many: golden roots; a body differing only in order has a different root; no two lengths collide (`[a,b,c]` vs `[a,b,c,c]`) |
-| **S5** ⬜ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
+| **S5** ✅ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
 | **S6** ⬜ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
 | **S7** ⬜ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ⬜ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
@@ -104,6 +105,20 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S2 | `hux-crypto/src/hash/domain.rs` | Covered by the existing sweep (`kat_blake3.rs`): eleven domains, pairwise distinct digests under both hashers. Crypto spec gained the **hash-domain registry** table, which ADR-0010 rule 1 required and G2b had not added |
 | S3 | `hux-state/src/smt.rs`, `tests/smt.rs` | `SparseMerkleSet` over a `NodeSource`; overlay committed by `take_changes`; every load checked against its parent's digest. `MemoryNodes` is the in-memory source |
 | S4 | `hux-types/src/consensus/block.rs`, `tests/tx_root.rs` | `tx_root(&[TxId])`, `Block::compute_tx_root` |
+| S5 | `hux-state/src/{params,logic,stf,state,builder}.rs`, `store/{mod,memory}.rs`; `tests/{stf,no_double_spend,conservation}.rs` | `validate` is a pure function of `(params, StateView, tx)`, with ten ordered checks and one named `InvalidTx` per check. `StfError` keeps *invalid* apart from *store failed*. `PendingState` is the overlay a block is applied into. `StateStore` with `MemoryStore`. `builder` reaches the D10 weight fixed point |
+
+**Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
+mean something:
+
+1. **Optimistic concurrency in the store.** `StateChanges` carries the roots it was computed
+   against, and `commit` refuses a stale one (`StoreError::Stale`). Without it, G3-T1's
+   "two concurrent submissions" shape would rest on caller discipline: two overlays opened on one
+   state would both commit, and the second would overwrite the first.
+2. **Every witness must be used** (`UnusedWitness`). An unreferenced witness bloats the block and
+   is unaccounted for by any proof.
+3. **`UnsupportedSuite` is unreachable today**: with suite v1 the only version, every role
+   resolves. The test asserts that and counts it, rather than skipping it silently; it becomes
+   reachable when a second version registers a row this build does not implement.
 
 **Verified, not assumed** (2026-12-15, `aarch64-apple-darwin`):
 
@@ -119,6 +134,15 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S3 mutated: collapse without deleting the node | the same 3 **fail**: orphaned nodes are caught, not just wrong roots |
 | S3 mutated: no digest check on load | the integrity test **fails** |
 | S4 mutated: odd node duplicated (Bitcoin's rule) | 3 tests **fail**, including the CVE-2012-2459 case |
+| S5: every `InvalidTx` variant | each produced by its own fault on an otherwise valid, re-weighed and re-signed transaction; an exhaustive `match` makes an untested new variant a compile error |
+| **G3-T1**, four shapes | within a transaction, within a block (both orders), across blocks (and a replay), concurrent submissions (stale commit, then a plain double spend): **green** |
+| **G3-T3**, 400 adversarial steps | 211 honest transfers accepted; 189 forgeries refused (168 unbalanced, 21 overflow); supply per label constant and roots equal to the reference after every step: **green** |
+| Weight fixed point | 1–12 outputs, crossing the 2→3-byte varint boundary at 16,384 B: sealed = computed every time |
+| S5 mutated: balance summed across labels / burns allowed / wrapping sums | G3-T3 **fails** each time |
+| S5 mutated: overlay ignored by lookups | the intra-block G3-T1 case **fails** |
+| S5 mutated: no stale check in commit | the concurrent G3-T1 case **fails** |
+| S5 mutated: signatures not verified / spent nullifier not checked | the per-variant test **fails** |
+| Workspace tests | **327 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14 |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).
