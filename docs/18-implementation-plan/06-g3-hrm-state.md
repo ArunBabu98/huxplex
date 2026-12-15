@@ -10,9 +10,9 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S6 built and verified locally
-> (2026-12-15, see § *As built*), so **G3-T1, G3-T2 and G3-T3 are green locally**, and the
-> ledger replays from genesis to a pinned root. S7–S10 not started. Not yet run in CI.
+> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S7 built and verified locally
+> (2026-12-15, see § *As built*), so **G3-T1, G3-T2, G3-T3 and G3-T5 are green locally**, and
+> the ledger replays from genesis to a pinned root. S8–S10 not started. Not yet run in CI.
 
 ## Why this gate is load-bearing
 
@@ -37,7 +37,7 @@ crates/hux-state/                           # NEW — layering: hux-state → hu
 ├── src/logic.rs                            # signature logic, the v1 builtin               (S5)
 ├── src/stf.rs                              # validate / apply one transaction              (S5)
 ├── src/ledger.rs                           # blocks, genesis, roots                        (S6)
-├── src/store/{mod,memory,redb}.rs          # StateStore: in-memory and redb                (S7)
+├── src/store/{mod,memory,redb,audit}.rs    # StateStore: in-memory and redb; the audit     (S7)
 └── src/snapshot.rs                         # export / restore; witness pruning             (S8)
 crates/hux-state/tests/                     # G3-T1…T5, replay from genesis                 (S9)
 ```
@@ -76,7 +76,7 @@ and they are open to the owner's review in the G3 PR:
 | **S4** ✅ | **`tx_root`** (D5) in `hux-types` | Empty, one, two, three (promotion) and many: golden roots; a body differing only in order has a different root; no two lengths collide (`[a,b,c]` vs `[a,b,c,c]`) |
 | **S5** ✅ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
 | **S6** ✅ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
-| **S7** ⬜ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
+| **S7** ✅ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ⬜ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
 | **S9** ⬜ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
 | **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
@@ -107,6 +107,7 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S4 | `hux-types/src/consensus/block.rs`, `tests/tx_root.rs` | `tx_root(&[TxId])`, `Block::compute_tx_root` |
 | S5 | `hux-state/src/{params,logic,stf,state,builder}.rs`, `store/{mod,memory}.rs`; `tests/{stf,no_double_spend,conservation}.rs` | `validate` is a pure function of `(params, StateView, tx)`, with ten ordered checks and one named `InvalidTx` per check. `StfError` keeps *invalid* apart from *store failed*. `PendingState` is the overlay a block is applied into. `StateStore` with `MemoryStore`. `builder` reaches the D10 weight fixed point |
 | S6 | `hux-state/src/ledger.rs`, `store/mod.rs` (`check_extends`), `smt.rs` (`take_diff`); `tests/ledger.rs` | `Ledger<S: StateStore>`: `genesis` / `init_genesis` from a `GenesisConfig`, `check_block` (evaluate without committing), `apply_block`, `propose`. Six header checks (suite, height, parent, shard, QC for the parent, causal non-regression), then `tx_root`, block weight limits from **computed** weights, every transaction in order, `state_root`. Fourteen named `InvalidBlock` variants. The store keeps every block by height and the tip |
+| S7 | `hux-state/src/store/{redb,audit}.rs`, `smt.rs` (`walk`); `tests/{redb,crash}.rs` | `RedbStore`: one redb write transaction per block, `Durability::Immediate` with two-phase commit; refusals before the transaction opens. Format version 1 documented in the module, with its tables public. `audit()` checks any store against itself. `StateStore` gained three `scan_` methods |
 
 **Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
 mean something:
@@ -137,6 +138,27 @@ something:
    root, and it failed on raw changes before this.
 3. **QC checks stop at linkage** (D11). A block's QC must name the parent's id and height.
    Signatures and quorum are G6's: the ledger has no validator set to check them against.
+
+**Four things S7 added beyond the plan's wording:**
+
+1. **A full audit, for any store.** G3-T5's check ("the stored tip's `state_root` equals the root
+   recomputed from the stored sets") needs a reader that trusts nothing. `audit()` walks both
+   trees from their stored roots, loading every node against its parent's digest. It requires
+   the trees to be canonical, with every leaf on its key's path. It finds exactly the stored rows
+   and exactly the stored nodes (no orphan, nothing missing), and the tip carrying the stored
+   roots. It is O(state): for startup after an unclean shutdown, tests and snapshots, never the
+   block path. Every S5/S6 test now audits its store too.
+2. **Enumeration on the trait** (`scan_resources`, `scan_spent`, `scan_nodes`). The audit needs
+   it, and S8's snapshot export will.
+3. **Atomic creation, found by G3-T5.** The first crash runs failed: a child killed while redb was
+   initializing a brand-new file left a file no later open would accept ("I/O error: invalid
+   data"). Consensus state was never at risk, since there was none yet, but a node killed
+   during its first start could not start again. A new store is now initialized under a staging
+   name, committed, renamed into place and the directory synced. The path holds either no file
+   or a whole store. Mutation MA (creation in place) brings the failure back.
+4. **Two-phase commit.** redb documents an attack in which a process that controls flush order
+   and can crash the writer makes a single-phase commit apply partially. Two-phase commit closes
+   it for one more fsync per block.
 
 **Verified, not assumed** (2026-12-15, `aarch64-apple-darwin`):
 
@@ -170,6 +192,14 @@ something:
 | S6 mutated: `base_tip` ignored / store skips `check_extends` | the store-checks test **fails** |
 | S6 mutated: `state_root` ignores the NullifierSet | the pinned replay **fails** |
 | Workspace tests | **336 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok |
+| S7 conformance | the fixture chain replayed onto redb holds, after every block, exactly what the in-memory store holds: roots, tip, blocks, every resource, nullifier and tree node, and the same audit |
+| S7 reopen and refusals | reopening gives back every row and the chain continues; a stale or inconsistent commit leaves the **file** unchanged, checked after reopening; a second handle is refused |
+| S7 damage | nine kinds of damage, each caught by the audit for its own reason (missing or extra row, a resource under another commitment, a forgotten nullifier, an orphan, a missing or altered node, the state a block ahead of its tip, a block above the tip). A foreign format and torn roots are refused on open. An undamaged copy passes |
+| **G3-T5**, 24 `SIGKILL`s a run, **15 runs** (360 kills) | every reopen opens, passes the audit, has a tip that is the chain's block, keeps every acknowledged commit, and lets at most the one in-flight commit through unacknowledged (0–3 times a run): **green** |
+| S7 mutated: creation in place / one block over two transactions / commits not durable | G3-T5 **fails** (unopenable file; audit: digest mismatch; an acknowledged commit lost) |
+| S7 mutated: cached tip not moved / consumed resources not deleted | the refusal and conformance tests **fail** |
+| S7 mutated: audit ignores orphans / row–tree mismatch / the tip; walk allows non-canonical nodes / off-path leaves; lax position decoding | the damage, walk or unit tests **fail** each time |
+| Workspace tests | **348 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok (redb: MIT OR Apache-2.0, no dependencies) |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).

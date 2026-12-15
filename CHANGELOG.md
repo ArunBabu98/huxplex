@@ -41,6 +41,13 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
   that does not fit the state it carries. State changes are an exact diff, so **G3-T2**
   (24 random orders, one commit) is green locally, and a five-block chain replays from genesis
   to a pinned `state_root` and tip.
+- **The ledger on disk** (G3 · S7): `hux_state::store::redb::RedbStore`, redb 2.6 behind
+  `StateStore`. Each block commits in one write transaction, durable before `commit` returns,
+  with two-phase commit, and a new store is created atomically. The on-disk format (version 1)
+  is documented in the module. `hux_state::store::audit()` checks any store against itself:
+  both trees walked and digest-checked from their roots, no orphan or missing row, and the tip
+  carrying the stored roots. **G3-T5** (crash consistency: SIGKILL at random points, 360 kills
+  over 15 runs) is green locally.
 - **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
   `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
   (ADR-0010 rule 1), including G2b's four.
