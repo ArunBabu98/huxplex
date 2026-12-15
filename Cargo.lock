@@ -1470,6 +1470,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hux-state"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hux-crypto",
+ "hux-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "hux-types"
 version = "0.1.0"
 dependencies = [

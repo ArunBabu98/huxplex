@@ -1,0 +1,19 @@
+[package]
+name = "hux-state"
+description = "Huxplex — the HRM ledger (gate G3): sparse Merkle state, the state-transition function, persistence."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hux-crypto.workspace = true
+hux-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
