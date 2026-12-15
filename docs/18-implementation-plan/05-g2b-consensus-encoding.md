@@ -10,11 +10,13 @@
 > encodes through `to_canonical` / `from_canonical`, and nothing else in the workspace names
 > `postcard`.
 >
-> **Status, 2026-12-15: E1–E9 all implemented, green locally** on branch
-> `g2b/consensus-encoding`. E8 landed last: eight libFuzzer targets, a canary that proves each
-> reaches its own decoder, and a CI `fuzz` job. **What remains is the gate's own rule: G2b closes
-> when it is green in CI** on the three-architecture matrix. Decisions D1–D5 accepted 2026-10-08;
-> D5's derivation clause is deferred, see § *As built*.
+> **Status: 🟢 CLOSED 2026-12-15 in CI**, run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559) on PR
+> [#27](https://github.com/ArunBabu98/huxplex/pull/27) at `b42115a`, on rustc 1.88.0. Every job
+> passed. The test legs ran on `uname -m` = `x86_64`, `aarch64` and `arm64`, each **300 passed · 0
+> failed · 59 ignored** (297 + 3 doctests), and the first `fuzz` job ran 2.0–12.2 million inputs
+> per decoder with no finding. E1–E9 all done; decisions D1–D5 accepted 2026-10-08, with D5's
+> derivation clause deferred (see § *As built*). The PR is green but **not merged**: it is
+> stacked on #28 and #24, and merging is the owner's call.
 
 ## Why this gate is load-bearing
 
@@ -189,9 +191,12 @@ check, and dropping the signer-order check each fail their test.
   through the one `Codec`, with golden vectors.
 - [x] BLAKE3 behind `Hasher`, KAT-pinned, confined by the encapsulation check.
 - [x] G2-T1…T4 green over every consensus type; **G2-T3 proven**, both halves.
-- [x] A fuzz target in CI (G2 exit criterion, shared with G2a's decoders): the `fuzz` job, built
-  and verified locally (E8). It has **not yet executed on a runner**.
+- [x] A fuzz target in CI (G2 exit criterion, shared with G2a's decoders): the `fuzz` job (E8),
+  green in run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559). The canary passed and 60 s per decoder found nothing.
 - [x] Data-model §3 and consensus §3 state layouts, not shapes.
-- [ ] **Green in CI on the three-architecture matrix** (standing rule #1), including the first
-  run of the `fuzz` job. CI fires on a pull request, so this needs the branch pushed and a PR
-  opened.
+- [x] **Green in CI on the three-architecture matrix** (standing rule #1): run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559),
+  `x86_64` / `aarch64` / `arm64`, 300 · 0 · 59 on each. An earlier run on the pre-rebase commit
+  (`d7a0d50`, run 49507523740) was green too, except `cargo-deny`, which failed on advisories
+  that predate G2b. [#28 / ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md) fixed those.
+
+**G2b is closed. G3 (HRM state) is unblocked.**

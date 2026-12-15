@@ -20,29 +20,42 @@ elaborates it into a checklist.
 
 A v1 release is "done" when **all** of these are true and tested:
 
-> **Progress against this list, audited 2026-09-23: 3 of 21 boxes.** The three checked are the
-> ML-DSA-44, ML-KEM-768 and BIP32 primitives; everything else is unbuilt. Evidence and the full
-> remaining path: [`../20-completion/`](../20-completion/).
+> **Progress against this list, re-audited 2026-12-15: 7 of 21 boxes**, each green in CI on the
+> three-architecture matrix: the cryptography and encoding section in full, and the transport.
+> Two more are **partly** built, with their encoding prerequisite done (see the notes on pruning
+> and `TxWeight`). Everything else, meaning the ledger, execution, consensus, devnet, economy and
+> operability, is unbuilt. (The 2026-09-23 audit counted 3, the three primitives.) Evidence:
+> [`../20-completion/`](../20-completion/).
+>
+> The count is of boxes, not effort. The remaining boxes are G3, G4, G6 and G7, the largest and
+> riskiest gates, so 7 of 21 overstates how far through v1 the work is.
 
 ### Cryptography & encoding (mostly 🟢 today)
 - [x] ML-DSA-44 sign/verify with context strings (exists)
 - [x] ML-KEM-768 + HKDF session derivation (exists)
 - [x] BIP32 → ML-DSA seed derivation (exists)
-- [ ] Byte-exact KAT fixtures committed (crypto spec §7 task R-CRYPTO-KAT)
-- [ ] Canonical `Codec` (postcard) + canonical-decode for all consensus types ([ADR-0011](../adr/0011-canonical-serialization.md))
-- [ ] Hash domains wired per [ADR-0010](../adr/0010-hash-function-domains.md)
+- [x] Byte-exact KAT fixtures committed (crypto spec §7 task R-CRYPTO-KAT): G1 · C10, CI 2026-10-08
+- [x] Canonical `Codec` (postcard) + canonical-decode for all consensus types
+      ([ADR-0011](../adr/0011-canonical-serialization.md)): G2a 2026-10-08, G2b 2026-12-15, every
+      decoder fuzzed
+- [x] Hash domains wired per [ADR-0010](../adr/0010-hash-function-domains.md): SHAKE-256 (G1),
+      BLAKE3-256 in `derive_key` mode per role (G2b · E1)
 
 ### Ledger & execution
-- [ ] HRM single-shard state: CommitmentSet + NullifierSet with JMT `state_root` ([03](03-hrm-state-transition.md))
+- [ ] HRM single-shard state: CommitmentSet + NullifierSet with JMT `state_root`
+      ([03](03-hrm-state-transition.md))
 - [ ] Transaction STF with signature-logic (eUTXO subset); HuxVM program-logic MAY be stubbed
-- [ ] Post-finality signature pruning (witnesses excluded from `TxId`)
-- [ ] Multi-dimensional `TxWeight` accounting
+- [ ] Post-finality signature pruning (witnesses excluded from `TxId`). *Partial:* witness exclusion
+      is proven (G2-T3, G2b); pruning itself is G3 (G3-T4)
+- [ ] Multi-dimensional `TxWeight` accounting. *Partial:* the `TxWeight` type and its encoding are
+      frozen (G2b); the accounting is G3
 
 ### Consensus & networking
 - [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md))
 - [ ] Anti-double-sign signer guard + slashing for double-sign and causal regression
 - [ ] Round-robin / classical-randomness leader (LB-VRF deferred)
-- [ ] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT ([05](05-network-wire-protocol.md))
+- [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
+      ([05](05-network-wire-protocol.md)): G5, CI 2026-10-08
 - [ ] 3–5 nodes produce and finalize blocks on a local devnet
 
 ### Economy (minimal, on-chain but simple)

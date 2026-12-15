@@ -51,7 +51,7 @@ finished.
 | **Algorithm agility registry** | 🟢 implemented (G1 C1–C5) | ✅ yes — `cargo test -p hux-crypto --test suite_registry` |
 | **SLH-DSA-128s** | 🟢 implemented (G1 C7–C8) | ✅ yes — `cargo test -p hux-crypto --test kat_slh_dsa --test slh_dsa_differential` |
 | **QUIC transport, TLS with ML-DSA certs, live DHT, GossipSub** | 🟢 implemented (G5) | ✅ yes — `cargo test -p hux-network --test transport --test network` |
-| **Canonical encoding of the consensus types**, fuzzed | 🟢 built (G2b), CI pending | ✅ yes — `cargo test -p hux-types`; fuzzing: [below](#fuzzing-the-decoders) |
+| **Canonical encoding of the consensus types**, fuzzed | 🟢 implemented (G2b, closed 2026-12-15) | ✅ yes — `cargo test -p hux-types`; fuzzing: [below](#fuzzing-the-decoders) |
 | Consensus protocol, state, VM, tokens, agents | 🟡 later gates | ❌ not yet |
 
 **Layer 0 is complete only when G0, G1, G2a and G5 all close.** The build order and the tests that

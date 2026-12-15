@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G2b — consensus encoding, built (green locally, awaiting CI)
+### G2b — consensus encoding, closed in CI 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559))
 Plan: [`docs/18-implementation-plan/05-g2b-consensus-encoding.md`](docs/18-implementation-plan/05-g2b-consensus-encoding.md).
 
 #### Added
