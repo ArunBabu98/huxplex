@@ -34,6 +34,7 @@ Every PR must pass all stages. Merges to default are gated.
 | Concurrency | `loom` (targeted) | block on touched code |
 | Crypto KATs | FIPS 203/204/205 vectors | block (crypto crates) |
 | Fuzz smoke | `cargo-fuzz`: a canary proves each target reaches its decoder, then 60 s per decoder ([`fuzz/`](../../fuzz/README.md), job `fuzz`) | block, built at G2b · E8 |
+| G3 gate suite | [`scripts/g3-gate.sh`](../../scripts/g3-gate.sh): G3-T1 to G3-T5 and replay-to-a-pinned-root, each by name on every architecture of the matrix, with the count of tests each must run checked against the source; the crash test (G3-T5) five more times per runner | block, built at G3 · S9 |
 | Determinism | differential cross-run/cross-impl state-root check | block |
 | Dependency audit | `cargo-audit` (CVEs), `cargo-deny` (licenses/bans), `cargo-vet` (trust) | block |
 | No dep cycles | custom/`cargo-deny` | block |

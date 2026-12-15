@@ -12,8 +12,9 @@
 >
 > **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S8 built and verified locally
 > (2026-12-16, see § *As built*), so **all five gate tests, G3-T1 to G3-T5, are green locally**.
-> The ledger replays from genesis to a pinned root, and a snapshot restores. S9 (the gate suite
-> in CI) and S10 (specs) remain. Not yet run in CI.
+> The ledger replays from genesis to a pinned root, and a snapshot restores. S9's gate suite
+> (`scripts/g3-gate.sh`, a CI step on the matrix) is built and green locally, **awaiting its first
+> CI run**; S10 (specs) remains.
 
 ## Why this gate is load-bearing
 
@@ -40,7 +41,7 @@ crates/hux-state/                           # NEW — layering: hux-state → hu
 ├── src/ledger.rs                           # blocks, genesis, roots                        (S6)
 ├── src/store/{mod,memory,redb,audit}.rs    # StateStore: in-memory and redb; the audit     (S7)
 └── src/snapshot.rs                         # export / restore (D13); pruning is in `store`  (S8)
-crates/hux-state/tests/                     # G3-T1…T5, replay from genesis                 (S9)
+crates/hux-state/tests/                     # G3-T1…T5, replay; run by scripts/g3-gate.sh   (S9)
 ```
 
 ## Decisions
@@ -81,7 +82,7 @@ and they are open to the owner's review in the G3 PR. D12 and D13 were added wit
 | **S6** ✅ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
 | **S7** ✅ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ✅ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
-| **S9** ⬜ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
+| **S9** 🟦 | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
 | **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
 
 ### Sequencing
@@ -111,6 +112,7 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S5 | `hux-state/src/{params,logic,stf,state,builder}.rs`, `store/{mod,memory}.rs`; `tests/{stf,no_double_spend,conservation}.rs` | `validate` is a pure function of `(params, StateView, tx)`, with ten ordered checks and one named `InvalidTx` per check. `StfError` keeps *invalid* apart from *store failed*. `PendingState` is the overlay a block is applied into. `StateStore` with `MemoryStore`. `builder` reaches the D10 weight fixed point |
 | S6 | `hux-state/src/ledger.rs`, `store/mod.rs` (`check_extends`), `smt.rs` (`take_diff`); `tests/ledger.rs` | `Ledger<S: StateStore>`: `genesis` / `init_genesis` from a `GenesisConfig`, `check_block` (evaluate without committing), `apply_block`, `propose`. Six header checks (suite, height, parent, shard, QC for the parent, causal non-regression), then `tx_root`, block weight limits from **computed** weights, every transaction in order, `state_root`. Fourteen named `InvalidBlock` variants. The store keeps every block by height and the tip |
 | S8 | `hux-state/src/snapshot.rs`, `store/{mod,memory,redb}.rs`, `ledger.rs`; `tests/snapshot.rs`, `tests/vectors/snapshot_v1.hex`; `fuzz/fuzz_targets/decode_snapshot.rs` | `StateStore` gained `prune_witnesses`, `pruned_through` and `restore`; `Ledger::prune_witnesses(finalized)` and `Ledger::snapshot()`. `Snapshot` (`Codec`, ≤ 256 MiB): `new`, `export` (self-checked against the reference root), `restore(store, trusted)`. The redb format gains `meta["pruned_through"]` |
+| S9 | `scripts/g3-gate.sh`; `.github/workflows/ci.yml` (matrix job, step "G3 gate suite"); `docs/10-development/ci-cd.md` | Each gate by name: G3-T1 (4 tests), T2 (1), T3 (1), T4 (4), T5 (1, repeated), and replay to a pinned root (2). The count each filter must run is checked against the run and against the `fn g3_tN_` definitions, both ways, so a renamed or added gate test cannot go unrun. In CI, G3-T5 runs five more times per runner. **Accepted only when green on the matrix** |
 | S7 | `hux-state/src/store/{redb,audit}.rs`, `smt.rs` (`walk`); `tests/{redb,crash}.rs` | `RedbStore`: one redb write transaction per block, `Durability::Immediate` with two-phase commit; refusals before the transaction opens. Format version 1 documented in the module, with its tables public. `audit()` checks any store against itself. `StateStore` gained three `scan_` methods |
 
 **Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
@@ -232,6 +234,9 @@ something:
 | S8 mutated: order or version unchecked / export trusts the store | the encoding or export test **fails** |
 | S8 mutated: redb mark not persisted / redb restore drops the tip / a prune over two transactions | the on-disk pruning test, the restore-reopen test, and G3-T5 **fail** |
 | Workspace tests | **358 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok |
+| S9 `g3-gate.sh 3`, locally | all six rows ok (13 tests, G3-T5 3×) in 66 s |
+| S9 mutated: an extra `g3_t4_` test not in the table / a row requiring more tests than its filter runs / a failing gate test | the script **fails** each time, naming the row |
+| **S9 in CI** | ⏳ awaiting the G3 PR's run on the three-architecture matrix |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).
