@@ -10,11 +10,12 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S8 built and verified locally
-> (2026-12-16, see § *As built*), so **all five gate tests, G3-T1 to G3-T5, are green locally**.
-> The ledger replays from genesis to a pinned root, and a snapshot restores. S9's gate suite
-> (`scripts/g3-gate.sh`, a CI step on the matrix) is built and green locally, **awaiting its first
-> CI run**; S10 (specs) remains.
+> **Status: 🟦 in progress** on branch `g3/hrm-state`, PR
+> [#30](https://github.com/ArunBabu98/huxplex/pull/30). S1–S9 are done. **All five gate tests,
+> G3-T1 to G3-T5, are green in CI** on the three-architecture matrix: run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) at
+> `2090586`, rustc 1.88.0, every job passed. The test legs ran on `uname -m` = `x86_64`,
+> `aarch64` and `arm64`, each **358 passed · 0 failed · 59 ignored** (355 + 3 doctests). The
+> ledger replays from genesis to a pinned root, and a snapshot restores. S10 (specs) remains.
 
 ## Why this gate is load-bearing
 
@@ -82,7 +83,7 @@ and they are open to the owner's review in the G3 PR. D12 and D13 were added wit
 | **S6** ✅ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
 | **S7** ✅ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ✅ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
-| **S9** 🟦 | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
+| **S9** ✅ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
 | **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
 
 ### Sequencing
@@ -236,7 +237,9 @@ something:
 | Workspace tests | **358 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok |
 | S9 `g3-gate.sh 3`, locally | all six rows ok (13 tests, G3-T5 3×) in 66 s |
 | S9 mutated: an extra `g3_t4_` test not in the table / a row requiring more tests than its filter runs / a failing gate test | the script **fails** each time, naming the row |
-| **S9 in CI** | ⏳ awaiting the G3 PR's run on the three-architecture matrix |
+| **S9 in CI**, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) at `2090586` | every job green: three test legs (`x86_64`, `aarch64`, `arm64`), each 358 · 0 · 59 with the gate suite OK; clippy, rustfmt, doc build, static gates, the reproducible build, and `cargo-deny` (Security run 49619968643) |
+| G3-T5 in CI, 6 runs per leg (once in the test step, 5× in the gate suite) | 18 runs, 432 `SIGKILL`s, every reopen consistent. The 15 gate-suite runs print their statistics: 7–10 kills a run before the first commit, 20–24 before the chain's end, and the commit in flight surviving unacknowledged 0 times on both Linux legs and 0–2 times on macOS, never more than the one in flight |
+| Fuzz in CI | 9 targets, 60 s each: 1.6–8.6 million inputs per decoder, `decode_snapshot` 2,480,615; no crash, hang or non-canonical decode |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).

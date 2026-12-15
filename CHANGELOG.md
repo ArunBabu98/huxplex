@@ -59,6 +59,8 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
 - **The G3 gate suite** (G3 · S9): `scripts/g3-gate.sh` runs G3-T1 to G3-T5 and
   replay-to-a-pinned-root by name, refusing a gate test that silently stopped running. It is a
   CI step on every architecture of the matrix, where the crash test runs five more times.
+  **Green in CI** (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402), `x86_64` / `aarch64` / `arm64`, 358 · 0 · 59 each): all five gate
+  tests, and 432 crash-test kills, every reopen consistent.
 - **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
   `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
   (ADR-0010 rule 1), including G2b's four.
