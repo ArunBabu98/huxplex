@@ -47,7 +47,7 @@ Legend: `[area]` `prio` — title. Items marked **🔴** are critical-path / cat
 - `[network] high` — Peer scoring; bound unauthenticated gossip (PQ-verify flood defense, T8).
 
 ### EPIC: Single-node ledger + execution `area:state` `area:vm` `phase:1`
-- `[state] critical` — HRM over RocksDB + Jellyfish Merkle Tree; nullifier set + filter.
+- `[state] critical` — HRM over redb + an owned sparse Merkle set ([ADR-0024](../adr/0024-g3-ledger-foundations.md)); nullifier set + filter. In progress: [G3 plan](../18-implementation-plan/06-g3-hrm-state.md).
 - `[state] high` — SegWit-style witness separation + post-finality pruning.
 - `[vm] high` — HuxVM resource-logic execution; scalar gas; record weight vector as data.
 

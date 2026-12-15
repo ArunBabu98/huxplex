@@ -60,7 +60,7 @@ Everything below is **vision-only** and is the subject of this blueprint:
 - **Consensus**: Q-BFT, LB-VRF leader election, PQ-SSLE, epoch rotation, vector-clock causal ordering.
 - **Execution**: HuxVM deterministic WASM, gas schedule, TCHAO parallel scheduler.
 - **Networking**: actual libp2p/QUIC transport, PQ-TLS handshake, swarm, peer scoring.
-- **Storage**: RocksDB-backed state, signature pruning after finality, snapshots.
+- **Storage**: redb-backed state behind a `StateStore` trait ([ADR-0024](adr/0024-g3-ledger-foundations.md); RocksDB stays a later option), signature pruning after finality, snapshots.
 - **Economy**: HUX/SVRGN/SNTNC tokens, staking, slashing, fee market, treasury.
 - **AI economy**: Work Visa credentials, intents/solvers, zk-STARK task proofs, agent reputation, Agentic DAOs.
 - **Connectors**: HCP/1 external-system adapters, authorization envelopes, connector sessions, typed evidence.
@@ -112,7 +112,7 @@ resource state model sharded via **S-EUTXO**; a **HotStuff-derived, DAG-mempool,
 PQ-authenticated BFT** (Narwhal/Bullshark-style mempool + Jolteon/HotStuff-2 commit) rather
 than naive PBFT; **HuxVM** deterministic WASM execution with a **TCHAO** optimistic-parallel
 scheduler; **libp2p/QUIC** transport with a **hybrid (X25519 + ML-KEM-768)** handshake and
-ML-DSA-44 authentication; **RocksDB** + Jellyfish Merkle state with **post-finality
+ML-DSA-44 authentication; **redb** + a Jellyfish-shaped sparse Merkle state ([ADR-0024](adr/0024-g3-ledger-foundations.md)) with **post-finality
 signature pruning**; a **triple-token** economy (HUX utility / SVRGN human-sovereignty /
 SNTNC agent-merit) with a burn-based fee market; **`did:huxplex`** identities and **Work
 Visa** capability credentials for agents; and **four-phase Hive-Mind governance** with a

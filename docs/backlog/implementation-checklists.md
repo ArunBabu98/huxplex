@@ -26,7 +26,7 @@ corresponding [backlog](README.md) epics. ✅ = done in current code; ⬜ = to b
 - ⬜ Resource / Transaction / Block / nullifier types (canonical serialization)
 - ⬜ Kind-balance invariant enforced; logic-script hook
 - ⬜ Nullifier set (Merkleized) + in-memory filter; double-spend prevention
-- ⬜ RocksDB-backed `StateStore` trait; Jellyfish Merkle Tree
+- ⬜ `StateStore` trait over redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md), not RocksDB); 🟦 sparse Merkle set (G3 · S3 built)
 - ⬜ Witness/signature separation + post-finality pruning
 - ⬜ State-sync snapshots (signed); shard-ready layout (nonce → shard fn)
 - ⬜ proptest: conservation, nullifier uniqueness, serialization round-trip

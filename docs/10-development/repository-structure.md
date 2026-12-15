@@ -49,7 +49,7 @@ huxplex/
 │   │   ├── sig/ kem/ hash/ vrf/    # trait + impls (ML-DSA, ML-KEM, SLH-DSA, LB-VRF…)
 │   │   └── hd/                     # BIP32→ML-DSA derivation
 │   ├── hux-types/                  # core domain types: Resource, Tx, Block, Hash, ids
-│   ├── hux-state/                  # HRM state, JMT, nullifiers, StateStore trait (RocksDB)
+│   ├── hux-state/                  # HRM state, sparse Merkle sets, nullifiers, StateStore (redb; ADR-0024)
 │   ├── hux-vm/                     # HuxVM (Vm trait: wasmi→wasmtime), gas, host fns
 │   ├── hux-scheduler/              # TCHAO / Block-STM parallel execution
 │   ├── hux-consensus/              # Q-BFT, DAG mempool, leader election, slashing
