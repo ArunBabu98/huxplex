@@ -10,9 +10,10 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S7 built and verified locally
-> (2026-12-15, see § *As built*), so **G3-T1, G3-T2, G3-T3 and G3-T5 are green locally**, and
-> the ledger replays from genesis to a pinned root. S8–S10 not started. Not yet run in CI.
+> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S8 built and verified locally
+> (2026-12-16, see § *As built*), so **all five gate tests, G3-T1 to G3-T5, are green locally**.
+> The ledger replays from genesis to a pinned root, and a snapshot restores. S9 (the gate suite
+> in CI) and S10 (specs) remain. Not yet run in CI.
 
 ## Why this gate is load-bearing
 
@@ -38,7 +39,7 @@ crates/hux-state/                           # NEW — layering: hux-state → hu
 ├── src/stf.rs                              # validate / apply one transaction              (S5)
 ├── src/ledger.rs                           # blocks, genesis, roots                        (S6)
 ├── src/store/{mod,memory,redb,audit}.rs    # StateStore: in-memory and redb; the audit     (S7)
-└── src/snapshot.rs                         # export / restore; witness pruning             (S8)
+└── src/snapshot.rs                         # export / restore (D13); pruning is in `store`  (S8)
 crates/hux-state/tests/                     # G3-T1…T5, replay from genesis                 (S9)
 ```
 
@@ -53,8 +54,8 @@ crates/hux-state/tests/                     # G3-T1…T5, replay from genesis   
 | **D3** | An owned sparse Merkle set: `EMPTY = 0³²`, a one-key subtree collapses to `H(smt:leaf, k)`, otherwise `H(smt:node, left ‖ right)` |
 | **D4** | Signature logic is the builtin `SIGNATURE_LOGIC_V1`, owner key in `data`; `spender_binding = H(spender-binding, network)`; genesis-only supply, exact per-label balance |
 
-**D5–D10 follow from D1–D4 and the frozen layouts.** They are recorded here so each is made once,
-and they are open to the owner's review in the G3 PR:
+**D5–D13 follow from D1–D4 and the frozen layouts.** They are recorded here so each is made once,
+and they are open to the owner's review in the G3 PR. D12 and D13 were added with S8:
 
 | # | Question | Decision | Why |
 |---|---|---|---|
@@ -65,6 +66,8 @@ and they are open to the owner's review in the G3 PR:
 | **D9** | Program logic before G4? | `LogicProof::Program` is refused with a named error (`ProgramLogicUnavailable`), not treated as satisfied | "MAY be stubbed" (v1 scope) means stubbed **closed**. A stub that accepts is a spend-anything bug waiting for G4 to forget it |
 | **D10** | How is `TxWeight` accounted? | The declared `body.weight` must **equal** the computed one: `bytes = len(Codec(Transaction))`, `inputs = |consumed|`, `outputs = |created|`, `wasm_gas = 0`, `causal_complexity = 0`. Per-transaction and per-block caps on each dimension and on the scalar weight are `LedgerParams`, with the coefficients from data-model §3.4 | Exact, so the recorded weight vector is honest research data (transaction-model *MVP*). `wasm_gas` is G4's. `causal_complexity` is 0 because the frozen `TxBody` has no causal stamp: causality is a block property (D11). `bytes` contains its own varint, and the builder reaches the fixed point in at most two steps |
 | **D11** | Ledger vs consensus | The ledger checks header **linkage** (height, parent, `shard_id = 0`), **roots** (`tx_root`, `state_root`), **non-regression** of the causal stamp against the parent (pointwise `vclock`, `hlc`), and that only genesis lacks a QC. It does **not** verify QCs, proposers or leader rules | Those need a validator set, which is G6's. The ledger is a pure function of `(state, block)`, which is what G6 calls |
+| **D12** | What does pruning drop, and when? (HRM §6, storage.md) | Every transaction's `witnesses`, in every stored block **at or below a height the caller declares final**, rewritten atomically in the store, with the mark recorded (`pruned_through`; incremental and monotone; refused above the tip). Headers, bodies, outputs and QCs stay, so block ids, `TxId`s and `tx_root`s are unchanged | Witnesses are outside `TxId` and `tx_root` (G2-T3, D5), so pruning cannot move an identity or a root. Outputs stay (D1): they are the data the next spend needs. Finality is G6's to know, so the ledger takes it as an argument and does not guess. A pruned block cannot be re-validated, so history before the mark no longer replays and new nodes join by snapshot (D13) |
+| **D13** | How does a node join without the history? | A **snapshot**: `version ‖ tip header ‖ live resources ascending by commitment ‖ spent nullifiers ascending`, canonical (order checked at decode, so one state has one encoding). No tree nodes. Restore takes the `BlockId` the caller trusts: the header must be that block, and both trees rebuilt from the keys must give its `state_root`. Only into an empty store, as one atomic commit with the header as tip and no block below | A `state_root` binds the sets exactly (D3), so a snapshot needs no proof but the trusted id. Tree nodes are derived data: rebuilding them is also the check. Trust comes from finality (G6); until then the caller supplies it. One encoding per state lets G6 sign and gossip a snapshot by its hash |
 
 ## Tasks
 
@@ -77,7 +80,7 @@ and they are open to the owner's review in the G3 PR:
 | **S5** ✅ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
 | **S6** ✅ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
 | **S7** ✅ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
-| **S8** ⬜ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
+| **S8** ✅ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
 | **S9** ⬜ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
 | **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
 
@@ -107,6 +110,7 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S4 | `hux-types/src/consensus/block.rs`, `tests/tx_root.rs` | `tx_root(&[TxId])`, `Block::compute_tx_root` |
 | S5 | `hux-state/src/{params,logic,stf,state,builder}.rs`, `store/{mod,memory}.rs`; `tests/{stf,no_double_spend,conservation}.rs` | `validate` is a pure function of `(params, StateView, tx)`, with ten ordered checks and one named `InvalidTx` per check. `StfError` keeps *invalid* apart from *store failed*. `PendingState` is the overlay a block is applied into. `StateStore` with `MemoryStore`. `builder` reaches the D10 weight fixed point |
 | S6 | `hux-state/src/ledger.rs`, `store/mod.rs` (`check_extends`), `smt.rs` (`take_diff`); `tests/ledger.rs` | `Ledger<S: StateStore>`: `genesis` / `init_genesis` from a `GenesisConfig`, `check_block` (evaluate without committing), `apply_block`, `propose`. Six header checks (suite, height, parent, shard, QC for the parent, causal non-regression), then `tx_root`, block weight limits from **computed** weights, every transaction in order, `state_root`. Fourteen named `InvalidBlock` variants. The store keeps every block by height and the tip |
+| S8 | `hux-state/src/snapshot.rs`, `store/{mod,memory,redb}.rs`, `ledger.rs`; `tests/snapshot.rs`, `tests/vectors/snapshot_v1.hex`; `fuzz/fuzz_targets/decode_snapshot.rs` | `StateStore` gained `prune_witnesses`, `pruned_through` and `restore`; `Ledger::prune_witnesses(finalized)` and `Ledger::snapshot()`. `Snapshot` (`Codec`, ≤ 256 MiB): `new`, `export` (self-checked against the reference root), `restore(store, trusted)`. The redb format gains `meta["pruned_through"]` |
 | S7 | `hux-state/src/store/{redb,audit}.rs`, `smt.rs` (`walk`); `tests/{redb,crash}.rs` | `RedbStore`: one redb write transaction per block, `Durability::Immediate` with two-phase commit; refusals before the transaction opens. Format version 1 documented in the module, with its tables public. `audit()` checks any store against itself. `StateStore` gained three `scan_` methods |
 
 **Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
@@ -160,7 +164,24 @@ something:
    and can crash the writer makes a single-phase commit apply partially. Two-phase commit closes
    it for one more fsync per block.
 
-**Verified, not assumed** (2026-12-15, `aarch64-apple-darwin`):
+**Four things S8 found or added:**
+
+1. **A pruned block fails on its weight first.** A replica refuses a pruned block with
+   `WeightMismatch` (declared 5,340 B, computed 2,917 B) before it reaches the missing witness.
+   That is correct: D10 charges a transaction for its bytes as proposed, signatures included. The
+   weight is in the signed body, so it cannot be re-declared without changing the `TxId`, the
+   `tx_root` and the block id. Pruned history is final as it is.
+2. **Export checks itself.** `Snapshot::export` recomputes the root from the exported keys,
+   straight from the definition, and refuses (`Corrupt`) unless it is the tip's: a store that
+   disagrees with itself never sends its disagreement to a peer.
+3. **G3-T5 now prunes too.** The crash test's child prunes two blocks behind its tip, so kills
+   also land in pruning transactions. After every kill no block is half-pruned: each block at
+   or below the stored mark has no witnesses, and each above it has all of them. Mutation N13
+   (a prune split over two transactions) is caught on the first run.
+4. **The snapshot decoder is fuzzed**, the ninth target: seeded from the golden vector, through
+   the canary, and fuzzed for 60 s (1.08 × 10⁶ runs) without a crash or a non-canonical accept.
+
+**Verified, not assumed** (2026-12-15/16, `aarch64-apple-darwin`):
 
 | Check | Result |
 |---|---|
@@ -200,6 +221,17 @@ something:
 | S7 mutated: cached tip not moved / consumed resources not deleted | the refusal and conformance tests **fail** |
 | S7 mutated: audit ignores orphans / row–tree mismatch / the tip; walk allows non-canonical nodes / off-path leaves; lax position decoding | the damage, walk or unit tests **fail** each time |
 | Workspace tests | **348 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok (redb: MIT OR Apache-2.0, no dependencies) |
+| **G3-T4**, pruning, on both stores | through height 3 of the fixture chain: roots, tip, every block id, `TxId`, `tx_root` and output unchanged; every pruned block still canonical; witnesses gone at and below the mark and blocks above it identical; the state's snapshot byte-identical; > 2,000 B saved per witness; a lower mark prunes nothing, one above the tip is refused; the chain goes on. On redb, durable across reopening, and pruning resumes from the stored mark: **green** |
+| **G3-T4**, restore, on both stores | the height-2 snapshot, **through its encoding**, restored with the trusted id: at heights 3–5 the restored node and the full-history node agree on roots and tip, and the restored store audits clean; the final snapshot equals the source's to the byte. A restore on disk is durable before any block follows: **green** |
+| S8 refusals and encoding | an untrusted block; a resource dropped or added, a nullifier or all nullifiers dropped; a non-empty store, refused by the restore and by the store itself: all refused, writing nothing. Unknown version, out-of-order or repeated resources or nullifiers, a trailing byte: refused at decode. A self-inconsistent store, or one with no tip, never exports |
+| Snapshot freeze | `snapshot_v1.hex` (3,178 B, the fixture chain at height 5, tip `1bb9ae39…`) pinned byte for byte, and it restores |
+| G3-T5 with pruning, **15 runs** (360 kills) | as before, and no block half-pruned after any kill: **green** |
+| Fuzz | `fuzz.sh check`: 9 targets; `canary`: all 10 seeds reach their own decoder; `run 60 decode_snapshot`: 1,078,395 runs, no crash |
+| S8 mutated: witnesses counted not dropped / a lower mark lowers it / pruning past the mark / pruning above the tip | G3-T4 pruning **fails** each time |
+| S8 mutated: restore ignores the trusted id / the `state_root`; the store accepts a restore into a full store | the refusal test **fails** each time |
+| S8 mutated: order or version unchecked / export trusts the store | the encoding or export test **fails** |
+| S8 mutated: redb mark not persisted / redb restore drops the tip / a prune over two transactions | the on-disk pruning test, the restore-reopen test, and G3-T5 **fail** |
+| Workspace tests | **358 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).

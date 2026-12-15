@@ -48,6 +48,14 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
   both trees walked and digest-checked from their roots, no orphan or missing row, and the tip
   carrying the stored roots. **G3-T5** (crash consistency: SIGKILL at random points, 360 kills
   over 15 runs) is green locally.
+- **Witness pruning and snapshots** (G3 · S8, plan decisions D12 and D13):
+  `Ledger::prune_witnesses(finalized)` drops every witness at or below a height the caller
+  declares final, atomically and incrementally. Block ids, `TxId`s, `tx_root`s, outputs and state
+  are unchanged. `hux_state::snapshot::Snapshot` (`Codec`, one canonical encoding per state)
+  exports the state at the tip, checked against the reference root, and restores into an empty
+  store only if it is the state of the block the caller trusts. **G3-T4** is green locally on both
+  stores: a node restored from a snapshot agrees with a full-history node on every later root. The
+  snapshot decoder is the ninth fuzz target, and its golden vector is pinned.
 - **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
   `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
   (ADR-0010 rule 1), including G2b's four.

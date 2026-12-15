@@ -46,7 +46,8 @@ A v1 release is "done" when **all** of these are true and tested:
       ([03](03-hrm-state-transition.md))
 - [ ] Transaction STF with signature-logic (eUTXO subset); HuxVM program-logic MAY be stubbed
 - [ ] Post-finality signature pruning (witnesses excluded from `TxId`). *Partial:* witness exclusion
-      is proven (G2-T3, G2b); pruning itself is G3 (G3-T4)
+      is proven (G2-T3, G2b); pruning and snapshot restore are built and G3-T4 is green locally
+      (G3 · S8, plan decisions D12–D13). The box is ticked when G3 closes in CI
 - [ ] Multi-dimensional `TxWeight` accounting. *Partial:* the `TxWeight` type and its encoding are
       frozen (G2b); the accounting is G3
 
