@@ -33,6 +33,14 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
   §3.4 weight coefficients and devnet limits; a transaction `builder` that reaches the weight
   fixed point. **G3-T1** (double spend in all four shapes) and **G3-T3** (conservation under 400
   adversarial steps) are green locally.
+- **Blocks, genesis and the ledger** (G3 · S6): `hux_state::ledger::Ledger` builds genesis from a
+  `GenesisConfig`, checks a block against the tip (height, parent, shard, a QC for the parent,
+  causal non-regression, `tx_root`, block weight limits) and applies it into one overlay, refusing
+  it with one of fourteen named `InvalidBlock`s and writing nothing, or committing it atomically
+  as the new tip. Stores keep blocks by height, refuse a commit on a moved tip, and refuse a block
+  that does not fit the state it carries. State changes are an exact diff, so **G3-T2**
+  (24 random orders, one commit) is green locally, and a five-block chain replays from genesis
+  to a pinned `state_root` and tip.
 - **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
   `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
   (ADR-0010 rule 1), including G2b's four.

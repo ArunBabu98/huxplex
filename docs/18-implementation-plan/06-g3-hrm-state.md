@@ -10,9 +10,9 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S5 built and verified locally
-> (2026-12-15, see § *As built*), so **G3-T1 and G3-T3 are green locally**; S6–S10 not started.
-> Not yet run in CI.
+> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S6 built and verified locally
+> (2026-12-15, see § *As built*), so **G3-T1, G3-T2 and G3-T3 are green locally**, and the
+> ledger replays from genesis to a pinned root. S7–S10 not started. Not yet run in CI.
 
 ## Why this gate is load-bearing
 
@@ -75,7 +75,7 @@ and they are open to the owner's review in the G3 PR:
 | **S3** ✅ | **Sparse Merkle set** (D3), `hux-state/src/smt.rs`: insert, remove and contains in O(depth) over a `NodeSource` with a write overlay, plus a naive recursive `reference_root` | Differential: 200 random histories, 12,000 insert/remove steps, agree with the reference after every step; root independent of order; golden roots for ∅, one key, two keys diverging at bit 0 and at bit 255; a rebuilt tree has identical stored nodes |
 | **S4** ✅ | **`tx_root`** (D5) in `hux-types` | Empty, one, two, three (promotion) and many: golden roots; a body differing only in order has a different root; no two lengths collide (`[a,b,c]` vs `[a,b,c,c]`) |
 | **S5** ✅ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
-| **S6** ⬜ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
+| **S6** ✅ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
 | **S7** ⬜ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ⬜ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
 | **S9** ⬜ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
@@ -106,6 +106,7 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S3 | `hux-state/src/smt.rs`, `tests/smt.rs` | `SparseMerkleSet` over a `NodeSource`; overlay committed by `take_changes`; every load checked against its parent's digest. `MemoryNodes` is the in-memory source |
 | S4 | `hux-types/src/consensus/block.rs`, `tests/tx_root.rs` | `tx_root(&[TxId])`, `Block::compute_tx_root` |
 | S5 | `hux-state/src/{params,logic,stf,state,builder}.rs`, `store/{mod,memory}.rs`; `tests/{stf,no_double_spend,conservation}.rs` | `validate` is a pure function of `(params, StateView, tx)`, with ten ordered checks and one named `InvalidTx` per check. `StfError` keeps *invalid* apart from *store failed*. `PendingState` is the overlay a block is applied into. `StateStore` with `MemoryStore`. `builder` reaches the D10 weight fixed point |
+| S6 | `hux-state/src/ledger.rs`, `store/mod.rs` (`check_extends`), `smt.rs` (`take_diff`); `tests/ledger.rs` | `Ledger<S: StateStore>`: `genesis` / `init_genesis` from a `GenesisConfig`, `check_block` (evaluate without committing), `apply_block`, `propose`. Six header checks (suite, height, parent, shard, QC for the parent, causal non-regression), then `tx_root`, block weight limits from **computed** weights, every transaction in order, `state_root`. Fourteen named `InvalidBlock` variants. The store keeps every block by height and the tip |
 
 **Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
 mean something:
@@ -119,6 +120,23 @@ mean something:
 3. **`UnsupportedSuite` is unreachable today**: with suite v1 the only version, every role
    resolves. The test asserts that and counts it, rather than skipping it silently; it becomes
    reachable when a second version registers a row this build does not implement.
+
+**Three things S6 added beyond the plan's wording**, again each needed for a gate test to mean
+something:
+
+1. **The store checks the chain too.** `StateChanges` names its base tip as well as its base roots,
+   so a commit on a moved tip is `Stale` even when the roots match (two empty blocks on one tip).
+   And `commit` refuses, as `StoreError::Inconsistent`, a block that does not extend the tip or
+   whose `state_root` is not the new roots'. That repeats the ledger's checks. It is there so
+   that no caller can make the stored tip disagree with the stored sets, the property G3-T5
+   checks after a crash.
+2. **State changes are an exact diff.** `SparseMerkleSet::take_diff` drops overlay entries that
+   change nothing in the store, and `PendingState::into_changes` drops resources created and
+   spent within the block. Raw overlay changes are order-dependent: a node created and deleted in
+   one order is never touched in another. So G3-T2 compares the **whole** commit, not just the
+   root, and it failed on raw changes before this.
+3. **QC checks stop at linkage** (D11). A block's QC must name the parent's id and height.
+   Signatures and quorum are G6's: the ledger has no validator set to check them against.
 
 **Verified, not assumed** (2026-12-15, `aarch64-apple-darwin`):
 
@@ -143,6 +161,15 @@ mean something:
 | S5 mutated: no stale check in commit | the concurrent G3-T1 case **fails** |
 | S5 mutated: signatures not verified / spent nullifier not checked | the per-variant test **fails** |
 | Workspace tests | **327 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14 |
+| S6: every `InvalidBlock` variant | each produced by its own fault on an otherwise valid block, and the store compared **whole** before and after: a refused block writes nothing |
+| **G3-T2**, 24 random orders of 12 transactions | one `state_root`, and identical roots, resources, nullifiers and tree-node writes; 24 distinct `tx_root`s, so the orders really differed: **green** |
+| `take_diff`, 40 bases × two routes | a detour (keys added and dropped, base keys removed and restored) gives the same diff as the direct route, with no no-op entry; applied, it equals a fresh build |
+| Replay from genesis | a second node applying the stored blocks matches the source's tip and roots at every height. Final `state_root` `297c5ac0…` and tip `1bb9ae39…` **pinned** (the exit criterion's "fixed root") |
+| S6 mutated: raw overlay changes / created-and-spent resources kept | G3-T2, the `take_diff` test, and the intra-block chain test **fail** |
+| S6 mutated: no `tx_root` check / no `state_root` check / vclock ignored / QC id or height unchecked | the per-variant test **fails** each time |
+| S6 mutated: `base_tip` ignored / store skips `check_extends` | the store-checks test **fails** |
+| S6 mutated: `state_root` ignores the NullifierSet | the pinned replay **fails** |
+| Workspace tests | **336 passed · 0 failed · 59 ignored**; `verify-layer0.sh` 14 / 14; `cargo deny` ok |
 
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).

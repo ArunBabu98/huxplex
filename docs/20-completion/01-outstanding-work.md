@@ -491,7 +491,7 @@ Not Layer-0 work, and not to be started early. Listed so the distance is visible
 | Gate | Deliverable | State |
 |---|---|---|
 | **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | **G2a closed** 2026-10-08. **G2b closed** 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559)): [plan](../18-implementation-plan/05-g2b-consensus-encoding.md) |
-| **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | 🟦 in progress: S1–S5 built (output disclosure, domains, sparse Merkle set, `tx_root`, the STF); G3-T1 and G3-T3 green locally — [plan](../18-implementation-plan/06-g3-hrm-state.md) |
+| **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | 🟦 in progress: S1–S6 built (output disclosure, domains, sparse Merkle set, `tx_root`, the STF, blocks and genesis); G3-T1, G3-T2 and G3-T3 green locally; replay to a pinned root — [plan](../18-implementation-plan/06-g3-hrm-state.md) |
 | **G4a** | Deterministic gas-metered execution (TCHAO deferred to v1.x) | no code |
 | **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | no code |
 | **G7 ★** | 3–5 node devnet, 24-hour soak, research report — **the v1 exit gate** | no code |
