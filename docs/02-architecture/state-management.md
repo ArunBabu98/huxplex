@@ -2,6 +2,13 @@
 
 > Resolves the readme ("eUTXO") vs. essay ("HRM") conflict: **HRM is the canonical model;
 > eUTXO is a special case of HRM.** See [ADR-0003](../adr/0003-state-model-hrm.md).
+>
+> **As built for v1 (G3, 2026-12-16): see the normative
+> [HRM spec](../15-specifications/03-hrm-state-transition.md).** A single shard, signature logic
+> only, with program logic refused until HuxVM (G4). The CommitmentSet and the NullifierSet are
+> each a Jellyfish-shaped sparse Merkle set in owned code, and `state_root` composes the two.
+> They are stored in redb, not RocksDB and a third-party JMT
+> ([ADR-0024](../adr/0024-g3-ledger-foundations.md)). The options below are the design record.
 
 ## The model
 

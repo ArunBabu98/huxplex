@@ -8,7 +8,8 @@
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Status: 🟢 the `Codec` and the
 > wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, closed in CI
-> 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15).
+> 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15); 🟢 `tx_root` (§3.3) and
+> `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -73,8 +74,10 @@ Resource = suite: (role = Transaction, version)
 ResourceCommitment = BLAKE3-derive_key("huxplex:commitment:v1", Codec(Resource))
 Nullifier          = BLAKE3-derive_key("huxplex:nullifier:v1",  Codec(Resource) ‖ spender_binding: [u8; 32])
 ```
-`spender_binding`'s meaning is the state transition's (G3, [03](03-hrm-state-transition.md) open
-question); its position and width are fixed here (D4).
+`spender_binding`'s meaning is the state transition's: in v1 a public per-network constant,
+`H("huxplex:spender-binding:v1", network)` ([03 §3.1](03-hrm-state-transition.md), ADR-0024 §4).
+Its position and width are fixed here (D4), so a shielded suite can replace it with a secret key
+without changing the layout.
 
 ### 3.2 Transaction
 ```
@@ -111,15 +114,47 @@ BlockId     = BLAKE3-derive_key("huxplex:blockid:v1", Codec(BlockHeader))
 ```
 Block-phase signatures use the `block:{preprepare,prepare,commit}:v1` contexts
 ([04-consensus-spec](04-consensus-spec.md) §3, where `Vote` and `QuorumCertificate` are laid out).
-How `tx_root` is built is G3's.
+
+The two roots, built at G3 ([plan](../18-implementation-plan/06-g3-hrm-state.md#decisions)
+decisions D5 and D6):
+
+```
+tx_root    = binary Merkle over the body's TxIds, in block order           // D5
+             leaf = BLAKE3-derive_key("huxplex:txroot:leaf:v1", TxId)
+             node = BLAKE3-derive_key("huxplex:txroot:node:v1", left ‖ right)
+             an odd last node is promoted, never duplicated; empty body → 0³²
+state_root = BLAKE3-derive_key("huxplex:state-root:v1",
+                               commitment_root ‖ nullifier_root)            // D6
+```
+
+`tx_root` commits to `TxId`s, so it covers each transaction's body and, through
+`body.created`, its outputs, but not its witnesses: a header stays verifiable after they are
+pruned. Promotion instead of duplication means no two bodies share a root (CVE-2012-2459). The
+two roots under `state_root` are sparse Merkle sets over the CommitmentSet and the NullifierSet,
+specified in [03 §1](03-hrm-state-transition.md). Code: `hux_types::consensus::tx_root`,
+`hux_state::store::state_root_of`.
 
 ### 3.4 TxWeight (multi-dimensional capacity)
 ```
 TxWeight = bytes: u32 ‖ inputs: u32 ‖ outputs: u32 ‖ wasm_gas: u64 ‖ causal_complexity: u32
 scalar_weight = bytes*1 + inputs*10 + outputs*5 + wasm_gas*2 + causal_complexity*3
 ```
-The coefficients are governance parameters (genesis values in [06-v1-scope](06-v1-scope.md));
-the *formula shape* is consensus-fixed.
+The coefficients are governance parameters; the *formula shape* is consensus-fixed. The values
+above are the genesis coefficients (`WeightCoefficients::GENESIS`).
+
+**Accounting (G3, decision D10; [03 §2.3](03-hrm-state-transition.md)).** A transaction's weight
+is computed, and the declared `body.weight` MUST equal it:
+
+```
+bytes = len(Codec(Transaction))   inputs = |consumed|   outputs = |created|
+wasm_gas = 0 (no VM before G4)    causal_complexity = 0 (the frozen TxBody has no causal stamp)
+```
+
+Each dimension and the scalar weight (computed in `u128`) are capped per transaction and, summed
+over the body, per block. The caps are `LedgerParams`, fixed at genesis in v1, with devnet values
+in `LedgerParams::devnet` and in [03 §2.3](03-hrm-state-transition.md). Because `body.weight` is
+signed and inside `TxId`, the recorded weight is honest research data, and pruning witnesses
+cannot re-declare it.
 
 ### 3.5 CausalStamp
 ```
@@ -152,7 +187,11 @@ Causal regression is a slashing condition ([04-consensus-spec](04-consensus-spec
 ### Open Questions
 - ~~Final field ordering and exact integer widths for `Transaction`/`Block`~~ — **closed
   2026-10-08**: frozen in §3 at G2b.
-- Do nullifiers need a separate accumulator (sparse Merkle / Verkle) spec, or is the Jellyfish
-  Merkle state sufficient? (Ties to [02-architecture/state-management](../02-architecture/state-management.md).)
+- ~~Do nullifiers need a separate accumulator (sparse Merkle / Verkle) spec, or is the Jellyfish
+  Merkle state sufficient?~~ **Answered at G3:** the NullifierSet has its own sparse Merkle set
+  (Jellyfish-shaped, owned code, ADR-0024 §3), and `state_root` composes both roots (D6), so what
+  is spent is authenticated too ([03 §1](03-hrm-state-transition.md)).
 - Should `TxWeight` coefficients be in-state governance params from genesis, or compile-time
-  constants for v1 devnet? (See [06-v1-scope](06-v1-scope.md).)
+  constants for v1 devnet? **v1:** neither. They are `LedgerParams`, part of the genesis
+  configuration and outside the state, the same on every node of a network. Moving them into
+  state is the governance box of [06-v1-scope](06-v1-scope.md) §2.

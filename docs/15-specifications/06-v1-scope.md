@@ -20,15 +20,15 @@ elaborates it into a checklist.
 
 A v1 release is "done" when **all** of these are true and tested:
 
-> **Progress against this list, re-audited 2026-12-15: 7 of 21 boxes**, each green in CI on the
-> three-architecture matrix: the cryptography and encoding section in full, and the transport.
-> Two more are **partly** built, with their encoding prerequisite done (see the notes on pruning
-> and `TxWeight`). Everything else, meaning the ledger, execution, consensus, devnet, economy and
-> operability, is unbuilt. (The 2026-09-23 audit counted 3, the three primitives.) Evidence:
-> [`../20-completion/`](../20-completion/).
+> **Progress against this list, re-audited 2026-12-16: 11 of 21 boxes**, each green in CI on the
+> three-architecture matrix: the cryptography and encoding section in full, the transport, and
+> the four ledger boxes (G3, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). Everything else, meaning execution, consensus, the
+> devnet, economy and operability, is unbuilt. (The 2026-09-23 audit counted 3, the three
+> primitives; the 2026-12-15 audit 7.) Evidence: [`../20-completion/`](../20-completion/).
 >
-> The count is of boxes, not effort. The remaining boxes are G3, G4, G6 and G7, the largest and
-> riskiest gates, so 7 of 21 overstates how far through v1 the work is.
+> The count is of boxes, not effort. The remaining boxes are G4, G6 and G7, among them
+> consensus, the largest and riskiest gate, so 11 of 21 overstates how far through v1 the work
+> is.
 
 ### Cryptography & encoding (mostly 🟢 today)
 - [x] ML-DSA-44 sign/verify with context strings (exists)
@@ -42,14 +42,19 @@ A v1 release is "done" when **all** of these are true and tested:
       BLAKE3-256 in `derive_key` mode per role (G2b · E1)
 
 ### Ledger & execution
-- [ ] HRM single-shard state: CommitmentSet + NullifierSet with JMT `state_root`
-      ([03](03-hrm-state-transition.md))
-- [ ] Transaction STF with signature-logic (eUTXO subset); HuxVM program-logic MAY be stubbed
-- [ ] Post-finality signature pruning (witnesses excluded from `TxId`). *Partial:* witness exclusion
-      is proven (G2-T3, G2b); pruning and snapshot restore are built and G3-T4 is green locally
-      (G3 · S8, plan decisions D12–D13). The box is ticked when G3 closes in CI
-- [ ] Multi-dimensional `TxWeight` accounting. *Partial:* the `TxWeight` type and its encoding are
-      frozen (G2b); the accounting is G3
+- [x] HRM single-shard state: CommitmentSet + NullifierSet with JMT `state_root`
+      ([03](03-hrm-state-transition.md)): G3, CI run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402). Both sets are sparse Merkle sets of the
+      Jellyfish shape, owned code rather than the `jmt` crate
+      ([ADR-0024](../adr/0024-g3-ledger-foundations.md) §3), on redb (§2). G3-T1, T2, T5
+- [x] Transaction STF with signature-logic (eUTXO subset); HuxVM program-logic MAY be stubbed:
+      G3, ten ordered checks ([03 §2](03-hrm-state-transition.md)); program logic is stubbed
+      **closed**, refused with a named error (plan D9). G3-T1, T3
+- [x] Post-finality signature pruning (witnesses excluded from `TxId`): witness exclusion proven
+      (G2-T3, G2b); pruning and snapshot restore built at G3 (plan D12–D13), the finalized height
+      supplied by the caller until G6. G3-T4
+- [x] Multi-dimensional `TxWeight` accounting: G3, all five dimensions computed, declared weight
+      required to equal it, per-transaction and per-block limits (plan D10). `wasm_gas` is 0 until
+      HuxVM (G4), and `causal_complexity` is 0 because transactions carry no causal stamp
 
 ### Consensus & networking
 - [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md))

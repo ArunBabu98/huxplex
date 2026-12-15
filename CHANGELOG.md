@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G3 — HRM state and the single-node ledger (in progress)
+### G3 — HRM state and the single-node ledger: exit met in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); closes on review of D5–D13
 Plan: [`docs/18-implementation-plan/06-g3-hrm-state.md`](docs/18-implementation-plan/06-g3-hrm-state.md).
 Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
 
@@ -66,6 +66,13 @@ Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
   (ADR-0010 rule 1), including G2b's four.
 
 #### Changed
+- **The specs say what is built** (G3 · S10). The HRM state-transition spec is rewritten from the
+  code and marked 🟢 per section. It gives the sets and roots, the ten ordered checks with their
+  errors, weight accounting with the devnet limits, the eight block checks, genesis, pruning and
+  snapshots, and block-level causality, with a table of where each part is built and which test
+  proves it. Program logic (G4), the causal frontier (G6) and sharding stay 🟡. Data-model §3.3
+  and §3.4 give `tx_root`, `state_root` and weight accounting. v1 scope: the four ledger boxes
+  ticked, 11 of 21.
 - **`Transaction` gains `outputs: Vec<Resource>`** after its witnesses (G3 · S1, ADR-0024 §1).
   `outputs[i]` must open `body.created[i]`, checked at decode wherever the transaction is
   nested. It is outside `TxId` and the signed bytes, and not prunable. `transaction_v1` and

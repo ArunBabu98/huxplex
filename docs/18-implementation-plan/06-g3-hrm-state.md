@@ -10,12 +10,14 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 in progress** on branch `g3/hrm-state`, PR
-> [#30](https://github.com/ArunBabu98/huxplex/pull/30). S1–S9 are done. **All five gate tests,
+> **Status: 🟦 all ten tasks done, exit met in CI; awaiting the owner's review** on branch
+> `g3/hrm-state`, PR [#30](https://github.com/ArunBabu98/huxplex/pull/30). **All five gate tests,
 > G3-T1 to G3-T5, are green in CI** on the three-architecture matrix: run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) at
 > `2090586`, rustc 1.88.0, every job passed. The test legs ran on `uname -m` = `x86_64`,
 > `aarch64` and `arm64`, each **358 passed · 0 failed · 59 ignored** (355 + 3 doctests). The
-> ledger replays from genesis to a pinned root, and a snapshot restores. S10 (specs) remains.
+> ledger replays from genesis to a pinned root, and a snapshot restores. S10 brought the specs to
+> what is built (2026-12-16). **G3 closes when the owner accepts D5–D13** (§ *Decisions*), which
+> this plan made and the PR puts up for review. D1–D4 are ADR-0024's, already accepted.
 
 ## Why this gate is load-bearing
 
@@ -84,7 +86,7 @@ and they are open to the owner's review in the G3 PR. D12 and D13 were added wit
 | **S7** ✅ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
 | **S8** ✅ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
 | **S9** ✅ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
-| **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
+| **S10** ✅ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
 
 ### Sequencing
 
@@ -115,6 +117,7 @@ is tested against roots, and the root code must be trusted before it becomes the
 | S8 | `hux-state/src/snapshot.rs`, `store/{mod,memory,redb}.rs`, `ledger.rs`; `tests/snapshot.rs`, `tests/vectors/snapshot_v1.hex`; `fuzz/fuzz_targets/decode_snapshot.rs` | `StateStore` gained `prune_witnesses`, `pruned_through` and `restore`; `Ledger::prune_witnesses(finalized)` and `Ledger::snapshot()`. `Snapshot` (`Codec`, ≤ 256 MiB): `new`, `export` (self-checked against the reference root), `restore(store, trusted)`. The redb format gains `meta["pruned_through"]` |
 | S9 | `scripts/g3-gate.sh`; `.github/workflows/ci.yml` (matrix job, step "G3 gate suite"); `docs/10-development/ci-cd.md` | Each gate by name: G3-T1 (4 tests), T2 (1), T3 (1), T4 (4), T5 (1, repeated), and replay to a pinned root (2). The count each filter must run is checked against the run and against the `fn g3_tN_` definitions, both ways, so a renamed or added gate test cannot go unrun. In CI, G3-T5 runs five more times per runner. **Accepted only when green on the matrix** |
 | S7 | `hux-state/src/store/{redb,audit}.rs`, `smt.rs` (`walk`); `tests/{redb,crash}.rs` | `RedbStore`: one redb write transaction per block, `Durability::Immediate` with two-phase commit; refusals before the transaction opens. Format version 1 documented in the module, with its tables public. `audit()` checks any store against itself. `StateStore` gained three `scan_` methods |
+| S10 | `docs/15-specifications/{03-hrm-state-transition,01-data-model-and-encoding,06-v1-scope,README}.md`; `docs/02-architecture/state-management.md`; the completion docs | The HRM spec is rewritten to match the code and marked 🟢 per section, with a table of where each part is built and which test proves it. It covers the sets and roots (D3, D6), the ten ordered checks with their errors, application, weight (D10) with the devnet limits, signature logic (D4), program logic stubbed closed (D9), the eight block checks and `tx_root` (D5, D11), genesis, determinism (G3-T2), pruning and snapshots (D12, D13), block-level causality, and the storage properties G3-T5 checks. Still 🟡: program logic (G4), the causal frontier and slashing (G6), more than one shard. Data-model §3.1, §3.3 and §3.4 give `spender_binding`, the two roots and weight accounting, and its two open questions are answered. The crypto spec's domain registry already listed the seven G3 domains (S2). v1 scope: the four ledger boxes ticked, 11 of 21 |
 
 **Three things S5 added beyond the plan's wording**, each because it was needed to make a gate test
 mean something:
@@ -241,5 +244,21 @@ something:
 | G3-T5 in CI, 6 runs per leg (once in the test step, 5× in the gate suite) | 18 runs, 432 `SIGKILL`s, every reopen consistent. The 15 gate-suite runs print their statistics: 7–10 kills a run before the first commit, 20–24 before the chain's end, and the commit in flight surviving unacknowledged 0 times on both Linux legs and 0–2 times on macOS, never more than the one in flight |
 | Fuzz in CI | 9 targets, 60 s each: 1.6–8.6 million inputs per decoder, `decode_snapshot` 2,480,615; no crash, hang or non-canonical decode |
 
+## G3 exit
+
 **Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
 snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).
+
+- [x] **Replay from genesis to a fixed root**: a second node applying the stored blocks matches
+  the source at every height; final `state_root` `297c5ac0…` and tip `1bb9ae39…` pinned
+  (`tests/ledger.rs`, the gate suite's *exit* row).
+- [x] **All five gate tests green**: G3-T1 to G3-T5, by name, through `scripts/g3-gate.sh`.
+- [x] **Snapshot restore works**: on both stores, through the encoding, agreeing with full history
+  on every later root (G3-T4); the format frozen by `snapshot_v1.hex` and fuzzed.
+- [x] **Green in CI on the three-architecture matrix**: run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) at `2090586`,
+  `x86_64` / `aarch64` / `arm64`, 358 · 0 · 59 on each, the gate suite OK on each.
+- [x] **Specs say what is built** (S10): the HRM spec 🟢 per section, with what is stubbed and
+  where.
+- [ ] **D5–D13 accepted by the owner** (PR #30 review). A change to D3, D5 or D6 moves the
+  pinned roots and the golden vectors, and a change to D10 moves every transaction's weight, so
+  each would be made, and pinned, before the close.

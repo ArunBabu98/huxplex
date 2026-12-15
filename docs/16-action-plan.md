@@ -42,9 +42,10 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > **closed 2026-10-08**, green on the three-architecture matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). **G2b**, the consensus
 > encoding, **closed 2026-12-15** (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559), on rustc 1.88 per
 > [ADR-0023](adr/0023-toolchain-1-88-and-libp2p-0-57.md); [plan](18-implementation-plan/05-g2b-consensus-encoding.md)).
-> **G3 is in progress** (from 2026-12-15): foundations in
-> [ADR-0024](adr/0024-g3-ledger-foundations.md), tasks in the
-> [G3 plan](18-implementation-plan/06-g3-hrm-state.md).
+> **G3**, the single-shard ledger, **has met its exit in CI** (2026-12-16, run
+> [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)): all five gate tests green on the matrix, replay to a pinned root,
+> snapshot restore. It closes when the owner accepts the plan's decisions D5–D13
+> ([ADR-0024](adr/0024-g3-ledger-foundations.md) holds D1–D4; [G3 plan](18-implementation-plan/06-g3-hrm-state.md)).
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205
@@ -276,6 +277,10 @@ Implement [`15-specifications/03-hrm-state-transition.md`](15-specifications/03-
 `CommitmentSet` + `NullifierSet` over a Jellyfish Merkle Tree with a `state_root`;
 signature-logic transaction STF (the eUTXO subset — HuxVM program-logic may be stubbed);
 RocksDB persistence; multi-dimensional `TxWeight`.
+
+*As built* ([ADR-0024](adr/0024-g3-ledger-foundations.md)): a Jellyfish-shaped sparse Merkle set
+in owned code per set, and redb behind a `StateStore` trait in place of RocksDB. Program logic is
+stubbed closed (refused).
 
 **Single shard only.** Stay forward-compatible with S-EUTXO; build nothing for it.
 

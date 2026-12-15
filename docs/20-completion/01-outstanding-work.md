@@ -491,16 +491,17 @@ Not Layer-0 work, and not to be started early. Listed so the distance is visible
 | Gate | Deliverable | State |
 |---|---|---|
 | **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | **G2a closed** 2026-10-08. **G2b closed** 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559)): [plan](../18-implementation-plan/05-g2b-consensus-encoding.md) |
-| **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | 🟦 in progress: S1–S9 done (output disclosure, domains, sparse Merkle set, `tx_root`, the STF, blocks and genesis, redb, pruning and snapshots, the gate suite); **all five gate tests green in CI** on the three-architecture matrix (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); replay to a pinned root; S10 (specs) remains — [plan](../18-implementation-plan/06-g3-hrm-state.md) |
+| **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | 🟦 S1–S10 done (output disclosure, domains, sparse Merkle set, `tx_root`, the STF, blocks and genesis, redb, pruning and snapshots, the gate suite, the specs); **all five gate tests green in CI** on the three-architecture matrix (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); replay to a pinned root; every exit criterion met. Closes when the owner accepts plan decisions D5–D13 (PR [#30](https://github.com/ArunBabu98/huxplex/pull/30)) — [plan](../18-implementation-plan/06-g3-hrm-state.md) |
 | **G4a** | Deterministic gas-metered execution (TCHAO deferred to v1.x) | no code |
 | **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | no code |
 | **G7 ★** | 3–5 node devnet, 24-hour soak, research report — **the v1 exit gate** | no code |
 
-The v1 Definition of Done stands at **7 of 21** boxes as of 2026-12-15, with 2 more partly built
-([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2; it was 3 at the 2026-09-23 audit).
-The boxes still open are the ledger, execution, consensus and the devnet, the bulk of the
-effort. Its exit criteria (a 24-hour soak without a safety fault, a published research report, a
-security self-review) are not approachable until G3, G4 and G6 exist.
+The v1 Definition of Done stands at **11 of 21** boxes as of 2026-12-16
+([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2; it was 3 at the 2026-09-23 audit and
+7 on 2026-12-15). The four new boxes are the ledger's (G3). The boxes still open are execution,
+consensus, the devnet, the economy and operability, the bulk of the effort. Its exit criteria (a
+24-hour soak without a safety fault, a published research report, a security self-review) are
+not approachable until G4 and G6 exist.
 
 > **Standing rule:** if it is not in §2 of the v1 scope contract, it is out of v1 by definition, and
 > moving it in requires an RFC. That rule is the defence against risk #1, *scope collapse*.
