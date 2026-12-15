@@ -81,6 +81,13 @@ jobs:
         run: cargo test --all-targets --all-features --locked --verbose
       - name: Doctests
         run: cargo test --doc --all-features --locked
+      - name: G3 gate suite — G3-T1…T5 by name, G3-T5 five more times (G3 · S9)
+        # The Test step above already ran these. This step re-runs each gate on its own, so a
+        # failure names the gate, and refuses a gate test that silently stopped running (a renamed
+        # test matches no filter, which cargo reports as green). G3-T5 kills processes at
+        # timing-dependent points, so on each runner it runs five more times: a slower machine
+        # moves where the kills land, which is exactly what the matrix is for.
+        run: ./scripts/g3-gate.sh 5
       - name: Self-verifying walkthroughs
         run: |
           cargo run -q -p hux-crypto  --example crypto_walkthrough
