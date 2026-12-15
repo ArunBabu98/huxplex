@@ -16,6 +16,21 @@
 //! D5) and is absent only at genesis — which is the state transition's to enforce, not the
 //! encoding's. The vector clock is keyed by `ShardId`: the spec's `ShardId | NodeId` is
 //! unresolved, and a shard key is what a single-shard v1 can populate.
+//!
+//! # `tx_root` (G3 · S4, decision D5)
+//!
+//! ```text
+//! tx_root([])  = 0³²
+//! leaves       = [ H(txroot:leaf, TxId) for each transaction, in block order ]
+//! level(n)     = pair up: H(txroot:node, l ‖ r); an odd last node is PROMOTED unchanged
+//! tx_root      = the single node left
+//! ```
+//!
+//! Promotion, not duplication: Bitcoin's duplicated odd node lets `[a, b, c]` and `[a, b, c, c]`
+//! share a root (CVE-2012-2459). Leaves and nodes are hashed in different domains, so a leaf can
+//! never stand in for a subtree. `TxId` covers each transaction's outputs through
+//! `body.created`. Witnesses are deliberately outside the root: finality attests to them, and a
+//! header has to stay verifiable after they are pruned.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BlockId, Hash32, MAX_BLOCK_HEADER_LEN, MAX_BLOCK_LEN, QuorumCertificate, ShardId, Transaction,
-    ValidatorId,
+    TxId, ValidatorId,
 };
 use crate::{
     codec::{Codec, CodecError, from_canonical, to_canonical},
@@ -88,6 +103,42 @@ impl Block {
     pub fn id(&self) -> BlockId {
         self.header.id()
     }
+
+    /// The `tx_root` this block's body commits to (decision D5). A valid block's header carries
+    /// exactly this; checking that is the ledger's (G3 · S6).
+    pub fn compute_tx_root(&self) -> Hash32 {
+        let ids: Vec<TxId> = self.body.iter().map(Transaction::id).collect();
+        tx_root(&ids)
+    }
+}
+
+/// The Merkle root over `ids` in order, as defined in this module's docs (decision D5).
+pub fn tx_root(ids: &[TxId]) -> Hash32 {
+    let hasher = state_hasher();
+    let mut level: Vec<Hash32> = ids
+        .iter()
+        .map(|id| hasher.hash(HashDomain::TX_ROOT_LEAF, &id.0))
+        .collect();
+    if level.is_empty() {
+        return [0; 32];
+    }
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => {
+                    let mut input = [0u8; 64];
+                    input[..32].copy_from_slice(left);
+                    input[32..].copy_from_slice(right);
+                    hasher.hash(HashDomain::TX_ROOT_NODE, &input)
+                }
+                // The odd one out moves up a level unchanged.
+                [odd] => *odd,
+                _ => unreachable!("chunks(2) yields one or two"),
+            })
+            .collect();
+    }
+    level[0]
 }
 
 impl Codec for Block {

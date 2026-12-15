@@ -32,7 +32,7 @@ pub mod resource;
 pub mod transaction;
 pub mod vote;
 
-pub use block::{Block, BlockHeader, CausalStamp};
+pub use block::{Block, BlockHeader, CausalStamp, tx_root};
 pub use resource::Resource;
 pub use transaction::{LogicProof, OutputsMismatch, Transaction, TxBody, TxWeight};
 pub use vote::{QuorumCertificate, Vote, VotePhase};
