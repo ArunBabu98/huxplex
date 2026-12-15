@@ -33,6 +33,7 @@ Every PR must pass all stages. Merges to default are gated.
 | Property tests | `proptest` | block |
 | Concurrency | `loom` (targeted) | block on touched code |
 | Crypto KATs | FIPS 203/204/205 vectors | block (crypto crates) |
+| Fuzz smoke | `cargo-fuzz`: a canary proves each target reaches its decoder, then 60 s per decoder ([`fuzz/`](../../fuzz/README.md), job `fuzz`) | block, built at G2b · E8 |
 | Determinism | differential cross-run/cross-impl state-root check | block |
 | Dependency audit | `cargo-audit` (CVEs), `cargo-deny` (licenses/bans), `cargo-vet` (trust) | block |
 | No dep cycles | custom/`cargo-deny` | block |

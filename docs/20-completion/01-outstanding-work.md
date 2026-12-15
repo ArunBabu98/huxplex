@@ -59,6 +59,15 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    without declaring it. A `cargo update` without `--precise` will break the 1.85 build; the pin
    lifts when the toolchain moves. **Owner: build.**~~ **Closed 2026-12-15:** the toolchain moved
    to 1.88.0 ([ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md)) and `multibase` to 0.9.3.
+5. **(found 2026-12-15, by the fuzz build) A future compiler warns on `hux-network`'s swarm
+   behaviour.** `nightly-2026-12-01` (rustc 1.102) flags libp2p's `#[derive(NetworkBehaviour)]`
+   on `Behaviour` in `node.rs` with `unreachable_code`, on libp2p 0.56 and still on 0.57.1. The
+   derive expands over the `Infallible` events of `connection_limits` and `allow_block_list`.
+   Stable 1.98.1 is silent, and so is the pinned 1.88. Nothing is wrong at run time. But if the
+   lint reaches a stable release, moving the toolchain pin to that release fails
+   `clippy -D warnings`. Fix at that point: a libp2p release whose derive no longer trips it, or a
+   scoped `#[allow(unreachable_code)]` on the struct with this reason beside it.
+   **Owner: build, at the next toolchain bump.**
 
 ## Dependency advisories — 2026-12-15
 
@@ -109,7 +118,7 @@ test, and every new test was **mutation-checked**: re-introducing the old behavi
 | G5-T6 is measured on loopback | the byte count is path-independent; the 1,420-byte tunnel MTU is what `INITIAL_DATAGRAM_SIZE` is sized for |
 | The hybrid KEM (`kem/hybrid.rs`) has no production caller | TLS's `X25519MLKEM768` is aws-lc-rs's, by ADR-0019. Huxplex's own hybrid is for application-layer key agreement, which no gate has yet asked for. Its KATs and G1-T5 keep it honest until one does |
 | `network_walkthrough` does not exercise the transport | it walks the envelope and identity rules; the transport has `tests/network.rs`. Extending the walkthrough is cheap and worth doing, but not a gate item |
-| No `cargo-fuzz` target; G2-T4 is a 10⁶-iteration test | G2's exit criterion ("fuzz target in CI") is a **G2** criterion, shared by both halves; it is task **E8** of [G2b](../18-implementation-plan/05-g2b-consensus-encoding.md), covering the wire decoders too. G2a closes on G2-T1/T2/T4 as ADR-0022 scoped it |
+| No `cargo-fuzz` target; G2-T4 is a 10⁶-iteration test | G2's exit criterion ("fuzz target in CI") is a **G2** criterion, shared by both halves; it is task **E8** of [G2b](../18-implementation-plan/05-g2b-consensus-encoding.md), covering the wire decoders too. G2a closes on G2-T1/T2/T4 as ADR-0022 scoped it. **Resolved 2026-12-15 by E8:** `fuzz/` targets both wire decoders alongside the six consensus ones |
 
 ### Measured, not assumed
 
@@ -481,16 +490,17 @@ Not Layer-0 work, and not to be started early. Listed so the distance is visible
 
 | Gate | Deliverable | State |
 |---|---|---|
-| **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | no code |
+| **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | **G2a closed** 2026-10-08. **G2b closed** 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559)): [plan](../18-implementation-plan/05-g2b-consensus-encoding.md) |
 | **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a JMT, RocksDB, `TxWeight` | no code |
 | **G4a** | Deterministic gas-metered execution (TCHAO deferred to v1.x) | no code |
 | **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | no code |
 | **G7 ★** | 3–5 node devnet, 24-hour soak, research report — **the v1 exit gate** | no code |
 
-The v1 Definition of Done stands at **3 of 21** boxes
-([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). Its exit criteria — a 24-hour soak
-without a safety fault, a published research report, a security self-review — are not approachable
-from here.
+The v1 Definition of Done stands at **7 of 21** boxes as of 2026-12-15, with 2 more partly built
+([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2; it was 3 at the 2026-09-23 audit).
+The boxes still open are the ledger, execution, consensus and the devnet, the bulk of the
+effort. Its exit criteria (a 24-hour soak without a safety fault, a published research report, a
+security self-review) are not approachable until G3, G4 and G6 exist.
 
 > **Standing rule:** if it is not in §2 of the v1 scope contract, it is out of v1 by definition, and
 > moving it in requires an RFC. That rule is the defence against risk #1, *scope collapse*.

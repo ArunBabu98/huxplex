@@ -30,8 +30,29 @@ reason the rule says *in CI*.
 | **G5** · Transport | libp2p/QUIC, ML-DSA TLS certificates, live DHT, GossipSub | 🟢 **CLOSED 2026-10-08** — N0b–N11; G5-T1…T7 and the 5-node exit test green on three architectures |
 
 > **Nothing remains for Layer 0.** PR #24 is green but **not merged**; merging it is the owner's
-> call. Next is **G2b** (consensus encoding): E1–E7 and E9 are built on branch
-> `g2b/consensus-encoding` — not yet pushed — and E8, the fuzz target in CI, is left.
+> call.
+
+## Beyond Layer 0 — 2026-12-15
+
+**G2b (consensus encoding) closed in CI on 2026-12-15**: run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559), PR
+[#27](https://github.com/ArunBabu98/huxplex/pull/27) at `b42115a`. All nine tasks E1–E9 are
+done, including E8, which fuzzes every decoder in CI. Every job passed on rustc 1.88.0; the test
+legs ran on `x86_64`, `aarch64` and `arm64`, each **300 passed · 0 failed · 59 ignored**. See the
+[G2b plan](../18-implementation-plan/05-g2b-consensus-encoding.md#g2b-exit).
+
+On the way, the toolchain moved from 1.85.0 to **1.88.0** and libp2p from 0.56 to **0.57**
+([ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md), PR
+[#28](https://github.com/ArunBabu98/huxplex/pull/28)). This fixed fourteen RustSec advisories,
+including a GossipSub memory-exhaustion DoS, that had been failing the weekly `Security` run
+since 2026-11-23.
+
+**Merge order: #24 → #28 → #27.** Each is green and none is merged; merging is the owner's
+call. **Next is G3** (HRM state, the single-node ledger), which G2b unblocks.
+
+**Against the v1 Definition of Done:** 7 of 21 boxes, with 2 more partly built
+([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). By effort, v1 is roughly a quarter
+to a third done. This is a judgement, not a measurement: what remains is G3, G4, G6 and G7, the
+largest and riskiest gates, with no ledger, execution engine or consensus yet.
 
 ## What was proven, and how
 
@@ -91,7 +112,8 @@ Implementation contradicted the plan in five places, each recorded where it live
    [`01-outstanding-work.md`](01-outstanding-work.md#open-items).
 
 **The wider v1** — the devnet of [`15-specifications/06-v1-scope.md`](../15-specifications/06-v1-scope.md)
-— remains well beyond Layer 0: G2b, G3, G4, G6 and G7 have no code. Layer 0 is the *floor* of v1.
+— remains well beyond Layer 0. G2b is closed (2026-12-15); G3, G4, G6 and G7 have no code. Layer 0
+is the *floor* of v1.
 
 ## Contents
 

@@ -39,8 +39,10 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > [`20-completion/`](20-completion/). Short version — **Layer 0 is complete.** G0 closed in CI
 > 2026-09-23. G1 (C1–C11, B5), G2a ([ADR-0022](adr/0022-g2-split-wire-and-consensus-encoding.md))
 > and G5 (N0b–N11, with [ADR-0021](adr/0021-peer-identity-across-libp2p.md)'s identity mechanism)
-> **closed 2026-10-08**, green on the three-architecture matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). G2b — the consensus
-> encoding — is next.
+> **closed 2026-10-08**, green on the three-architecture matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). **G2b**, the consensus
+> encoding, **closed 2026-12-15** (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559), on rustc 1.88 per
+> [ADR-0023](adr/0023-toolchain-1-88-and-libp2p-0-57.md); [plan](18-implementation-plan/05-g2b-consensus-encoding.md)).
+> **G3 is next.**
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205
@@ -221,7 +223,7 @@ KATs committed; G1-T1 demonstrated in CI.
 
 ---
 
-## G2 · Canonical encoding and the data model — **split into G2a / G2b** · G2a 🟢 **CLOSED 2026-10-08**
+## G2 · Canonical encoding and the data model — **split into G2a / G2b** · G2a 🟢 **CLOSED 2026-10-08** · G2b 🟢 **CLOSED 2026-12-15**
 
 > Two nodes that serialize the same object differently will fork. This gate is small,
 > unglamorous, and load-bearing for everything after it.

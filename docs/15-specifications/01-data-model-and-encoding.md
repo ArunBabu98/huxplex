@@ -7,7 +7,8 @@
 > [ADR-0003](../adr/0003-state-model-hrm.md) (HRM).
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Status: 🟢 the `Codec` and the
-> wire types (G2a, `crates/hux-types`, 2026-10-07); 🟡 the consensus types (G2b) are specified only.
+> wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, 2026-10-08 —
+> implemented on branch `g2b/consensus-encoding`, not yet run in CI).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -44,69 +45,66 @@
 | `GossipMessage` | `{ suite, network, topic, payload, from, sig }` | canonical `Codec`, frozen at G2a — [wire spec §7](05-network-wire-protocol.md) |
 | `DhtEntry` | `{ suite, network, key, value, seq, signer_pk, sig }` | canonical `Codec`, frozen at G2a — [wire spec §7](05-network-wire-protocol.md). Supersedes the hand-framed payload that replaced the forgeable `key‖value` ([ADR-0011](../adr/0011-canonical-serialization.md) rule 5′) |
 
-## 3. Consensus types (to be built, 🟡)
+## 3. Consensus types — frozen at G2b 🟢
 
-These are specified here as the canonical shapes; field-exact layouts are frozen as each is
-implemented. All hashes are per [ADR-0010](../adr/0010-hash-function-domains.md) (BLAKE3 for
-state/Merkle, SHAKE-256 for identity).
+✅ *Frozen 2026-10-08* in `crates/hux-types/src/consensus/`, through the one `Codec` (ADR-0022),
+with golden encodings in `crates/hux-types/tests/consensus/`. **Field order is the byte layout**;
+every width below is fixed (open question #1, closed). Integers are postcard varints of the
+stated width; `[u8; 32]` is 32 raw bytes; `len ‖ …` is a varint count. Plan and decisions D1–D5:
+[`18-implementation-plan/05-g2b-consensus-encoding.md`](../18-implementation-plan/05-g2b-consensus-encoding.md).
+
+**Changes from the shapes this section used to give**, each a recorded decision:
+
+| Shape said | Frozen as | Why |
+|---|---|---|
+| `suite: SuiteId` (u8) | `suite: (role: u32, version: u16)`, role **checked at decode** | rule 7; ADR-0011 rule 3′ — D2 |
+| bare `BLAKE3-256(Codec(x))` | BLAKE3 `derive_key` mode, one registered domain per hash | one byte string, two types, two unrelated hashes — D1 |
+| `proofs: [LogicProof]` beside `witnesses` | a signature proof **references** a witness by index | otherwise `TxId` covers signatures through `proofs` — D3 |
+| `proposer: PeerId`, `voter: PeerId` | `ValidatorId` — opaque 32 bytes; derivation left to G6 | a transport `PeerId` is the wrong key's identity — D5 |
+| `vclock: Map<ShardId\|NodeId, u64>` | `BTreeMap<ShardId, u64>` | a single-shard v1 can populate a shard key; `NodeId` was undefined |
+| `qc: QuorumCertificate` | `Option<QuorumCertificate>`, certifying the **parent** | genesis has no parent; HotStuff-2 shape (ADR-0004) — D5 |
 
 ### 3.1 HRM Resource
-The unit of state ([ADR-0003](../adr/0003-state-model-hrm.md)); eUTXO is the special case.
 ```
-Resource {
-    suite:        SuiteId,          // agility version byte
-    logic_ref:    Hash32,           // hash of the controlling logic/validator (HuxVM)
-    label:        Hash32,           // asset/kind discriminator
-    quantity:     u128,             // fungible amount (0 for pure-data resources)
-    data:         Bytes,            // opaque application datum (canonical-encoded)
-    nonce:        u64,              // uniqueness / replay separation
-    ephemeral:    bool,             // consumed-within-tx vs persisted
-}
-ResourceCommitment = BLAKE3-256(Codec(Resource))
-Nullifier          = BLAKE3-256("huxplex:nullifier:v1" || Codec(Resource) || spender_binding)
+Resource = suite: (role = Transaction, version)
+         ‖ logic_ref: [u8; 32] ‖ label: [u8; 32] ‖ quantity: u128 ‖ data: len ‖ bytes
+         ‖ nonce: u64 ‖ ephemeral: u8 (0 | 1)
+ResourceCommitment = BLAKE3-derive_key("huxplex:commitment:v1", Codec(Resource))
+Nullifier          = BLAKE3-derive_key("huxplex:nullifier:v1",  Codec(Resource) ‖ spender_binding: [u8; 32])
 ```
-See [03-hrm-state-transition](03-hrm-state-transition.md) for semantics.
+`spender_binding`'s meaning is the state transition's (G3, [03](03-hrm-state-transition.md) open
+question); its position and width are fixed here (D4).
 
 ### 3.2 Transaction
 ```
-Transaction {
-    suite:        SuiteId,
-    consumed:     [ResourceCommitment],   // inputs (referenced by commitment)
-    nullifiers:   [Nullifier],            // one per consumed resource
-    created:      [ResourceCommitment],   // outputs
-    proofs:       [LogicProof],           // satisfaction of each resource's logic
-    witnesses:    [Signature],            // ML-DSA-44, context huxplex-{network}:tx:v1
-    weight:       TxWeight,               // multi-dimensional capacity (see §3.4)
-}
-TxId = BLAKE3-256(Codec(Transaction without witnesses))   // witnesses excluded from id (SegWit-style)
+TxBody      = suite: (role = Transaction, version)
+            ‖ consumed: len ‖ [u8; 32]… ‖ nullifiers: len ‖ [u8; 32]…
+            ‖ created: len ‖ [u8; 32]…  ‖ proofs: len ‖ LogicProof… ‖ weight: TxWeight
+LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
+              kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
+Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
+TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses excluded
 ```
-Witnesses are excluded from `TxId` so that signatures can be **pruned after finality** without
-changing transaction identity (a core readme goal). The signed message for each witness is the
-canonical encoding of the transaction body (commitments, nullifiers, created, proofs, weight).
+Each witness signs `Codec(TxBody)` under `huxplex-{network}:tx:v1`. Witnesses are outside both the
+signed bytes and `TxId`, so they can be **pruned after finality** without changing transaction
+identity — proven by **G2-T3** in both directions (no witness change moves `TxId`; every body
+field does).
 
 ### 3.3 Block
 ```
-BlockHeader {
-    suite:        SuiteId,
-    height:       u64,
-    shard_id:     u16,
-    parent:       Hash32,
-    state_root:   Hash32,            // root of the Jellyfish/Merkle state (BLAKE3)
-    tx_root:      Hash32,            // Merkle root over TxIds
-    causal_stamp: CausalStamp,       // vector-clock / HLC stamp (anti-grinding)
-    proposer:     PeerId,
-    timestamp:    u64,               // HLC physical component (advisory, not consensus-trusted)
-}
-Block { header, body: [Transaction], qc: QuorumCertificate }
-BlockId = BLAKE3-256(Codec(BlockHeader))
+BlockHeader = suite: (role = QuorumCert, version) ‖ height: u64 ‖ shard_id: u16
+            ‖ parent: [u8; 32] ‖ state_root: [u8; 32] ‖ tx_root: [u8; 32]
+            ‖ causal_stamp: CausalStamp ‖ proposer: [u8; 32] ‖ timestamp: u64
+Block       = header ‖ body: len ‖ Transaction… ‖ qc: 0 | 1 ‖ QuorumCertificate
+BlockId     = BLAKE3-derive_key("huxplex:blockid:v1", Codec(BlockHeader))
 ```
 Block-phase signatures use the `block:{preprepare,prepare,commit}:v1` contexts
-([04-consensus-spec](04-consensus-spec.md)).
+([04-consensus-spec](04-consensus-spec.md) §3, where `Vote` and `QuorumCertificate` are laid out).
+How `tx_root` is built is G3's.
 
 ### 3.4 TxWeight (multi-dimensional capacity)
-From the readme's capacity model; a vector, not a scalar:
 ```
-TxWeight { bytes: u32, inputs: u32, outputs: u32, wasm_gas: u64, causal_complexity: u32 }
+TxWeight = bytes: u32 ‖ inputs: u32 ‖ outputs: u32 ‖ wasm_gas: u64 ‖ causal_complexity: u32
 scalar_weight = bytes*1 + inputs*10 + outputs*5 + wasm_gas*2 + causal_complexity*3
 ```
 The coefficients are governance parameters (genesis values in [06-v1-scope](06-v1-scope.md));
@@ -114,13 +112,11 @@ the *formula shape* is consensus-fixed.
 
 ### 3.5 CausalStamp
 ```
-CausalStamp {
-    vclock: Map<ShardId|NodeId, u64>,   // vector clock (causal order)
-    hlc:    u64,                         // hybrid logical clock (anti-grinding)
-}
+CausalStamp = vclock: len ‖ (shard: u16 ‖ counter: u64)…   // keys strictly ascending
+            ‖ hlc: u64
 ```
-Encoded with the sorted-map rule (§1.5). Causal-regression (a stamp that violates observed
-causality) is a slashing condition ([04-consensus-spec](04-consensus-spec.md)).
+A decoded vector clock with unsorted or repeated keys is refused as non-canonical (§1 rule 5).
+Causal regression is a slashing condition ([04-consensus-spec](04-consensus-spec.md)).
 
 ## 4. Common scalar types
 
@@ -143,8 +139,8 @@ causality) is a slashing condition ([04-consensus-spec](04-consensus-spec.md)).
 ---
 
 ### Open Questions
-- Final field ordering and exact integer widths for `Transaction`/`Block` — freeze per type as
-  built; this spec fixes shapes and rules, not yet every byte offset.
+- ~~Final field ordering and exact integer widths for `Transaction`/`Block`~~ — **closed
+  2026-10-08**: frozen in §3 at G2b.
 - Do nullifiers need a separate accumulator (sparse Merkle / Verkle) spec, or is the Jellyfish
   Merkle state sufficient? (Ties to [02-architecture/state-management](../02-architecture/state-management.md).)
 - Should `TxWeight` coefficients be in-state governance params from genesis, or compile-time

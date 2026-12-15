@@ -26,6 +26,11 @@ libcrux-ml-kem = "0.0.10"
 # SHAKE-256 (PeerId, identity hash domain). Already in the tree via ml-dsa/ml-kem, so this is
 # a direct dependency on a crate we were already compiling — and it retires RustCrypto `sha3`.
 libcrux-sha3 = "0.0.10"
+# BLAKE3-256 — bulk state and Merkle hashing (ADR-0010), the second hash, arriving with the
+# consensus types at G2b. `pure`: no C or assembly is compiled, so nothing about it depends on
+# the C toolchain (G0-7) or on which ISA built it; the Rust SIMD paths are runtime-dispatched and
+# output-identical to the portable one.
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 
 hkdf = "0.13.0"
 sha2 = "0.11.0"

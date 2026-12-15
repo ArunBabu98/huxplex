@@ -1,0 +1,128 @@
+# `fuzz/` — every canonical decoder, under libFuzzer
+
+> Gate **G2b**, task **E8** ([plan](../docs/18-implementation-plan/05-g2b-consensus-encoding.md)).
+> G2's exit criterion is *"fuzz target in CI"*; this directory is that target, for both halves of
+> the gate: the consensus types (G2b) and the wire envelopes (G2a).
+
+Decoders are the node's largest untrusted-input surface. Every byte a peer sends reaches one of
+them before anything else looks at it. The unit tests (**G2-T4**) already throw 10⁶ random
+strings and 2×10⁴ mutations at each decoder; a fuzzer differs in being **coverage-guided**. It
+keeps the inputs that reach new code and mutates those, so it gets deep into a nested `Block`
+where blind randomness stalls at the first field.
+
+## What is fuzzed
+
+One target per `impl Codec` in the workspace. `scripts/fuzz.sh check` fails the build if a
+decoder has no target.
+
+| Target | Decoder | Seeds (the frozen golden vectors) |
+|---|---|---|
+| `decode_resource` | `hux_types::consensus::Resource` | `crates/hux-types/tests/consensus/resource_v1.hex` |
+| `decode_transaction` | `hux_types::consensus::Transaction` | `…/consensus/transaction_v1.hex` |
+| `decode_block_header` | `hux_types::consensus::BlockHeader` | `…/consensus/header_v1.hex` |
+| `decode_block` | `hux_types::consensus::Block` | `…/consensus/block_v1.hex`, `genesis_v1.hex` |
+| `decode_vote` | `hux_types::consensus::Vote` | `…/consensus/vote_v1.hex` |
+| `decode_quorum_certificate` | `hux_types::consensus::QuorumCertificate` | `…/consensus/qc_v1.hex` |
+| `decode_gossip_message` | `hux_network::message::GossipMessage` | `crates/hux-network/tests/wire/gossip_message_v1.hex` |
+| `decode_dht_entry` | `hux_network::message::DhtEntry` | `…/wire/dht_entry_v1.hex` |
+
+**The property** (defined once, in [`src/lib.rs`](src/lib.rs)):
+
+1. no input makes a decoder panic, overflow, hang or exhaust memory. AddressSanitizer is on, and
+   so are debug assertions with overflow checks;
+2. every input a decoder **accepts** re-encodes to exactly itself. That is ADR-0011's
+   canonical-decode rule checked against inputs nobody wrote by hand, and it is all of G2-T4's
+   "no two inputs decode to one value": `encode` is a function, so two inputs that decode to the
+   same value would have to be the same bytes.
+
+Semantic validity is out of scope: balances, quorum size and signature validity belong to G3 and
+G6. Decoding verifies no signatures, so the targets need no keys.
+
+## Running it
+
+Needs the nightly pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it
+on first use inside this directory) and `cargo-fuzz`:
+
+```bash
+cargo install cargo-fuzz --version 0.13.2 --locked
+
+./scripts/fuzz.sh check          # static: the table, seeds and lockfile agree with the code
+./scripts/fuzz.sh canary         # every target reaches its own decoder (≈ 1 min with the build)
+./scripts/fuzz.sh run 60         # fuzz every target for 60 s
+./scripts/fuzz.sh run 600 decode_block   # one target, longer
+```
+
+Run the script from the repository root or anywhere else: it resolves paths itself. `cargo fuzz`
+must run **inside `fuzz/`**, which is how the script calls it. From the root, rustup would pick
+the workspace's 1.88 toolchain, which cannot build the instrumentation.
+
+### A crash
+
+libFuzzer stops at the first failure and saves the input to `fuzz/artifacts/<target>/`. In CI
+the same directory is uploaded as the `fuzz-artifacts` artifact. To reproduce and minimise:
+
+```bash
+cd fuzz
+cargo fuzz run  decode_block artifacts/decode_block/crash-<hash>   # replays the one input
+cargo fuzz tmin decode_block artifacts/decode_block/crash-<hash>   # shrinks it
+```
+
+A minimised reproducer belongs in the unit tests as a regression case (G2-T2 for a non-canonical
+acceptance, a plain `decode` call for a panic), next to the fix. The fuzz corpus is not a test
+suite anyone reads.
+
+## Why each piece exists
+
+**The canary** (`--features canary`, run by `scripts/fuzz.sh canary`). The harness panics as
+soon as a decoder *accepts* an input, printing `HUX-FUZZ-CANARY[<type name>]`. Each target
+must crash on its own golden vector, with its own type's name. A fuzz run that never reaches the
+decoder is green, and so is one wired to the wrong decoder. Only a deliberate crash tells them
+apart from a real pass, and it also proves that a crash fails the CI step. This is E8's
+acceptance criterion: *"a seeded crash input proves the target reaches the decoder."*
+
+**The seeds are the golden vectors**, decoded from hex at run time into `corpus/<target>/`.
+Each frozen encoding has one copy in the repository, so the corpus can never drift from what the
+freeze tests pin. libFuzzer starts from a fully valid object instead of having to discover the
+`(role, version)` descriptor byte by byte. Discovered inputs are not committed. CI carries them
+between runs in its cache, so coverage accumulates without growing the repository.
+
+**The lockfile check.** `fuzz/` is its own Cargo workspace, with its own `Cargo.lock`. If its
+`serde` or `postcard` drifted from the root lockfile, the fuzzer would test a decoder that no node
+runs, and pass. `scripts/fuzz.sh check` therefore requires every package shared with the root
+`Cargo.lock` to be at the version the root pins. The only packages allowed beyond those are the
+harness, `libfuzzer-sys` and `arbitrary`. After a dependency bump in the workspace:
+
+```bash
+./scripts/fuzz.sh sync-lock      # re-derive fuzz/Cargo.lock from Cargo.lock, then check
+```
+
+**Its own workspace and toolchain.** The instrumentation is nightly-only, and the workspace is
+pinned to 1.88.0 for reproducible builds (G0-T2). A separate workspace keeps the fuzz crate out of
+`cargo build --workspace`, the reproducible-build comparison and `cargo deny`. It ships nothing
+and runs only in the CI `fuzz` job. libFuzzer itself is LLVM's (Apache-2.0 WITH LLVM-exception),
+compiled from C++ by `libfuzzer-sys`.
+
+**`#![forbid(unsafe_code)]` on the harness, not in `[lints]`.** `fuzz_target!` must export the
+libFuzzer entry point with `#[unsafe(no_mangle)]`, which a manifest-wide `forbid` would reject.
+The harness library, where the code is, keeps the workspace rule.
+
+## Adding a decoder
+
+When a new type gets `impl Codec`, `scripts/fuzz.sh check` fails until it is fuzzed:
+
+1. Commit its golden encoding under the crate's `tests/` (the freeze needs one anyway).
+2. Add `fuzz_targets/decode_<type>.rs`: copy an existing target and change the type.
+3. Add its `[[bin]]` to [`Cargo.toml`](Cargo.toml) and its row (target, type, seeds) to the
+   `TARGETS` table in [`scripts/fuzz.sh`](../scripts/fuzz.sh).
+4. `./scripts/fuzz.sh check && ./scripts/fuzz.sh canary && ./scripts/fuzz.sh run 60 decode_<type>`.
+
+## Bumping the toolchain or cargo-fuzz
+
+Both are pinned: the nightly in `rust-toolchain.toml`, cargo-fuzz in the CI `fuzz` job and in
+this file. Bump them together, then run `canary` and a `run`. A newer nightly is also how new
+compiler lints reach the production crates first. `nightly-2026-12-01` (rustc 1.102) flags
+libp2p's `#[derive(NetworkBehaviour)]` in `hux-network/src/node.rs` with `unreachable_code`;
+stable 1.98.1 does not. Here it is only a warning, capped because `hux-network` is a path
+dependency of this workspace. If the lint reaches a stable release, though, moving the workspace
+pin to that release will fail `clippy -D warnings`. Recorded as an open item in
+[`docs/20-completion/01-outstanding-work.md`](../docs/20-completion/01-outstanding-work.md#open-items).

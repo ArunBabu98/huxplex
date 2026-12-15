@@ -129,3 +129,64 @@ impl<'de> Deserialize<'de> for WireSignature {
         Ok(WireSignature(Signature { scheme, bytes }))
     }
 }
+
+// ─── Field adapters for the consensus types (G2b) ────────────────────────────────────────────
+//
+// The consensus types derive serde directly, with these on their `hux-crypto` fields. Each
+// adapter encodes exactly as the `Wire*` newtype above, so a descriptor, key or signature has one
+// layout wherever it appears — wire envelope or consensus object.
+
+/// `(role, version)` as [`WireSuite`]; decoding also **requires the role the type is signed
+/// under**, so a relabelled descriptor fails at decode, nested or not (G1-T6 for state types).
+pub mod suite {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(suite: &AlgoSuite, s: S) -> Result<S::Ok, S::Error> {
+        WireSuite(*suite).serialize(s)
+    }
+
+    fn with_role<'de, D: Deserializer<'de>>(d: D, role: SigRole) -> Result<AlgoSuite, D::Error> {
+        let WireSuite(suite) = WireSuite::deserialize(d)?;
+        if suite.role != role {
+            return Err(D::Error::custom(format!(
+                "descriptor role {:?}, this type is signed under {role:?}",
+                suite.role
+            )));
+        }
+        Ok(suite)
+    }
+
+    pub fn transaction<'de, D: Deserializer<'de>>(d: D) -> Result<AlgoSuite, D::Error> {
+        with_role(d, SigRole::Transaction)
+    }
+
+    pub fn quorum_cert<'de, D: Deserializer<'de>>(d: D) -> Result<AlgoSuite, D::Error> {
+        with_role(d, SigRole::QuorumCert)
+    }
+}
+
+/// A [`Signature`] as [`WireSignature`].
+pub mod signature {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(sig: &Signature, s: S) -> Result<S::Ok, S::Error> {
+        (sig.scheme.as_u16(), &sig.bytes).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Signature, D::Error> {
+        WireSignature::deserialize(d).map(|w| w.0)
+    }
+}
+
+/// A sequence of [`Signature`]s, each as [`WireSignature`].
+pub mod signatures {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(sigs: &[Signature], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(sigs.iter().map(|sig| (sig.scheme.as_u16(), &sig.bytes)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Signature>, D::Error> {
+        Vec::<WireSignature>::deserialize(d).map(|v| v.into_iter().map(|w| w.0).collect())
+    }
+}

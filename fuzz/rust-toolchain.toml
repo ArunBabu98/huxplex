@@ -1,0 +1,11 @@
+# The fuzz crate's toolchain — G2b · E8, fuzz/README.md.
+#
+# libFuzzer instrumentation (`-Zsanitizer=address`, SanitizerCoverage) is nightly-only. Pinned to a
+# DATED nightly for the same reason the workspace pins 1.88.0: a fuzz run that cannot be reproduced
+# is a finding nobody can confirm. rustup selects a toolchain by the directory a command runs in,
+# so this file governs `fuzz/` and the workspace's own pin (../rust-toolchain.toml) is untouched.
+# Bump it deliberately, together with the CI `fuzz` job, and re-run `scripts/fuzz.sh canary`.
+[toolchain]
+channel = "nightly-2026-12-01"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

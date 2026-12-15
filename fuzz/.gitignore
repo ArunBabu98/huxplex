@@ -1,0 +1,7 @@
+# Build output, and what libFuzzer writes while it runs. The SEED corpus is not here: it is the
+# committed golden vectors, which `scripts/fuzz.sh` writes into corpus/<target>/ before each run,
+# so the frozen encodings have exactly one copy in the repository.
+/target
+/corpus
+/artifacts
+/coverage
