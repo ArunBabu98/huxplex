@@ -1,0 +1,124 @@
+# 06 — G3 · HRM state and the single-node ledger
+
+> **Entry:** G2b (closed 2026-12-15). **Unblocks:** G4 (execution) and G6 (consensus).
+> Implements the [HRM state-transition spec](../15-specifications/03-hrm-state-transition.md)
+> for a **single shard**, with signature logic only. HuxVM program logic is G4's, and per
+> [v1 scope](../15-specifications/06-v1-scope.md) §2 it may be stubbed here.
+>
+> The foundations are fixed by **[ADR-0024](../adr/0024-g3-ledger-foundations.md)** (accepted
+> 2026-12-15). That ADR covers output disclosure, redb behind `StateStore`, an owned sparse Merkle
+> tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
+> proven by which test.
+>
+> **Status: 🟦 in progress** on branch `g3/hrm-state`. S1–S4 built and verified locally
+> (2026-12-15, see § *As built*); S5–S10 not started. Not yet run in CI.
+
+## Why this gate is load-bearing
+
+Every later gate assumes a ledger that two nodes compute identically. G4's parallel executor is
+correct only if transaction order does not change the root (G3-T2). G6's validators vote on a
+`state_root`, so a root that depends on anything but the set of live resources and spent
+nullifiers forks the chain. Post-finality pruning, the answer to PQ signature bloat (risk #2), is
+real only once a ledger can drop witnesses and still validate (G3-T4). And a storage engine that
+can half-apply a block (G3-T5) fails silently, which no later gate can see.
+
+## The shape to build
+
+```
+crates/hux-crypto/src/hash/domain.rs        # + seven domains                               (S2)
+crates/hux-types/src/consensus/
+├── transaction.rs                          # + outputs: the disclosure section             (S1)
+└── block.rs                                # + tx_root over the body's TxIds               (S4)
+
+crates/hux-state/                           # NEW — layering: hux-state → hux-types → hux-crypto
+├── src/smt.rs                              # sparse Merkle set, incremental + reference    (S3)
+├── src/params.rs                           # LedgerParams: weight coefficients and limits  (S5)
+├── src/logic.rs                            # signature logic, the v1 builtin               (S5)
+├── src/stf.rs                              # validate / apply one transaction              (S5)
+├── src/ledger.rs                           # blocks, genesis, roots                        (S6)
+├── src/store/{mod,memory,redb}.rs          # StateStore: in-memory and redb                (S7)
+└── src/snapshot.rs                         # export / restore; witness pruning             (S8)
+crates/hux-state/tests/                     # G3-T1…T5, replay from genesis                 (S9)
+```
+
+## Decisions
+
+**D1–D4 are [ADR-0024](../adr/0024-g3-ledger-foundations.md)'s**, accepted 2026-12-15:
+
+| # | Decision |
+|---|---|
+| **D1** | `Transaction = body ‖ witnesses ‖ outputs`; `outputs[i]` opens `body.created[i]`, checked at decode; outside `TxId`; not prunable |
+| **D2** | redb 2.6.4 behind a `StateStore` trait, plus an in-memory store; one redb write transaction per block |
+| **D3** | An owned sparse Merkle set: `EMPTY = 0³²`, a one-key subtree collapses to `H(smt:leaf, k)`, otherwise `H(smt:node, left ‖ right)` |
+| **D4** | Signature logic is the builtin `SIGNATURE_LOGIC_V1`, owner key in `data`; `spender_binding = H(spender-binding, network)`; genesis-only supply, exact per-label balance |
+
+**D5–D10 follow from D1–D4 and the frozen layouts.** They are recorded here so each is made once,
+and they are open to the owner's review in the G3 PR:
+
+| # | Question | Decision | Why |
+|---|---|---|---|
+| **D5** | How is `tx_root` built? (data-model §3.3 leaves it to G3) | Binary Merkle over the body's `TxId`s in block order. `leaf = H(txroot:leaf, TxId)`, `node = H(txroot:node, l ‖ r)`; an odd last node is **promoted**, never duplicated; an empty body is `0³²` | Duplicating the odd node is Bitcoin's CVE-2012-2459: two bodies, one root. `TxId` covers outputs through `body.created`. Witnesses are deliberately **not** committed, because finality (the QC) attests them, and a header has to stay verifiable after they are pruned |
+| **D6** | What is `state_root`? | `H(state-root, commitment_root ‖ nullifier_root)`: two sparse Merkle sets, one per HRM set | The nullifier set must be authenticated too, or two nodes can disagree on what is spent while agreeing on the root. Two sets keep each tree a plain set, and the composition is the per-shard shape ADR-0006 needs later |
+| **D7** | May a transaction consume nothing? | **No.** At least one consumed resource | Every transaction then spends a nullifier, so no two valid transactions on a chain share a `TxId`. A transaction consuming nothing could create zero-quantity resources for free, signed by no one |
+| **D8** | What may a transaction create? | Each output must be **fresh**: its commitment not live, its nullifier not spent, and no repeat within the transaction. It must be **well-formed for its logic**: in v1 that means `SIGNATURE_LOGIC_V1` with a decodable owner key of the transaction's scheme. It must be **non-ephemeral** | Re-creating a spent resource would make an unspendable live commitment. A resource under an unknown logic could never be spent in v1. Ephemeral resources exist for intents, which v1 scope §3 excludes |
+| **D9** | Program logic before G4? | `LogicProof::Program` is refused with a named error (`ProgramLogicUnavailable`), not treated as satisfied | "MAY be stubbed" (v1 scope) means stubbed **closed**. A stub that accepts is a spend-anything bug waiting for G4 to forget it |
+| **D10** | How is `TxWeight` accounted? | The declared `body.weight` must **equal** the computed one: `bytes = len(Codec(Transaction))`, `inputs = |consumed|`, `outputs = |created|`, `wasm_gas = 0`, `causal_complexity = 0`. Per-transaction and per-block caps on each dimension and on the scalar weight are `LedgerParams`, with the coefficients from data-model §3.4 | Exact, so the recorded weight vector is honest research data (transaction-model *MVP*). `wasm_gas` is G4's. `causal_complexity` is 0 because the frozen `TxBody` has no causal stamp: causality is a block property (D11). `bytes` contains its own varint, and the builder reaches the fixed point in at most two steps |
+| **D11** | Ledger vs consensus | The ledger checks header **linkage** (height, parent, `shard_id = 0`), **roots** (`tx_root`, `state_root`), **non-regression** of the causal stamp against the parent (pointwise `vclock`, `hlc`), and that only genesis lacks a QC. It does **not** verify QCs, proposers or leader rules | Those need a validator set, which is G6's. The ledger is a pure function of `(state, block)`, which is what G6 calls |
+
+## Tasks
+
+| ID | Task | Acceptance |
+|---|---|---|
+| **S1** ✅ | **Output disclosure** (D1) in `hux-types`. `Transaction.outputs`; the decode check through a private wire struct. Re-pin `transaction_v1` and `block_v1` by **splicing** the section into the committed bytes, so the witnesses stay byte-identical | Golden `TxId`, commitment and `BlockId` unchanged; a wrong, missing, extra or reordered output is refused at decode, alone and nested in a block; G2-T1…T4 still green; the fuzz seeds follow |
+| **S2** ✅ | **Seven hash domains** (`smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`, `state-root`, `spender-binding`, `builtin-logic`), appended to `HashDomain::ALL`; crypto spec table | Domain sweep test: every pair of domains gives different outputs on the same input |
+| **S3** ✅ | **Sparse Merkle set** (D3), `hux-state/src/smt.rs`: insert, remove and contains in O(depth) over a `NodeSource` with a write overlay, plus a naive recursive `reference_root` | Differential: 200 random histories, 12,000 insert/remove steps, agree with the reference after every step; root independent of order; golden roots for ∅, one key, two keys diverging at bit 0 and at bit 255; a rebuilt tree has identical stored nodes |
+| **S4** ✅ | **`tx_root`** (D5) in `hux-types` | Empty, one, two, three (promotion) and many: golden roots; a body differing only in order has a different root; no two lengths collide (`[a,b,c]` vs `[a,b,c,c]`) |
+| **S5** ⬜ | **The STF** (HRM §2, D4, D7–D10): `LedgerParams`, signature logic, `validate(view, tx)` as a pure function, `apply` | One named error per HRM §2 step and per decision; **G3-T1** (three shapes) and **G3-T3** |
+| **S6** ⬜ | **Blocks and genesis** (D5, D6, D11): apply a block into an overlay, check the roots, commit or discard | **G3-T2**; replay from genesis to a fixed, golden `state_root` |
+| **S7** ⬜ | **`StateStore`** (D2): an in-memory store and redb, one write transaction per block; resources, nullifiers, tree nodes, blocks and the tip | Reopen equals before; **G3-T5** (kill at randomized points, in a child process) |
+| **S8** ⬜ | **Pruning and snapshots**: drop witnesses of blocks at or below a finalized height; export and restore a canonical snapshot | **G3-T4**; the snapshot decoder has a fuzz target (`scripts/fuzz.sh check` requires one) |
+| **S9** ⬜ | **Gate suite** `crates/hux-state/tests/` and CI | All five gate tests green on the three-architecture matrix |
+| **S10** ⬜ | **Specs**: the HRM spec from 🟡 to 🟢 for what is built; data-model §3.2–3.4; crypto spec domains; v1 scope boxes; completion docs | Each document says what is built, what is stubbed, and where |
+
+### Sequencing
+
+S1 ∥ S2 → S3 → S4 → S5 → S6 → S7 → S8 → S9 → S10. S1 comes first because the STF cannot be
+written against a transaction that does not carry its outputs. S3 comes before S5 because the STF
+is tested against roots, and the root code must be trusted before it becomes the oracle.
+
+## 🎯 Gate tests
+
+| ID | Property | Shape that matters |
+|---|---|---|
+| **G3-T1** | **No double-spend**: consuming one resource twice fails within one transaction, within one block, across two blocks, and as two concurrent submissions | The intra-block case: two transactions, each valid alone, in one block |
+| **G3-T2** | **Determinism under permutation**: non-conflicting transactions in any order give one `state_root` | Property-tested over random permutations. The root is a function of the set by construction (D3); the test proves the STF does not leak order around it |
+| **G3-T3** | **Kind balance is conserved**: no transaction changes any label's total supply | Adversarial: random transactions built to violate balance by ±1, by overflow (`u128` sums), and by label confusion; total supply per label measured after every block |
+| **G3-T4** | **Pruning preserves the root**: drop every witness of finalized blocks, and `state_root` is unchanged; the chain validates onward from a snapshot | The restored node and a node replaying full history agree on every later root |
+| **G3-T5** | **Crash consistency**: kill the process at randomized points during commit; on restart the ledger is at a consistent height | No partial block: the stored tip's `state_root` equals the root recomputed from the stored sets |
+
+## As built
+
+| Task | Where | Note |
+|---|---|---|
+| S1 | `hux-types/src/consensus/transaction.rs`, `tests/consensus_encoding.rs` | `outputs` checked in a private `TransactionWire` → `TryFrom`; error `OutputsMismatch`. Golden vectors re-pinned by splicing the section into the committed bytes (`transaction_v1` 2,567 → 2,736 B, `block_v1` 10,121 → 10,290 B), so the witnesses are byte-identical and the pinned `TxId` / commitment / `BlockId` files are untouched. Data-model §3.2 updated |
+| S2 | `hux-crypto/src/hash/domain.rs` | Covered by the existing sweep (`kat_blake3.rs`): eleven domains, pairwise distinct digests under both hashers. Crypto spec gained the **hash-domain registry** table, which ADR-0010 rule 1 required and G2b had not added |
+| S3 | `hux-state/src/smt.rs`, `tests/smt.rs` | `SparseMerkleSet` over a `NodeSource`; overlay committed by `take_changes`; every load checked against its parent's digest. `MemoryNodes` is the in-memory source |
+| S4 | `hux-types/src/consensus/block.rs`, `tests/tx_root.rs` | `tx_root(&[TxId])`, `Block::compute_tx_root` |
+
+**Verified, not assumed** (2026-12-15, `aarch64-apple-darwin`):
+
+| Check | Result |
+|---|---|
+| `scripts/verify-layer0.sh` | 14 / 14 |
+| Workspace tests | **317 passed · 0 failed · 59 ignored** (300 before G3) |
+| `cargo deny check` | advisories, bans, licenses, sources: ok |
+| Fuzz canary on the re-pinned seeds | all 9 seeds reach their own decoder |
+| S1 mutated: the decode-time `check_outputs` removed | `outputs_must_open_the_created_commitments_in_order` **fails** |
+| S3 golden roots | derived from the formula via the raw primitive and the **literal** domain strings, then pinned: one key `8ec82e9f…`, split at bit 0 `bd512a2e…`, split at bit 255 `6097019713…` |
+| S3 mutated: no collapse on remove | 3 tests **fail** (differential, overlay, canonical storage) |
+| S3 mutated: collapse without deleting the node | the same 3 **fail**: orphaned nodes are caught, not just wrong roots |
+| S3 mutated: no digest check on load | the integrity test **fails** |
+| S4 mutated: odd node duplicated (Bitcoin's rule) | 3 tests **fail**, including the CVE-2012-2459 case |
+
+**Exit** (action plan): the ledger replays from genesis to a fixed root; all five tests green;
+snapshot restore works. Green in CI on the three-architecture matrix (standing rule #1).

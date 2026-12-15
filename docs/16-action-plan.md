@@ -42,7 +42,9 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > **closed 2026-10-08**, green on the three-architecture matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). **G2b**, the consensus
 > encoding, **closed 2026-12-15** (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559), on rustc 1.88 per
 > [ADR-0023](adr/0023-toolchain-1-88-and-libp2p-0-57.md); [plan](18-implementation-plan/05-g2b-consensus-encoding.md)).
-> **G3 is next.**
+> **G3 is in progress** (from 2026-12-15): foundations in
+> [ADR-0024](adr/0024-g3-ledger-foundations.md), tasks in the
+> [G3 plan](18-implementation-plan/06-g3-hrm-state.md).
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205

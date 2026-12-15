@@ -46,8 +46,10 @@ On the way, the toolchain moved from 1.85.0 to **1.88.0** and libp2p from 0.56 t
 including a GossipSub memory-exhaustion DoS, that had been failing the weekly `Security` run
 since 2026-11-23.
 
-**Merge order: #24 → #28 → #27.** Each is green and none is merged; merging is the owner's
-call. **Next is G3** (HRM state, the single-node ledger), which G2b unblocks.
+**Merged 2026-12-15 in order #24 → #28 → #27** (`0b582a6`, `ef4105e`, `b045e76`); `master`'s CI
+and Security runs on `b045e76` are green. **G3** (HRM state, the single-node ledger) is in
+progress: decisions in [ADR-0024](../adr/0024-g3-ledger-foundations.md), tasks and status in the
+[G3 plan](../18-implementation-plan/06-g3-hrm-state.md).
 
 **Against the v1 Definition of Done:** 7 of 21 boxes, with 2 more partly built
 ([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). By effort, v1 is roughly a quarter

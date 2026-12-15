@@ -10,6 +10,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G3 — HRM state and the single-node ledger (in progress)
+Plan: [`docs/18-implementation-plan/06-g3-hrm-state.md`](docs/18-implementation-plan/06-g3-hrm-state.md).
+Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
+
+#### Added
+- **ADR-0024**: output disclosure on `Transaction`; redb behind a `StateStore` trait instead of
+  RocksDB; an owned, specified sparse Merkle tree instead of the `jmt` crate; transparent v1
+  semantics (pay-to-public-key signature logic, a per-network `spender_binding`, genesis-only
+  supply with exact per-label balance).
+- **`crates/hux-state`** (G3 · S3): a new crate, `hux-state → hux-types → hux-crypto`, with the
+  sparse Merkle set behind every `state_root`. Incremental insert/remove in O(depth) over a
+  `NodeSource` with an uncommitted overlay, digest-checked loads, and a reference root computed
+  straight from the definition. Tested by 12,000 random steps against the reference, permutation
+  invariance of root *and* stored nodes, and golden roots derived from the formula.
+- **`tx_root`** (G3 · S4): `hux_types::consensus::tx_root` and `Block::compute_tx_root`, a Merkle
+  tree over the body's `TxId`s with odd-node promotion (no CVE-2012-2459 duplication), pinned.
+- **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
+  `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
+  (ADR-0010 rule 1), including G2b's four.
+
+#### Changed
+- **`Transaction` gains `outputs: Vec<Resource>`** after its witnesses (G3 · S1, ADR-0024 §1).
+  `outputs[i]` must open `body.created[i]`, checked at decode wherever the transaction is
+  nested. It is outside `TxId` and the signed bytes, and not prunable. `transaction_v1` and
+  `block_v1` golden encodings re-pinned by splicing; the pinned `TxId`, commitment and `BlockId`
+  are unchanged.
+
 ### G2b — consensus encoding, closed in CI 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559))
 Plan: [`docs/18-implementation-plan/05-g2b-consensus-encoding.md`](docs/18-implementation-plan/05-g2b-consensus-encoding.md).
 

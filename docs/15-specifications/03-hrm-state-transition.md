@@ -6,6 +6,13 @@
 > subset). Types are in [01-data-model-and-encoding](01-data-model-and-encoding.md).
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+>
+> **G3 in progress (2026-12-15).** [ADR-0024](../adr/0024-g3-ledger-foundations.md) answers, for
+> v1, the open questions on `spender_binding` and the balance rule. It also adds the transaction's
+> `outputs` disclosure, without which §2 steps 4 and 7 cannot be evaluated. The
+> [G3 plan](../18-implementation-plan/06-g3-hrm-state.md) records the further v1 decisions D5–D11
+> (`tx_root`, `state_root`, freshness, program-logic stub, weight accounting, the ledger/consensus
+> split). This spec is rewritten to match what is built at G3 · S10.
 
 ## 1. State
 
@@ -102,8 +109,10 @@ singletons keyed without `shard_id`).
 
 ### Open Questions
 - Exact nullifier derivation binding (`spender_binding`) — what prevents nullifier
-  precomputation/grinding while keeping spends unlinkable?
+  precomputation/grinding while keeping spends unlinkable? **v1:** a public per-network constant
+  (ADR-0024 §4); unlinkability needs a secret nullifier key and ZK (R-B8), out of v1 scope.
 - Is the balance rule (§2.7) per-label sufficient, or do we need typed resource conservation laws
-  for non-fungible/data resources?
+  for non-fungible/data resources? **v1:** exact per-label balance, supply created only at
+  genesis, no mint/burn (ADR-0024 §4).
 - Cross-shard atomic commit protocol — defer to a dedicated spec; what is the minimal v1 stub that
   stays forward-compatible?
