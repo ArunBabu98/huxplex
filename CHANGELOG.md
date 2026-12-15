@@ -10,6 +10,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G2b — consensus encoding, built (green locally, awaiting CI)
+Plan: [`docs/18-implementation-plan/05-g2b-consensus-encoding.md`](docs/18-implementation-plan/05-g2b-consensus-encoding.md).
+
+#### Added
+- **Fuzz targets for every canonical decoder (G2b · E8)** — `fuzz/`, its own Cargo workspace on
+  a pinned nightly (`nightly-2026-12-01`), so the workspace's stable pin (1.88) and the reproducible
+  build are untouched. Eight libFuzzer targets, one per `impl Codec`: `Resource`, `Transaction`,
+  `BlockHeader`, `Block`, `Vote`, `QuorumCertificate`, `GossipMessage`, `DhtEntry`. Each checks
+  that no input panics and every accepted input re-encodes to exactly itself. Seeded from the
+  frozen golden vectors. A `canary` build proves each target reaches its own decoder.
+  `scripts/fuzz.sh` drives it (`check`, `run`, `canary`, `sync-lock`); see `fuzz/README.md`.
+- **CI job `fuzz`**: lint the harness, run the canary, fuzz each decoder for 60 s, upload any
+  reproducer. The static-gates job also runs `scripts/fuzz.sh check`, which fails if a decoder
+  has no target or `fuzz/Cargo.lock` drifts from `Cargo.lock`.
+- **The consensus types (G2b · E2–E7)** in `hux_types::consensus` — `Resource`, `TxBody`,
+  `Transaction`, `BlockHeader`, `Block`, `Vote`, `QuorumCertificate` — on the one `Codec`, with
+  golden encodings and a pinned commitment, `TxId` and `BlockId`. **`TxId` excludes witnesses**
+  (G2-T3, both halves), so signatures can be pruned after finality.
+- **BLAKE3-256 behind a domain-separated `Hasher` trait (G2b · E1)**, KAT-pinned against the
+  BLAKE3 team's vectors and confined to `hash/blake3_256.rs` by the encapsulation check.
+
+#### Changed
+- **`check-primitive-encapsulation.sh` also scans `fuzz/`**, so a harness cannot decode with
+  `postcard` directly and fuzz a decoder no node runs.
+- **Data-model §3 and consensus §3 state frozen layouts**, not shapes (G2b · E9).
+
 ### Security — dependency advisories, 2026-12-15 ([ADR-0023](docs/adr/0023-toolchain-1-88-and-libp2p-0-57.md))
 All fourteen RustSec advisories published against the lockfile since Layer 0 closed are fixed,
 along with one yanked release. **No `deny.toml` ignore was added.**

@@ -10,10 +10,11 @@
 > encodes through `to_canonical` / `from_canonical`, and nothing else in the workspace names
 > `postcard`.
 >
-> **Status, 2026-10-08: E1–E7 and E9 implemented, green locally** on branch
-> `g2b/consensus-encoding` (not pushed, not yet in CI). **E8 — the fuzz target in CI — is the one
-> task left**, and with it G2b's exit. Decisions D1–D5 accepted the same day; D5's derivation
-> clause is deferred, see § *As built*.
+> **Status, 2026-12-15: E1–E9 all implemented, green locally** on branch
+> `g2b/consensus-encoding`. E8 landed last: eight libFuzzer targets, a canary that proves each
+> reaches its own decoder, and a CI `fuzz` job. **What remains is the gate's own rule: G2b closes
+> when it is green in CI** on the three-architecture matrix. Decisions D1–D5 accepted 2026-10-08;
+> D5's derivation clause is deferred, see § *As built*.
 
 ## Why this gate is load-bearing
 
@@ -76,7 +77,7 @@ These are the G2a rules, restated as acceptance criteria so no type quietly skip
 | **E5** ✅ | `CausalStamp`, `BlockHeader`, `Block { header, body, qc }`; `BlockId = H_block(Codec(BlockHeader))` | G2-T1/T2 incl. an unsorted and a duplicate-key `vclock`, both refused as `NonCanonical` |
 | **E6** ✅ | `VotePhase`, `Vote`, `QuorumCertificate`; vote signatures under the `block:{phase}:v1` context of the vote's own phase | G2-T1/T2; a `Prepare` vote's signature does not verify relabelled as `Commit` (the phase is in the signed bytes **and** selects the context); QC `signers`/`sigs` length mismatch refused at decode |
 | **E7** ✅ | Gate tests over **every** type, and golden encodings | G2-T1…T4 below; one golden vector per top-level type, committed, decoded and re-encoded byte for byte |
-| **E8** | `cargo-fuzz` targets — one per `Codec::decode`, wire types included — and a CI job running each for a bounded time | G2 exit: *fuzz target in CI*. The job runs on nightly in its own directory, so the 1.85 pin of the workspace is untouched; a seeded crash input proves the target reaches the decoder |
+| **E8** ✅ | `cargo-fuzz` targets — one per `Codec::decode`, wire types included — and a CI job running each for a bounded time | G2 exit: *fuzz target in CI*. The job runs on nightly in its own directory, so the workspace's stable pin is untouched; a seeded crash input proves the target reaches the decoder |
 | **E9** ✅ | Freeze the layouts in the specs | Data-model §3 and consensus §3 rewritten from *shapes* to *layouts*, field by field, with the widths; open question #1 closed |
 
 ### Sequencing
@@ -115,9 +116,54 @@ before a golden vector freezes it.
 
 | Task | Commit | Where | Note |
 |---|---|---|---|
-| E1 | `6db55ed` | `hux-crypto/src/hash/{blake3_256,domain}.rs`, `traits::Hasher` | module named `blake3_256` so the encapsulation rule can name the crate exactly; the injected-call check fails as it should. Built `pure` — no C, so nothing for G0-7 to pin. KAT: the BLAKE3 team's vectors (tag 1.8.2), both modes |
-| E2–E7 | `d266df4` | `hux-types/src/consensus/`, `tests/consensus_encoding.rs`, `tests/consensus/` | 20 tests; golden encodings for seven samples plus a pinned commitment, `TxId` and `BlockId` |
-| E9 | this commit | data-model §3, consensus §3 | layouts, not shapes; the table of changes from the old shapes is in data-model §3 |
+| E1 | `0773442` | `hux-crypto/src/hash/{blake3_256,domain}.rs`, `traits::Hasher` | module named `blake3_256` so the encapsulation rule can name the crate exactly; the injected-call check fails as it should. Built `pure` — no C, so nothing for G0-7 to pin. KAT: the BLAKE3 team's vectors (tag 1.8.2), both modes |
+| E2–E7 | `228ce3e` | `hux-types/src/consensus/`, `tests/consensus_encoding.rs`, `tests/consensus/` | 20 tests; golden encodings for seven samples plus a pinned commitment, `TxId` and `BlockId` |
+| E9 | `e652879` | data-model §3, consensus §3 | layouts, not shapes; the table of changes from the old shapes is in data-model §3 |
+| E8 | this commit | `fuzz/` (own workspace, `nightly-2026-12-01`), `scripts/fuzz.sh`, CI job `fuzz` | eight targets, one per `impl Codec` — six consensus, two wire. Details below |
+
+### E8 as built
+
+**One property, defined once** (`fuzz/src/lib.rs`): no input panics, overflows or hangs a decoder
+(ASan, debug assertions and overflow checks on), and every accepted input re-encodes to exactly
+itself. The second half *is* G2-T4's "no two inputs decode to one value": `encode` is a function,
+so two inputs that decode to the same value are the same bytes. Each target is one line naming its
+type.
+
+**Three additions beyond the plan's wording**, each because a fuzz job can otherwise be green
+without proving anything:
+
+1. **A canary, as the "seeded crash input".** Built with `--features canary`, the harness panics
+   when a decoder *accepts* an input, naming the type (`HUX-FUZZ-CANARY[<type>]`).
+   `scripts/fuzz.sh canary` requires every target to crash on its own golden vector **with its
+   own type's name**. That proves reachability, correct wiring (a `Vote` decoder rejects a `Block`
+   vector) and that a crash fails the step.
+2. **`scripts/fuzz.sh check`, in the static-gates job.** Pure bash. It fails if an `impl Codec`
+   has no target, if a target checks a type other than its row's, if a seed is missing, or if
+   `fuzz/Cargo.lock` holds a shared package at a version the root `Cargo.lock` does not pin. Without
+   that last rule, `fuzz/` (its own workspace, its own lockfile) could fuzz a `serde` or `postcard`
+   no node runs. Only `hux-fuzz`, `libfuzzer-sys` and `arbitrary` may appear beyond the root's set.
+3. **The seed corpus is the golden vectors**, hex-decoded at run time. There is one copy of each
+   frozen encoding, and the corpus starts at the exact bytes the freeze pins. Discovered inputs
+   persist through the CI cache and are not committed.
+
+**Verified, not assumed**, 2026-12-15, `aarch64-apple-darwin`:
+
+| Check | Result |
+|---|---|
+| `scripts/fuzz.sh run 20` | all 8 targets, 153 k–573 k executions each, no finding |
+| Canary | all 9 golden vectors (8 targets; `Block` has two) crash with their own type's marker |
+| Canary, mutated: `decode_vote` wired to `Block` | no crash, so the step fails |
+| Canary, mutated: harness returns early | every target fails |
+| **Harness, mutated: the re-encode comparison deleted from `from_canonical`** | **found within seconds** on `Resource` and `Vote`: a trailing byte accepted ("71 input bytes re-encode to 70") |
+| `check`, mutated: 8 ways | new `impl Codec` with no target, target on the wrong type, missing seed, `[[bin]]` with no row, row with no `[[bin]]`, `serde` drift in the fuzz lockfile, an unreviewed package, a stale row: **each fails** |
+| `check-primitive-encapsulation.sh` | now scans `fuzz/`; an injected `postcard::` call in a target **fails** it |
+
+**The CI job** runs on `ubuntu-latest` (x86_64) only. The harness compiles on the matrix's other
+legs, but libFuzzer findings are not architecture-specific in the way KATs are, and the decoders'
+cross-architecture agreement is already pinned by the golden vectors on all three. It lints the
+harness, runs the canary, then fuzzes each target for 60 s (`HUX_FUZZ_SECONDS`) and uploads any
+reproducer as the `fuzz-artifacts` artifact. This is a smoke run per PR, not a campaign. Longer
+runs are `scripts/fuzz.sh run <seconds>` locally.
 
 **Two deviations from this plan's own text**, both recorded rather than silent:
 
@@ -139,10 +185,13 @@ check, and dropping the signer-order check each fail their test.
 
 ## G2b exit
 
-- `Resource`, `Transaction`, `Block`/`BlockHeader`, `Vote`, `QuorumCertificate` encode through the
-  one `Codec`, with golden vectors.
-- BLAKE3 behind `Hasher`, KAT-pinned, confined by the encapsulation check.
-- G2-T1…T4 green over every consensus type; **G2-T3 proven**, both halves.
-- A fuzz target in CI (G2 exit criterion, shared with G2a's decoders).
-- Data-model §3 and consensus §3 state layouts, not shapes.
-- Green in CI on the three-architecture matrix (standing rule #1).
+- [x] `Resource`, `Transaction`, `Block`/`BlockHeader`, `Vote`, `QuorumCertificate` encode
+  through the one `Codec`, with golden vectors.
+- [x] BLAKE3 behind `Hasher`, KAT-pinned, confined by the encapsulation check.
+- [x] G2-T1…T4 green over every consensus type; **G2-T3 proven**, both halves.
+- [x] A fuzz target in CI (G2 exit criterion, shared with G2a's decoders): the `fuzz` job, built
+  and verified locally (E8). It has **not yet executed on a runner**.
+- [x] Data-model §3 and consensus §3 state layouts, not shapes.
+- [ ] **Green in CI on the three-architecture matrix** (standing rule #1), including the first
+  run of the `fuzz` job. CI fires on a pull request, so this needs the branch pushed and a PR
+  opened.

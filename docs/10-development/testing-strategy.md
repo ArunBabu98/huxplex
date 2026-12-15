@@ -49,6 +49,13 @@ Untrusted input surfaces (the classic L1 attack entry points):
 - Goal: no panic/crash/OOM on any input; malformed input is *rejected*, never *mishandled*.
 - Corpus persisted; nightly long runs (CI).
 
+> **As built (G2b · E8, 2026-12-15):** [`fuzz/`](../../fuzz/README.md) holds one target per
+> `Codec::decode`: the six consensus types and the two wire envelopes. Each checks "no panic,
+> and every accepted input re-encodes to itself". CI fuzzes each for 60 s on every PR, with the
+> corpus carried between runs in the cache, after a **canary** step proves every target reaches
+> its own decoder. `scripts/fuzz.sh check` fails the static gates if a decoder has no target.
+> Scheduled long runs are not set up yet; `scripts/fuzz.sh run <seconds>` is the local equivalent.
+
 ## 4. Crypto KATs (FIPS conformance)
 
 - FIPS 203/204/205 Known-Answer-Test vectors for ML-KEM/ML-DSA/SLH-DSA in CI.

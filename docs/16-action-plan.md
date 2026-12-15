@@ -40,7 +40,8 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > 2026-09-23. G1 (C1–C11, B5), G2a ([ADR-0022](adr/0022-g2-split-wire-and-consensus-encoding.md))
 > and G5 (N0b–N11, with [ADR-0021](adr/0021-peer-identity-across-libp2p.md)'s identity mechanism)
 > **closed 2026-10-08**, green on the three-architecture matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). G2b — the consensus
-> encoding — is next.
+> encoding — is next: **built in full (E1–E9, 2026-12-15) and green locally**, closing when CI
+> runs it ([plan](18-implementation-plan/05-g2b-consensus-encoding.md)).
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205

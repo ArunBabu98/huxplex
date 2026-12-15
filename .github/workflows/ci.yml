@@ -49,6 +49,10 @@ jobs:
         # The agility thesis is that no layer above the registry knows its algorithm.
         # One direct vendor call falsifies it, and looks like ordinary code in review.
         run: ./scripts/check-primitive-encapsulation.sh
+      - name: Every decoder has a fuzz target, fuzzing the shipped lockfile (G2b · E8)
+        # Pure bash. The fuzz job below proves the targets run; this proves none is missing —
+        # a fuzz job that skips a decoder is exactly as green as one that covers it.
+        run: ./scripts/fuzz.sh check
 
   test:
     name: test (${{ matrix.arch }})
@@ -104,6 +108,64 @@ jobs:
         # docs/10-development/ci-cd.md § The recipe. A binary nobody can independently
         # reproduce is a binary everyone has to take on trust.
         run: ./scripts/check-reproducible.sh
+
+  fuzz:
+    name: fuzz every decoder (G2-T4, G2b · E8)
+    # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — the six
+    # consensus types and the two wire envelopes — on the dated nightly pinned in
+    # fuzz/rust-toolchain.toml. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
+    # reproducible build are untouched. What each step proves: fuzz/README.md.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Per target. Eight targets, so ≈ 8 minutes of fuzzing after the build. A smoke run on every
+      # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
+      HUX_FUZZ_SECONDS: 60
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the fuzz toolchain (from fuzz/rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz and xxd
+        # Pinned, like the toolchain. xxd decodes the hex golden vectors into the seed corpus.
+        run: |
+          cargo install cargo-fuzz --version 0.13.2 --locked
+          command -v xxd || sudo apt-get install -y --no-install-recommends xxd
+      - name: Lint the harness
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features canary -- -D warnings
+      - name: "Canary — every target must crash on its own golden vector (the reachability proof)"
+        # A fuzz run that never reaches its decoder, or reaches the wrong one, is green too.
+        # This step is what rules both out, and proves a crash fails the job.
+        run: ../scripts/fuzz.sh canary
+      - name: Restore the corpus from earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz each decoder for ${{ env.HUX_FUZZ_SECONDS }}s
+        run: ../scripts/fuzz.sh run "$HUX_FUZZ_SECONDS"
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
 
   docs:
     name: doc build

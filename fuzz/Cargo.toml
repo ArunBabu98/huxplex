@@ -1,0 +1,111 @@
+# G2b · E8 — cargo-fuzz targets over every `Codec::decode` in the workspace.
+#
+# docs/18-implementation-plan/05-g2b-consensus-encoding.md, task E8; how to run: fuzz/README.md.
+#
+# This crate is deliberately OUTSIDE the main workspace (see `[workspace]` below):
+#   * libFuzzer needs a nightly compiler (`-Zsanitizer`, SanitizerCoverage), and the workspace is
+#     pinned to 1.88.0 for reproducibility (G0-T2). `fuzz/rust-toolchain.toml` pins a dated
+#     nightly for this directory only, so the workspace pin is untouched.
+#   * `cargo build --workspace` and the reproducible-build check never see it, so neither pays
+#     for the fuzz build nor depends on libFuzzer's C++.
+#
+# It depends on the production crates by path and on nothing that would alter how they decode:
+# `scripts/fuzz.sh check` requires every crate this lockfile shares with the root `Cargo.lock`
+# to be at the same version, so the decoder fuzzed here is the decoder that ships.
+
+[package]
+name = "hux-fuzz"
+description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8). Not published."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, so cargo does not treat this directory as an unlisted member of the root one.
+[workspace]
+members = ["."]
+
+[features]
+# The reachability proof (E8 acceptance: "a seeded crash input proves the target reaches the
+# decoder"). With `canary` on, the harness panics the moment a decoder ACCEPTS an input, naming
+# the type it decoded. `scripts/fuzz.sh canary` runs every target on its own golden vectors and
+# requires that crash, with that type's name. Never enabled for real fuzzing.
+canary = []
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+hux-types = { path = "../crates/hux-types" }
+hux-network = { path = "../crates/hux-network" }
+
+[lints.rust]
+# The workspace forbids `unsafe_code` (principle 8). The harness library keeps that rule with a
+# crate-level `#![forbid(unsafe_code)]`; it cannot be set here, because libfuzzer-sys's
+# `fuzz_target!` macro must export the libFuzzer entry point with `#[unsafe(no_mangle)]`.
+missing_docs = "warn"
+
+# One [[bin]] per decoder. `scripts/fuzz.sh check` holds the authoritative target → type → seed
+# table and fails if a target here has no row there, or an `impl Codec` has no target.
+
+[[bin]]
+name = "decode_resource"
+path = "fuzz_targets/decode_resource.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_transaction"
+path = "fuzz_targets/decode_transaction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_block_header"
+path = "fuzz_targets/decode_block_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_block"
+path = "fuzz_targets/decode_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_vote"
+path = "fuzz_targets/decode_vote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_quorum_certificate"
+path = "fuzz_targets/decode_quorum_certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_gossip_message"
+path = "fuzz_targets/decode_gossip_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_dht_entry"
+path = "fuzz_targets/decode_dht_entry.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+# Symbolised stack traces in crash reports; cargo-fuzz already enables debug assertions and
+# overflow checks, so an arithmetic overflow in a decoder is a crash, not a wrap.
+debug = 1

@@ -30,8 +30,11 @@ reason the rule says *in CI*.
 | **G5** · Transport | libp2p/QUIC, ML-DSA TLS certificates, live DHT, GossipSub | 🟢 **CLOSED 2026-10-08** — N0b–N11; G5-T1…T7 and the 5-node exit test green on three architectures |
 
 > **Nothing remains for Layer 0.** PR #24 is green but **not merged**; merging it is the owner's
-> call. Next is **G2b** (consensus encoding): E1–E7 and E9 are built on branch
-> `g2b/consensus-encoding` — not yet pushed — and E8, the fuzz target in CI, is left.
+> call. Next is **G2b** (consensus encoding). **All nine tasks, E1–E9, are built** on branch
+> `g2b/consensus-encoding`, with E8, the fuzz targets and their CI job, completed 2026-12-15.
+> Locally the suite is **297 passed · 0 failed · 59 ignored** (plus 3 doctests) and all 14
+> `verify-layer0.sh` checks pass. G2b closes when that is green **in CI**, which needs the branch
+> pushed and a PR opened. See the [G2b plan](../18-implementation-plan/05-g2b-consensus-encoding.md#g2b-exit).
 
 ## What was proven, and how
 

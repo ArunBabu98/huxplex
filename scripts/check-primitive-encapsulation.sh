@@ -44,9 +44,13 @@ for rule in "${RULES[@]}"; do
 
   # Search Rust sources only. Comments are exempt so the rule can be explained where it matters
   # (the modules themselves name the crate in their doc comments).
+  #
+  # fuzz/ is scanned too (G2b · E8): it is outside the Cargo workspace, but a harness that decoded
+  # with postcard directly would fuzz a decoder no node runs. Its build output is pruned — cargo
+  # writes generated .rs files under target/.
   offenders="$(
-    find crates -type f -name '*.rs' \
-      \( -path '*/src/*' -o -path '*/tests/*' -o -path '*/examples/*' \) \
+    find crates fuzz -path fuzz/target -prune -o -type f -name '*.rs' \
+      \( -path '*/src/*' -o -path '*/tests/*' -o -path '*/examples/*' -o -path '*/fuzz_targets/*' \) \
       ! -path "./$allowed" ! -path "$allowed" \
       -print0 2>/dev/null \
       | xargs -0 grep -nE "(^|[^A-Za-z0-9_])${crate}([^A-Za-z0-9_]|$)" 2>/dev/null \

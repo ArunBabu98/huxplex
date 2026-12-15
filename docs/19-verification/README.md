@@ -49,9 +49,10 @@ finished.
 | Secret hygiene (redaction, zeroize, constant-time) | 🟢 implemented | ✅ yes |
 | `PeerId`, signed gossip and DHT envelopes | 🟢 implemented | ✅ yes |
 | **Algorithm agility registry** | 🟢 implemented (G1 C1–C5) | ✅ yes — `cargo test -p hux-crypto --test suite_registry` |
-| **SLH-DSA-128s** | 🟡 gate **G1** | ❌ not yet (24 tests are `#[ignore]`d) |
-| **QUIC transport, TLS with ML-DSA certs, live DHT, GossipSub** | 🟡 gate **G5** | ❌ not yet |
-| Consensus, state, VM, tokens, agents | 🟡 later gates | ❌ not yet |
+| **SLH-DSA-128s** | 🟢 implemented (G1 C7–C8) | ✅ yes — `cargo test -p hux-crypto --test kat_slh_dsa --test slh_dsa_differential` |
+| **QUIC transport, TLS with ML-DSA certs, live DHT, GossipSub** | 🟢 implemented (G5) | ✅ yes — `cargo test -p hux-network --test transport --test network` |
+| **Canonical encoding of the consensus types**, fuzzed | 🟢 built (G2b), CI pending | ✅ yes — `cargo test -p hux-types`; fuzzing: [below](#fuzzing-the-decoders) |
+| Consensus protocol, state, VM, tokens, agents | 🟡 later gates | ❌ not yet |
 
 **Layer 0 is complete only when G0, G1, G2a and G5 all close.** The build order and the tests that
 unlock each gate are in [`../18-implementation-plan/`](../18-implementation-plan/) and
@@ -70,11 +71,12 @@ the two wire types — joined the definition via
 | Formatting is canonical | The tree matches `rustfmt.toml` | Diff noise hides real changes in security-critical code |
 | No clippy lints | `-D warnings` across all targets and features | A warning tolerated once is a warning ignored forever |
 | Crate layering is downward-only | `hux-network → hux-crypto`, never upward | Layering is what keeps the crypto crate independently auditable and exportable ([repository-structure](../10-development/repository-structure.md)) |
-| Registry is the only primitive path | No vendor crate (`libcrux_ml_dsa`, `libcrux_ml_kem`) is named outside its one designated module | The agility thesis is that no layer above the registry knows its algorithm. One direct call falsifies it, and looks like ordinary code in review |
+| Registry is the only primitive path | No vendor crate (`libcrux_ml_dsa`, `libcrux_ml_kem`, `blake3`, …) is named outside its one designated module, and no code (fuzz harness included) names `postcard` outside `codec.rs` | The agility thesis is that no layer above the registry knows its algorithm. One direct call falsifies it, and looks like ordinary code in review |
 | No arch-specific backend paths | No `::avx2::`, `::neon::`, `::simd256::`, `::simd128::` call in any Rust source | Hardcoding one backend excludes an entire architecture from the validator set. This is the break that started G0 |
 | Arch guard catches a regression | On aarch64, an injected `mlkem768::avx2::*` call is **rejected** by the compiler | A check that can only pass proves nothing. This one is verified by deliberately breaking the tree |
+| Every decoder has a fuzz target | Each `impl Codec` has a libFuzzer target with seeds, and `fuzz/Cargo.lock` pins the same versions as `Cargo.lock` | A fuzz job that skips a decoder, or fuzzes a dependency version no node runs, is just as green as one that does not |
 | Workspace builds | `--locked`, so the committed `Cargo.lock` is honoured | A build that silently resolves different dependencies is not the build we tested |
-| Test suite | **140 tests pass, 81 correctly ignored** | Every ignored test names the gate that un-ignores it (G0-T3) |
+| Test suite | **297 tests pass (plus 3 doctests), 59 correctly ignored**, as of 2026-12-15 | Every ignored test names the gate that un-ignores it (G0-T3) |
 | Docs build without warnings | `RUSTDOCFLAGS=-D warnings` | Broken intra-doc links mean the reasoning trail is rotting |
 | Crypto walkthrough | The seven properties in [`01-crypto.md`](01-crypto.md) | Demonstration you can read, not just a green tick |
 | Network walkthrough | The six properties in [`02-network.md`](02-network.md) | Same |
@@ -129,6 +131,29 @@ It stages a throwaway copy of the tree, injects the exact call that once broke e
 (`mlkem768::avx2::generate_key_pair`), and asserts the compiler rejects it with `E0433`. If that
 ever passes, the portability guarantee is not being enforced and the matrix would not catch a
 recurrence.
+
+## Fuzzing the decoders
+
+Every byte a peer sends goes through a decoder first, so the decoders are where a hostile input
+lands. Each one has a coverage-guided libFuzzer target in [`fuzz/`](../../fuzz/README.md), and CI
+fuzzes all of them on every pull request. To do it yourself you need the nightly pinned in
+`fuzz/rust-toolchain.toml` (rustup fetches it) and `cargo-fuzz`:
+
+```bash
+cargo install cargo-fuzz --version 0.13.2 --locked
+./scripts/fuzz.sh canary      # first: proves each target reaches its own decoder
+./scripts/fuzz.sh run 300     # then: five minutes per decoder
+```
+
+Run `canary` first, because it is what makes `run`'s silence mean something. It builds the
+targets so that any *accepted* input crashes them, and requires each one to crash on its own
+golden vector. A target that never reached its decoder, or reached the wrong one, would fail it,
+yet would fuzz for hours without a finding.
+
+A finding is any input that crashes a decoder, or one it accepts that does not re-encode to
+itself. Either is worth an issue with the file from `fuzz/artifacts/` attached. If the input is
+accepted by a decoder, it may be a consensus-split bug, so report it as
+[SECURITY.md](../../SECURITY.md) describes rather than in public.
 
 ## If a check fails
 
