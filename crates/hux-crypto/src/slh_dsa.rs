@@ -418,8 +418,7 @@ mod slh_dsa_128s_tests {
         );
 
         println!(
-            "✓ SLH-DSA-128s sizes (PK={} B SK={} B Sig={} B) — no collision with ML-DSA-44 or ML-KEM-768",
-            SLH_DSA_PK_SIZE, SLH_DSA_SK_SIZE, SLH_DSA_SIG_SIZE
+            "✓ SLH-DSA-128s sizes (PK={SLH_DSA_PK_SIZE} B SK={SLH_DSA_SK_SIZE} B Sig={SLH_DSA_SIG_SIZE} B) — no collision with ML-DSA-44 or ML-KEM-768"
         );
     }
 
@@ -470,14 +469,8 @@ mod slh_dsa_128s_tests {
     // it is skipped — un-ignored, it guards the constants continuously.
     fn test_overhead_vs_ml_dsa_44() {
         println!("=== SLH-DSA-128s vs ML-DSA-44 Signature Overhead ===");
-        println!(
-            "SLH-DSA-128s PK:  {:5} B  │  ML-DSA-44 PK:  1312 B",
-            SLH_DSA_PK_SIZE
-        );
-        println!(
-            "SLH-DSA-128s SK:  {:5} B  │  ML-DSA-44 SK:  2560 B",
-            SLH_DSA_SK_SIZE
-        );
+        println!("SLH-DSA-128s PK:  {SLH_DSA_PK_SIZE:5} B  │  ML-DSA-44 PK:  1312 B");
+        println!("SLH-DSA-128s SK:  {SLH_DSA_SK_SIZE:5} B  │  ML-DSA-44 SK:  2560 B");
         println!(
             "SLH-DSA-128s Sig: {:5} B  │  ML-DSA-44 Sig: 2420 B  │  {:.1}x larger",
             SLH_DSA_SIG_SIZE,

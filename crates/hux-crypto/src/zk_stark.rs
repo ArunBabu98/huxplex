@@ -362,7 +362,7 @@ mod zk_stark_tests {
                 );
             }
             Err(e) => {
-                println!("✓ Empty witness rejected with error: {:?}", e);
+                println!("✓ Empty witness rejected with error: {e:?}");
             }
         }
     }
@@ -667,10 +667,7 @@ mod zk_stark_tests {
                 );
             }
             Err(e) => {
-                println!(
-                    "All-zero public inputs rejected at prove: {:?} (acceptable)",
-                    e
-                );
+                println!("All-zero public inputs rejected at prove: {e:?} (acceptable)");
             }
         }
     }
@@ -692,7 +689,7 @@ mod zk_stark_tests {
                 );
             }
             Err(e) => {
-                println!("All-0xFF inputs rejected at prove: {:?} (acceptable)", e);
+                println!("All-0xFF inputs rejected at prove: {e:?} (acceptable)");
             }
         }
     }
@@ -714,9 +711,8 @@ mod zk_stark_tests {
                 );
                 assert!(
                     proof.len() <= STARK_MAX_PROOF_BYTES,
-                    "Large-witness proof must not exceed {} B — STARK proof size is \
-                     poly-logarithmic in trace length",
-                    STARK_MAX_PROOF_BYTES
+                    "Large-witness proof must not exceed {STARK_MAX_PROOF_BYTES} B — STARK proof size is \
+                     poly-logarithmic in trace length"
                 );
                 assert!(
                     stark_verify(&proof, &pub_input),
@@ -728,10 +724,7 @@ mod zk_stark_tests {
                 );
             }
             Err(e) => {
-                println!(
-                    "Large witness rejected: {:?} (acceptable if trace limit enforced)",
-                    e
-                );
+                println!("Large witness rejected: {e:?} (acceptable if trace limit enforced)");
             }
         }
     }

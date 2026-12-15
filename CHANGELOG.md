@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security — dependency advisories, 2026-12-15 ([ADR-0023](docs/adr/0023-toolchain-1-88-and-libp2p-0-57.md))
+All fourteen RustSec advisories published against the lockfile since Layer 0 closed are fixed,
+along with one yanked release. **No `deny.toml` ignore was added.**
+- **Toolchain: rustc 1.85.0 → 1.88.0**, and the reproducible-build container moves to
+  `rust:1.88.0-bookworm`, pinned by digest. Required by the next item.
+- **libp2p 0.56 → 0.57.1** (`libp2p-gossipsub` 0.50.1, `libp2p-identity` 0.3.1). Fixes
+  **RUSTSEC-2026-0534**: a peer could exhaust a node's memory with PRUNE messages naming topics
+  it never joined. No source change was needed; ADR-0021's identity mechanism is re-verified.
+- **`bip32` 0.5.3 → 0.6.0**: retires the `crypto-bigint` 0.5 timing advisory (RUSTSEC-2026-0387)
+  from key derivation. Every derived seed is byte-identical (HD tests, KATs, both walkthroughs).
+- Patch updates: rustls 0.23.49 (four advisories, incl. a downgrade of later connections to
+  classical key exchange), rustls-webpki 0.103.17, ctutils 0.4.9, tokio 1.54.2, url 2.5.9,
+  serde_json 1.0.157, pin-project-lite 0.2.19 (yanked 0.2.17); curve25519-dalek 5.1.0 via libp2p.
+- `multibase` hold lifted (0.9.3). Clippy 1.88's `uninlined_format_args`: 19 mechanical fixes.
+
 ### Layer 0 complete — 2026-10-08
 **G1, G2a and G5 closed**, green on the three-architecture CI matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760): x86_64, aarch64,
 arm64, 274 passed · 0 failed · 59 ignored per leg). With G0 (2026-09-23), Layer 0 as defined by

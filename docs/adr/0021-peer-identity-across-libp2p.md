@@ -130,6 +130,9 @@ is now tested rather than spot-checked: **I3** both directions over 16 keys
   input to the reproducible-build recipe — so **G0-T2 must be re-verified** as part of G5 entry,
   alongside the `aws-lc-rs` C-toolchain pin (G0-7). Two toolchain variables, one gate; do not
   conflate them.
+  **Taken 2026-12-15 by [ADR-0023](0023-toolchain-1-88-and-libp2p-0-57.md):** rustc 1.88.0, libp2p
+  0.57.1, `libp2p-identity` 0.3.1. I1, I3 and I4 re-run and green on 0.3.1; the mechanism is
+  unchanged.
 
 ## Links
 - Satisfies [ADR-0012](0012-network-transport.md) rule 5; closes the sub-decision its 2026-09-22 amendment deferred to the G5 entry spike

@@ -65,7 +65,7 @@ source, builds each at the canonical path, and compares artifact hashes.
 
 | Ingredient | Value | Why |
 |---|---|---|
-| Toolchain | `rust-toolchain.toml` → **1.85.0** | Compiler version changes codegen |
+| Toolchain | `rust-toolchain.toml` → **1.88.0** (from 1.85.0 by [ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md)) | Compiler version changes codegen |
 | Dependencies | `cargo build --locked` | An unlocked resolve is a different program |
 | Timestamps | `SOURCE_DATE_EPOCH=1600000000` | Fixes any embedded build time |
 | Path erasure | `--remap-path-prefix=<canonical>=/huxplex`, `--remap-path-prefix=<CARGO_HOME>=/cargo` | Absolute paths leak into debug info |

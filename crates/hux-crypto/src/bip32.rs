@@ -43,7 +43,7 @@ impl KeyPurpose {
 pub fn derive_mldsa_seed_for_purpose(bytes: [u8; 64], purpose: KeyPurpose, index: u32) -> [u8; 32] {
     let path_str = format!("m/44'/931931'/{}'/0'/{index}'", purpose.index());
     let path: DerivationPath = path_str.parse().expect("Invalid path string");
-    let child_xprv = XPrv::derive_from_path(bytes, &path).expect("BIP32 derivation failed");
+    let child_xprv = XPrv::derive_from_path(&bytes, &path).expect("BIP32 derivation failed");
 
     // 4. Extract the 32-byte private key to use as the ML-DSA entropy
     let mut mldsa_seed = [0u8; 32];

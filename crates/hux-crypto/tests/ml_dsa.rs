@@ -67,7 +67,7 @@ fn test_sign_and_verify_roundtrip() {
         .public_key()
         .verify(message, &signature, None)
         .unwrap();
-    println!("{}", is_valid);
+    println!("{is_valid}");
     assert!(is_valid);
     assert_eq!(signature.bytes.len(), 2420);
 }
@@ -84,7 +84,7 @@ fn test_tampered_message_fails() {
         .public_key()
         .verify(tampered, &signature, None)
         .unwrap();
-    println!("{}", is_valid);
+    println!("{is_valid}");
     assert!(!is_valid, "Tampered message should fail verification");
 }
 #[test]
@@ -125,8 +125,8 @@ fn test_signature_overhead() {
 
     println!("=== Post-Quantum Signature Overhead ===");
     println!("ML-DSA-44 signature: {} bytes", signature.bytes.len());
-    println!("Ed25519 equivalent: {} bytes", ed25519_size);
-    println!("Overhead ratio: {}x", overhead_ratio);
+    println!("Ed25519 equivalent: {ed25519_size} bytes");
+    println!("Overhead ratio: {overhead_ratio}x");
     println!(
         "Additional cost: {} bytes per signature",
         signature.bytes.len() - ed25519_size
