@@ -40,9 +40,10 @@ use hux_types::consensus::{
 use crate::{
     error::StoreError,
     params::{LedgerParams, WeightTotals},
+    snapshot::Snapshot,
     state::PendingState,
     stf::{Dimension, InvalidTx, StfError, check_limits, computed_weight},
-    store::{StateChanges, StateStore},
+    store::{Pruned, StateChanges, StateStore},
 };
 
 /// The only shard v1 runs (ADR-0006; HRM spec §7).
@@ -128,10 +129,12 @@ impl<S: StateStore> Ledger<S> {
         Ledger { store, params }
     }
 
+    /// The parameters blocks are checked against.
     pub fn params(&self) -> &LedgerParams {
         &self.params
     }
 
+    /// The committed state, read-only.
     pub fn store(&self) -> &S {
         &self.store
     }
@@ -144,6 +147,24 @@ impl<S: StateStore> Ledger<S> {
     /// The tip's header, `None` before genesis.
     pub fn tip(&self) -> Result<Option<BlockHeader>, StoreError> {
         self.store.tip()
+    }
+
+    /// Drops the witnesses of every block at or below `finalized` (G3 · S8, decision D12): the
+    /// post-finality signature pruning of HRM §6, atomic in the store.
+    ///
+    /// **`finalized` must be final.** A block's witnesses are what prove its spends were
+    /// authorized; once pruned, the block can no longer be re-validated, so a fork that
+    /// replaced it could not be checked against it. The ledger cannot know finality before G6
+    /// and does not guess: the caller (consensus, or an operator's policy with its own safety
+    /// window) answers for it. State, block ids, `TxId`s and `tx_root`s are unchanged.
+    pub fn prune_witnesses(&mut self, finalized: u64) -> Result<Pruned, StoreError> {
+        self.store.prune_witnesses(finalized)
+    }
+
+    /// The snapshot of the state at the tip (decision D13): what a new node restores from
+    /// instead of replaying pruned history. See [`Snapshot::export`].
+    pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        Snapshot::export(&self.store)
     }
 
     /// The genesis block `config` defines, and the state changes that commit it. Pure: the store

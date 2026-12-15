@@ -36,7 +36,11 @@
 //! | `spent` | nullifier, 32 B | `()` |
 //! | `commitment_nodes`, `nullifier_nodes` | position: `depth ‖ prefix`, 33 B | node: `left ‖ right`, 66 B |
 //! | `blocks` | height, `u64` | the block, in the canonical [`Codec`] |
-//! | `meta` | `"format"`, `"roots"`, `"tip"` | [`FORMAT`]; roots `commitments ‖ nullifiers`, 66 B; the tip header, in the canonical [`Codec`] |
+//! | `meta` | `"format"`, `"roots"`, `"tip"`, `"pruned_through"` | [`FORMAT`]; roots `commitments ‖ nullifiers`, 66 B; the tip header, in the canonical [`Codec`]; the pruning mark, `u64` little-endian, 8 B |
+//!
+//! A pruned block (G3 · S8) is stored as the same block with every transaction's witnesses
+//! emptied, still in the canonical [`Codec`]. A restored store (S8) has a tip and no block at or
+//! below it.
 //!
 //! A child (a root, or one side of a node) is 33 bytes: a tag (`0` empty, `1` leaf, `2` node)
 //! then the key or digest, all zeros when empty. Decoding is strict: an unknown tag, a non-zero
@@ -53,7 +57,10 @@ use hux_types::{
 };
 use redb::{Database, Durability, ReadableTable, TableDefinition};
 
-use super::{SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends};
+use super::{
+    Pruned, SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends, check_prune,
+    check_restore, strip_witnesses,
+};
 use crate::{
     error::StoreError,
     smt::{Child, Key, Node, NodeKey, leading_bits},
@@ -88,6 +95,7 @@ use tables::{BLOCKS, COMMITMENT_NODES, META, NULLIFIER_NODES, RESOURCES, SPENT};
 const META_FORMAT: &str = "format";
 const META_ROOTS: &str = "roots";
 const META_TIP: &str = "tip";
+const META_PRUNED_THROUGH: &str = "pruned_through";
 
 /// Committed ledger state in a redb file.
 pub struct RedbStore {
@@ -96,6 +104,8 @@ pub struct RedbStore {
     roots: SetRoots,
     /// The committed tip, as stored under `meta["tip"]`.
     tip: Option<BlockHeader>,
+    /// The pruning mark, as stored under `meta["pruned_through"]`.
+    pruned_through: Option<u64>,
 }
 
 impl RedbStore {
@@ -119,7 +129,7 @@ impl RedbStore {
             create(path)?;
         }
         let db = Database::open(path).map_err(backend)?;
-        let (roots, tip) = {
+        let (roots, tip, pruned_through) = {
             let txn = db.begin_read().map_err(backend)?;
             // Every table exists from creation on; a missing one means this is not our file.
             let missing = |error: redb::TableError| match error {
@@ -153,9 +163,18 @@ impl RedbStore {
                 Some(stored) => Some(decode::<BlockHeader>(stored.value(), "tip")?),
                 None => None,
             };
-            (roots, tip)
+            let pruned_through = match meta.get(META_PRUNED_THROUGH).map_err(backend)? {
+                Some(stored) => Some(decode_height(stored.value())?),
+                None => None,
+            };
+            (roots, tip, pruned_through)
         };
-        Ok(RedbStore { db, roots, tip })
+        Ok(RedbStore {
+            db,
+            roots,
+            tip,
+            pruned_through,
+        })
     }
 
     /// Reads one value from `table`, in its own read transaction.
@@ -307,6 +326,68 @@ impl StateStore for RedbStore {
         })
     }
 
+    fn pruned_through(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self.pruned_through)
+    }
+
+    fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError> {
+        check_prune(self.tip.as_ref(), through)?;
+        let mut pruned = Pruned::default();
+        if self.pruned_through.is_some_and(|mark| mark >= through) {
+            return Ok(pruned);
+        }
+        let from = self.pruned_through.map_or(0, |mark| mark + 1);
+
+        let mut txn = self.db.begin_write().map_err(backend)?;
+        txn.set_durability(Durability::Immediate);
+        txn.set_two_phase_commit(true);
+        {
+            let mut blocks = txn.open_table(BLOCKS).map_err(backend)?;
+            let mut stored = Vec::new();
+            for row in blocks.range(from..=through).map_err(backend)? {
+                let (height, bytes) = row.map_err(backend)?;
+                stored.push((height.value(), bytes.value().to_vec()));
+            }
+            for (height, bytes) in stored {
+                let mut block: Block = decode(&bytes, "block")?;
+                let witnesses = strip_witnesses(&mut block);
+                if witnesses > 0 {
+                    let rewritten = block.encode();
+                    blocks
+                        .insert(height, rewritten.as_slice())
+                        .map_err(backend)?;
+                    pruned.blocks += 1;
+                    pruned.witnesses += witnesses;
+                    pruned.bytes += (bytes.len() - rewritten.len()) as u64;
+                }
+            }
+            txn.open_table(META)
+                .map_err(backend)?
+                .insert(META_PRUNED_THROUGH, through.to_le_bytes().as_slice())
+                .map_err(backend)?;
+        }
+        // On error `txn` is dropped uncommitted: no block is half-pruned.
+        txn.commit().map_err(backend)?;
+        self.pruned_through = Some(through);
+        Ok(pruned)
+    }
+
+    fn restore(&mut self, changes: StateChanges, tip: BlockHeader) -> Result<(), StoreError> {
+        check_restore(&self.roots, self.tip.as_ref(), &changes, &tip)?;
+        let mut txn = self.db.begin_write().map_err(backend)?;
+        txn.set_durability(Durability::Immediate);
+        txn.set_two_phase_commit(true);
+        Self::write(&txn, &changes)?;
+        txn.open_table(META)
+            .map_err(backend)?
+            .insert(META_TIP, tip.encode().as_slice())
+            .map_err(backend)?;
+        txn.commit().map_err(backend)?;
+        self.roots = changes.roots;
+        self.tip = Some(tip);
+        Ok(())
+    }
+
     fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError> {
         // Refused before anything is opened, exactly as the in-memory store refuses.
         if changes.base != self.roots || changes.base_tip != self.tip.as_ref().map(BlockHeader::id)
@@ -396,6 +477,14 @@ fn backend(error: impl Into<redb::Error>) -> StoreError {
 /// wrote it from a value that encoded.
 fn decode<T: Codec>(bytes: &[u8], what: &str) -> Result<T, StoreError> {
     T::decode(bytes).map_err(|error| StoreError::Corrupt(format!("stored {what}: {error}")))
+}
+
+/// A stored height: a `u64`, little-endian, exactly 8 bytes.
+fn decode_height(bytes: &[u8]) -> Result<u64, StoreError> {
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+        StoreError::Corrupt(format!("a stored height is {} bytes, not 8", bytes.len()))
+    })?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 const CHILD_LEN: usize = 33;

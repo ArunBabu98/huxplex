@@ -17,7 +17,10 @@
 //!    tip's `state_root` the stored roots';
 //! 3. the tip is **the chain's** block at its height, so nothing was half-applied or invented;
 //! 4. **every acknowledged commit survived** (`stored ≥ acknowledged`), and at most the one
-//!    commit in flight went through unacknowledged (`stored ≤ acknowledged + 1`).
+//!    commit in flight went through unacknowledged (`stored ≤ acknowledged + 1`);
+//! 5. **no block is half-pruned**: the child prunes witnesses two blocks behind its tip (S8), in
+//!    a write transaction of its own, so kills land there too. Every block at or below the
+//!    stored mark has no witnesses, and every block above it has all of them.
 //!
 //! The next trial's child resumes from whatever the kill left, so recovery is also tested as the
 //! start of more work, not only as something to inspect.
@@ -208,6 +211,11 @@ fn child(dir: &Path) {
     while let Ok(bytes) = fs::read(dir.join("chain").join(format!("{next}.bin"))) {
         ledger.apply_block(&Block::decode(&bytes).unwrap()).unwrap();
         println!("committed {next}");
+        // Prune as a node would behind a two-block finality lag (S8): a second kind of write
+        // transaction for the kills to land in.
+        if next >= 2 {
+            ledger.prune_witnesses(next - 2).unwrap();
+        }
         next += 1;
     }
 }
@@ -230,6 +238,7 @@ fn check_recovered(
         );
         height
     });
+    check_pruning(&store, height);
     // `None < Some(_)`: no height is below any height.
     let durable = previous.max(acknowledged);
     assert!(
@@ -244,6 +253,33 @@ fn check_recovered(
          {previous:?}, acknowledged {acknowledged:?}, stored {height:?}"
     );
     height
+}
+
+/// No block is half-pruned: every stored block at or below the pruning mark has no witnesses,
+/// every one above it has all of them (one per transfer), and the mark is not above the tip.
+fn check_pruning(store: &RedbStore, height: Option<u64>) {
+    let mark = store.pruned_through().unwrap();
+    let Some(height) = height else {
+        assert_eq!(mark, None, "a pruning mark before genesis");
+        return;
+    };
+    assert!(
+        mark.is_none_or(|m| m <= height),
+        "pruned through {mark:?}, above the tip at {height}"
+    );
+    for h in 1..=height {
+        let block = store.block(h).unwrap().unwrap();
+        let witnesses: usize = block.body.iter().map(|tx| tx.witnesses.len()).sum();
+        let expected = if mark.is_some_and(|m| h <= m) {
+            0
+        } else {
+            TXS_PER_BLOCK
+        };
+        assert_eq!(
+            witnesses, expected,
+            "block {h} is half-pruned (mark {mark:?})"
+        );
+    }
 }
 
 /// A child process applying the chain.

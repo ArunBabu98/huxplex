@@ -1477,6 +1477,7 @@ dependencies = [
  "hux-crypto",
  "hux-types",
  "redb",
+ "serde",
  "thiserror 2.0.20",
 ]
 

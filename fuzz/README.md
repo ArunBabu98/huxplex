@@ -25,6 +25,7 @@ decoder has no target.
 | `decode_quorum_certificate` | `hux_types::consensus::QuorumCertificate` | `…/consensus/qc_v1.hex` |
 | `decode_gossip_message` | `hux_network::message::GossipMessage` | `crates/hux-network/tests/wire/gossip_message_v1.hex` |
 | `decode_dht_entry` | `hux_network::message::DhtEntry` | `…/wire/dht_entry_v1.hex` |
+| `decode_snapshot` | `hux_state::snapshot::Snapshot` (G3 · S8) | `crates/hux-state/tests/vectors/snapshot_v1.hex` |
 
 **The property** (defined once, in [`src/lib.rs`](src/lib.rs)):
 

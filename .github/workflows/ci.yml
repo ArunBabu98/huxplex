@@ -112,13 +112,13 @@ jobs:
   fuzz:
     name: fuzz every decoder (G2-T4, G2b · E8)
     # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — the six
-    # consensus types and the two wire envelopes — on the dated nightly pinned in
+    # consensus types, the two wire envelopes and the ledger's snapshot — on the dated nightly pinned in
     # fuzz/rust-toolchain.toml. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
     # reproducible build are untouched. What each step proves: fuzz/README.md.
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      # Per target. Eight targets, so ≈ 8 minutes of fuzzing after the build. A smoke run on every
+      # Per target. Nine targets, so ≈ 9 minutes of fuzzing after the build. A smoke run on every
       # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
       HUX_FUZZ_SECONDS: 60
     defaults:

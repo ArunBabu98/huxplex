@@ -19,8 +19,7 @@
 //! | S5 · building valid transactions | [`builder`] |
 //! | S6 · blocks, genesis, the ledger | [`ledger`] |
 //! | S7 · the ledger on disk, and a full consistency audit | [`store::redb`], [`store::audit()`] |
-//!
-//! Pruning and snapshots (S8) land here next.
+//! | S8 · witness pruning and snapshots | [`ledger::Ledger::prune_witnesses`], [`snapshot`] |
 //!
 //! # Layering
 //!
@@ -34,6 +33,7 @@ pub mod ledger;
 pub mod logic;
 pub mod params;
 pub mod smt;
+pub mod snapshot;
 pub mod state;
 pub mod stf;
 pub mod store;

@@ -7,7 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hux_types::consensus::{Block, BlockHeader, Nullifier, Resource, ResourceCommitment};
 
-use super::{SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends};
+use hux_types::codec::Codec;
+
+use super::{
+    Pruned, SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends, check_prune,
+    check_restore, strip_witnesses,
+};
 use crate::{
     error::StoreError,
     smt::{MemoryNodes, Node, NodeKey, NodeSource},
@@ -25,6 +30,7 @@ pub struct MemoryStore {
     /// blocks below it.
     tip: Option<BlockHeader>,
     blocks: BTreeMap<u64, Block>,
+    pruned_through: Option<u64>,
 }
 
 impl MemoryStore {
@@ -38,6 +44,7 @@ impl MemoryStore {
             roots: SetRoots::EMPTY,
             tip: None,
             blocks: BTreeMap::new(),
+            pruned_through: None,
         }
     }
 
@@ -115,6 +122,50 @@ impl StateStore for MemoryStore {
             .nodes()
             .iter()
             .try_for_each(|(at, node)| visit((*at, *node)))
+    }
+
+    fn pruned_through(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self.pruned_through)
+    }
+
+    fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError> {
+        check_prune(self.tip.as_ref(), through)?;
+        let mut pruned = Pruned::default();
+        if self.pruned_through.is_some_and(|mark| mark >= through) {
+            return Ok(pruned);
+        }
+        let from = self.pruned_through.map_or(0, |mark| mark + 1);
+        for block in self
+            .blocks
+            .range_mut(from..=through)
+            .map(|(_, block)| block)
+        {
+            let before = block.encode().len();
+            let witnesses = strip_witnesses(block);
+            if witnesses > 0 {
+                pruned.blocks += 1;
+                pruned.witnesses += witnesses;
+                pruned.bytes += (before - block.encode().len()) as u64;
+            }
+        }
+        self.pruned_through = Some(through);
+        Ok(pruned)
+    }
+
+    fn restore(&mut self, changes: StateChanges, tip: BlockHeader) -> Result<(), StoreError> {
+        check_restore(&self.roots, self.tip.as_ref(), &changes, &tip)?;
+        // Nothing below can fail.
+        for (commitment, resource) in changes.resources {
+            if let Some(resource) = resource {
+                self.resources.insert(commitment, resource);
+            }
+        }
+        self.spent.extend(changes.spent);
+        self.commitment_nodes.apply(changes.commitment_nodes);
+        self.nullifier_nodes.apply(changes.nullifier_nodes);
+        self.roots = changes.roots;
+        self.tip = Some(tip);
+        Ok(())
     }
 
     fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError> {

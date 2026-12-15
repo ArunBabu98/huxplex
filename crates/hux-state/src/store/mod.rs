@@ -34,7 +34,7 @@ use hux_types::consensus::{
 
 use crate::{
     error::StoreError,
-    smt::{Child, Node, NodeChanges, NodeKey, NodeSource},
+    smt::{Child, Digest, Node, NodeChanges, NodeKey, NodeSource},
 };
 
 /// The roots of the two sets, as [`Child`]ren, so a store can reopen each tree from them.
@@ -55,11 +55,28 @@ impl SetRoots {
 
     /// `state_root = H(state-root, commitment_root ‖ nullifier_root)` (G3 decision D6).
     pub fn state_root(&self) -> Hash32 {
-        let mut input = [0u8; 64];
-        input[..32].copy_from_slice(&self.commitments.digest());
-        input[32..].copy_from_slice(&self.nullifiers.digest());
-        state_hasher().hash(HashDomain::STATE_ROOT, &input)
+        state_root_of(&self.commitments.digest(), &self.nullifiers.digest())
     }
+}
+
+/// `state_root` from the two set roots as digests (decision D6): what [`SetRoots::state_root`]
+/// computes, for callers that hold digests, such as a snapshot's reference roots.
+pub fn state_root_of(commitment_root: &Digest, nullifier_root: &Digest) -> Hash32 {
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(commitment_root);
+    input[32..].copy_from_slice(nullifier_root);
+    state_hasher().hash(HashDomain::STATE_ROOT, &input)
+}
+
+/// What one [`StateStore::prune_witnesses`] removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Stored blocks rewritten without their witnesses.
+    pub blocks: u64,
+    /// Witnesses dropped, over all their transactions.
+    pub witnesses: u64,
+    /// Bytes the stored blocks' canonical encodings shrank by.
+    pub bytes: u64,
 }
 
 /// Everything one commit changes, computed by a [`crate::state::PendingState`].
@@ -139,6 +156,30 @@ pub trait StateStore {
     fn scan_nodes(&self, set: SetKind, visit: Visit<'_, (NodeKey, Node)>)
     -> Result<(), StoreError>;
 
+    /// The height at or below which every stored block has had its witnesses pruned, `None` if
+    /// none has.
+    fn pruned_through(&self) -> Result<Option<u64>, StoreError>;
+
+    /// Drops the witnesses of every stored block at or below `through`, **atomically**, and
+    /// records `through` as [`Self::pruned_through`]. Headers, transaction bodies, outputs and
+    /// QCs are kept, so block ids, `TxId`s and `tx_root`s are unchanged, and no state is touched
+    /// (G3-T4, decision D12).
+    ///
+    /// Incremental and monotone: only blocks above the previous mark are rewritten, and a
+    /// `through` at or below it prunes nothing. Refused as [`StoreError::Inconsistent`] before
+    /// genesis or above the tip. Whether `through` is final is the caller's to know: see
+    /// [`crate::ledger::Ledger::prune_witnesses`].
+    fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError>;
+
+    /// Fills an **empty** store with a restored state, atomically: `changes` (sets and trees,
+    /// with no block) and `tip` as the tip, with no block stored at or below it. The commit a
+    /// snapshot restore ends in ([`crate::snapshot`], decision D13).
+    ///
+    /// Refused as [`StoreError::Inconsistent`], writing nothing, unless the store is empty,
+    /// `changes` is based on the empty state and carries no block, and `tip`'s `state_root` is
+    /// `changes.roots`'.
+    fn restore(&mut self, changes: StateChanges, tip: BlockHeader) -> Result<(), StoreError>;
+
     /// Applies `changes` atomically.
     ///
     /// Refuses them as [`StoreError::Stale`] if `changes.base` or `changes.base_tip` is not what
@@ -173,6 +214,61 @@ pub fn check_extends(
         ));
     }
     Ok(())
+}
+
+/// Whether a store with `roots` and `tip` may [`StateStore::restore`] `changes` with `tip`
+/// `restored`: every store's check, shared.
+pub fn check_restore(
+    roots: &SetRoots,
+    tip: Option<&BlockHeader>,
+    changes: &StateChanges,
+    restored: &BlockHeader,
+) -> Result<(), StoreError> {
+    if *roots != SetRoots::EMPTY || tip.is_some() {
+        return Err(StoreError::Inconsistent(
+            "a snapshot is restored only into an empty store".into(),
+        ));
+    }
+    if changes.base != SetRoots::EMPTY || changes.base_tip.is_some() || changes.block.is_some() {
+        return Err(StoreError::Inconsistent(
+            "restored changes must start from the empty state and carry no block".into(),
+        ));
+    }
+    if restored.state_root != changes.roots.state_root() {
+        return Err(StoreError::Inconsistent(
+            "the restored tip does not carry the restored state's root".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a store with `tip` may prune witnesses through `through`: every store's check, shared.
+pub fn check_prune(tip: Option<&BlockHeader>, through: u64) -> Result<(), StoreError> {
+    match tip {
+        Some(tip) if through <= tip.height => Ok(()),
+        Some(tip) => Err(StoreError::Inconsistent(format!(
+            "cannot prune through height {through}, above the tip at {}",
+            tip.height
+        ))),
+        None => Err(StoreError::Inconsistent(
+            "nothing to prune before genesis".into(),
+        )),
+    }
+}
+
+/// `block` without its witnesses: every transaction's `witnesses` emptied, everything else as
+/// it was. Returns the witnesses dropped. Shared by every store's
+/// [`StateStore::prune_witnesses`].
+pub fn strip_witnesses(block: &mut Block) -> u64 {
+    block
+        .body
+        .iter_mut()
+        .map(|tx| {
+            let dropped = tx.witnesses.len() as u64;
+            tx.witnesses.clear();
+            dropped
+        })
+        .sum()
 }
 
 /// A store's CommitmentSet tree as a [`NodeSource`].
