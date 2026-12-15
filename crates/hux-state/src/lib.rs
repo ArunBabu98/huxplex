@@ -11,8 +11,14 @@
 //! | Task | Module |
 //! |---|---|
 //! | S3 · the sparse Merkle set | [`smt`] |
+//! | S5 · parameters and weight limits | [`params`] |
+//! | S5 · signature logic, the v1 builtin | [`logic`] |
+//! | S5 · the validity predicate | [`stf`] |
+//! | S5 · the uncommitted overlay, and application | [`state`] |
+//! | S5 · the storage boundary, in memory | [`store`] |
+//! | S5 · building valid transactions | [`builder`] |
 //!
-//! The state-transition function, blocks, persistence and snapshots (S5–S8) land here next.
+//! Blocks and genesis (S6), redb (S7) and snapshots (S8) land here next.
 //!
 //! # Layering
 //!
@@ -20,7 +26,13 @@
 //! domain, and encodings from `hux-types`' one `Codec`. This crate names neither `blake3` nor
 //! `postcard` (`scripts/check-primitive-encapsulation.sh`).
 
+pub mod builder;
 pub mod error;
+pub mod logic;
+pub mod params;
 pub mod smt;
+pub mod state;
+pub mod stf;
+pub mod store;
 
 pub use error::StoreError;

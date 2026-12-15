@@ -13,6 +13,12 @@ pub enum StoreError {
     #[error("state store is corrupt: {0}")]
     Corrupt(String),
 
+    /// Changes computed against roots that are no longer the committed ones: another commit got
+    /// there first. Recompute them against the current state (see `store` § optimistic
+    /// concurrency). Not corruption, and not an invalid block.
+    #[error("state changes were computed against roots that are no longer committed")]
+    Stale,
+
     /// The storage backend failed: I/O, or the database refused the operation.
     #[error("state store backend error: {0}")]
     Backend(String),

@@ -1,0 +1,113 @@
+//! The ledger's storage boundary: the [`StateStore`] trait (ADR-0024 §2).
+//!
+//! A store holds the **committed** state: live resources by commitment, spent nullifiers, the
+//! nodes of both sparse Merkle sets, and their roots. Everything uncommitted lives in a
+//! [`crate::state::PendingState`] overlay, and reaches the store only through
+//! [`StateStore::commit`], which MUST apply a [`StateChanges`] atomically: all of it, or none.
+//!
+//! # Optimistic concurrency
+//!
+//! A `StateChanges` names the roots it was computed against (`base`). A store refuses it with
+//! [`StoreError::Stale`] unless those are still the committed roots. Two overlays opened on one
+//! state, each spending the same resource, both validate. Only the first commits; the second is
+//! stale and has to be recomputed, at which point the spend is a double spend. That is the
+//! "two concurrent submissions" shape of G3-T1, enforced where the write happens and not by
+//! caller discipline.
+//!
+//! Implementations: [`memory::MemoryStore`] (tests, property checks) and, from G3 · S7, redb.
+
+pub mod memory;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hux_crypto::{hash::domain::HashDomain, traits::state_hasher};
+use hux_types::consensus::{Hash32, Nullifier, Resource, ResourceCommitment};
+
+use crate::{
+    error::StoreError,
+    smt::{Child, Node, NodeChanges, NodeKey, NodeSource},
+};
+
+/// The roots of the two sets, as [`Child`]ren, so a store can reopen each tree from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SetRoots {
+    /// Root of the CommitmentSet: every live resource's commitment.
+    pub commitments: Child,
+    /// Root of the NullifierSet: every nullifier ever spent.
+    pub nullifiers: Child,
+}
+
+impl SetRoots {
+    /// The roots of an empty ledger.
+    pub const EMPTY: SetRoots = SetRoots {
+        commitments: Child::Empty,
+        nullifiers: Child::Empty,
+    };
+
+    /// `state_root = H(state-root, commitment_root ‖ nullifier_root)` (G3 decision D6).
+    pub fn state_root(&self) -> Hash32 {
+        let mut input = [0u8; 64];
+        input[..32].copy_from_slice(&self.commitments.digest());
+        input[32..].copy_from_slice(&self.nullifiers.digest());
+        state_hasher().hash(HashDomain::STATE_ROOT, &input)
+    }
+}
+
+/// Everything one commit changes, computed by a [`crate::state::PendingState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateChanges {
+    /// The committed roots these changes were computed against. A store whose roots differ
+    /// refuses them as [`StoreError::Stale`].
+    pub base: SetRoots,
+    /// The roots after the changes.
+    pub roots: SetRoots,
+    /// `Some` creates a live resource, `None` consumes one.
+    pub resources: BTreeMap<ResourceCommitment, Option<Resource>>,
+    /// Nullifiers spent by these changes. A nullifier is never un-spent (storage.md: nullifiers
+    /// cannot be pruned).
+    pub spent: BTreeSet<Nullifier>,
+    /// Node writes and deletions in the CommitmentSet's tree.
+    pub commitment_nodes: NodeChanges,
+    /// Node writes and deletions in the NullifierSet's tree.
+    pub nullifier_nodes: NodeChanges,
+}
+
+/// Committed ledger state.
+pub trait StateStore {
+    /// The live resource committed to by `commitment`, if any.
+    fn resource(&self, commitment: &ResourceCommitment) -> Result<Option<Resource>, StoreError>;
+
+    /// Whether `nullifier` has been spent.
+    fn is_spent(&self, nullifier: &Nullifier) -> Result<bool, StoreError>;
+
+    /// A node of the CommitmentSet's tree.
+    fn commitment_node(&self, at: &NodeKey) -> Result<Option<Node>, StoreError>;
+
+    /// A node of the NullifierSet's tree.
+    fn nullifier_node(&self, at: &NodeKey) -> Result<Option<Node>, StoreError>;
+
+    /// The committed roots.
+    fn roots(&self) -> Result<SetRoots, StoreError>;
+
+    /// Applies `changes` atomically, or refuses them as [`StoreError::Stale`] if `changes.base`
+    /// is not the committed roots.
+    fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError>;
+}
+
+/// A store's CommitmentSet tree as a [`NodeSource`].
+pub struct CommitmentNodes<'a, S: ?Sized>(pub &'a S);
+
+impl<S: StateStore + ?Sized> NodeSource for CommitmentNodes<'_, S> {
+    fn node(&self, at: &NodeKey) -> Result<Option<Node>, StoreError> {
+        self.0.commitment_node(at)
+    }
+}
+
+/// A store's NullifierSet tree as a [`NodeSource`].
+pub struct NullifierNodes<'a, S: ?Sized>(pub &'a S);
+
+impl<S: StateStore + ?Sized> NodeSource for NullifierNodes<'_, S> {
+    fn node(&self, at: &NodeKey) -> Result<Option<Node>, StoreError> {
+        self.0.nullifier_node(at)
+    }
+}
