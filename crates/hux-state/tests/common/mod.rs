@@ -1,6 +1,14 @@
-//! Shared fixtures for the `hux-state` integration tests: keys, a genesis, and helpers that build
-//! and commit transactions. Each test file uses a subset, hence the `allow`.
+//! Shared fixtures for the `hux-state` integration tests: keys, a genesis, helpers that build
+//! and commit transactions and blocks, a fixture chain any store can hold, and temporary
+//! directories. Each test file uses a subset, hence the `allow`.
 #![allow(dead_code)]
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use hux_crypto::{
     context::Network,
@@ -10,14 +18,18 @@ use hux_crypto::{
 };
 use hux_state::{
     builder,
+    ledger::{GenesisConfig, Ledger, Proposal},
     logic::owned_resource,
     params::LedgerParams,
     smt::reference_root,
     state::PendingState,
     stf::StfError,
-    store::{StateStore, memory::MemoryStore},
+    store::{StateStore, audit, memory::MemoryStore},
 };
-use hux_types::consensus::{Hash32, Resource, Transaction};
+use hux_types::consensus::{
+    Block, BlockHeader, BlockId, CausalStamp, Hash32, QuorumCertificate, Resource, Transaction,
+    ValidatorId, Vote, VotePhase,
+};
 
 /// The network every fixture signs for.
 pub const NET: Network = Network::Testnet;
@@ -69,9 +81,11 @@ pub fn genesis(resources: &[Resource]) -> MemoryStore {
     store
 }
 
-/// The stored roots are the reference roots of the stored sets, and every live resource is
-/// stored under its own commitment.
+/// The stored roots are the reference roots of the stored sets, every live resource is stored
+/// under its own commitment, and the store passes the full [`audit`] (S7): no orphan or missing
+/// node, and the tip carries the stored roots.
 pub fn assert_roots_match_sets(store: &MemoryStore) {
+    audit(store).expect("the store fails its audit");
     let roots = store.roots().unwrap();
     let live: Vec<[u8; 32]> = store.live_resources().keys().map(|c| c.0).collect();
     let spent: Vec<[u8; 32]> = store.spent_nullifiers().iter().map(|n| n.0).collect();
@@ -120,5 +134,157 @@ impl World {
             b,
             store,
         }
+    }
+}
+
+// ─── Blocks and the fixture chain (S6, S7) ──────────────────────────────────────────────────
+
+/// The suite headers and QCs are signed under.
+pub fn header_suite() -> AlgoSuite {
+    AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1)
+}
+
+/// The genesis config every fixture chain starts from, allocating `allocations`.
+pub fn config(allocations: Vec<Resource>) -> GenesisConfig {
+    GenesisConfig {
+        suite: header_suite(),
+        allocations,
+        causal_stamp: CausalStamp {
+            vclock: BTreeMap::from([(0, 0)]),
+            hlc: 1_800_000_000_000,
+        },
+        timestamp: 1_800_000_000,
+    }
+}
+
+/// A one-signer certificate for `tip`. Its signatures and quorum are G6's to judge; the ledger
+/// checks only that it is for the tip.
+pub fn qc_for(tip: &BlockHeader) -> QuorumCertificate {
+    qc_at(tip.height, tip.id())
+}
+
+/// A one-signer certificate for the block `block_id` at `height`, matching or not.
+pub fn qc_at(height: u64, block_id: BlockId) -> QuorumCertificate {
+    let validator = key(200);
+    let vote = Vote::sign(
+        &validator,
+        header_suite(),
+        NET,
+        height,
+        0,
+        VotePhase::Commit,
+        block_id,
+        ValidatorId([200; 32]),
+    )
+    .unwrap();
+    QuorumCertificate::from_votes(&[vote]).unwrap()
+}
+
+/// The next block's proposal on `tip`: its QC, and a causal stamp one tick ahead.
+pub fn proposal(tip: &BlockHeader) -> Proposal {
+    let mut causal_stamp = tip.causal_stamp.clone();
+    *causal_stamp.vclock.entry(0).or_default() += 1;
+    causal_stamp.hlc += 1_000;
+    Proposal {
+        qc: qc_for(tip),
+        proposer: ValidatorId([7; 32]),
+        causal_stamp,
+        timestamp: tip.timestamp + 1,
+    }
+}
+
+/// A ledger on `store` at the genesis of the world's four resources.
+pub fn ledger_on<S: StateStore>(store: S, w: &World) -> Ledger<S> {
+    let mut ledger = Ledger::open(store, params());
+    ledger
+        .init_genesis(&config(vec![
+            w.a.clone(),
+            w.a2.clone(),
+            w.g.clone(),
+            w.b.clone(),
+        ]))
+        .unwrap();
+    ledger
+}
+
+/// Proposes `txs` on the tip and applies the block.
+pub fn extend<S: StateStore>(ledger: &mut Ledger<S>, txs: Vec<Transaction>) -> Block {
+    let tip = ledger.tip().unwrap().unwrap();
+    let block = ledger.propose(txs, proposal(&tip)).unwrap();
+    ledger.apply_block(&block).unwrap();
+    block
+}
+
+/// The fixture chain on `store`: genesis, then five blocks of transfers among Alice, Bob and
+/// Carol, one of them empty. Deterministic in everything that reaches a header: TxIds exclude
+/// witnesses, so ML-DSA's randomized signatures do not move any root. Its final root and tip are
+/// pinned in `tests/ledger.rs`.
+pub fn chain_on<S: StateStore>(store: S) -> Ledger<S> {
+    let w = World::new();
+    let carol = key(3);
+    let mut ledger = ledger_on(store, &w);
+    let b1 = owned(&carol, HUX, 70, 40);
+    let a1 = owned(&w.alice, HUX, 30, 41);
+    extend(
+        &mut ledger,
+        vec![transfer(
+            &[w.a.clone()],
+            &[&w.alice],
+            vec![b1.clone(), a1.clone()],
+        )],
+    );
+    let g1 = owned(&w.bob, GOLD, 7, 42);
+    let c1 = owned(&carol, HUX, 50, 43);
+    extend(
+        &mut ledger,
+        vec![
+            transfer(&[w.g.clone()], &[&w.alice], vec![g1.clone()]),
+            transfer(&[w.b.clone()], &[&w.bob], vec![c1.clone()]),
+        ],
+    );
+    extend(&mut ledger, vec![]);
+    let merged = owned(&w.bob, HUX, 120, 44);
+    extend(
+        &mut ledger,
+        vec![transfer(&[b1, c1], &[&carol, &carol], vec![merged.clone()])],
+    );
+    extend(
+        &mut ledger,
+        vec![transfer(
+            &[merged, a1, w.a2.clone()],
+            &[&w.bob, &w.alice, &w.alice],
+            vec![owned(&w.alice, HUX, 250, 45)],
+        )],
+    );
+    ledger
+}
+
+// ─── Temporary directories ──────────────────────────────────────────────────────────────────
+
+/// A fresh directory under cargo's per-target scratch space, removed on drop. Unique per process
+/// and per call, so parallel tests (and the crash test's child processes) never share one.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "hux-state-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }

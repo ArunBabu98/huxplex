@@ -12,95 +12,22 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use common::*;
-use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_state::{
     error::StoreError,
-    ledger::{BlockError, GenesisConfig, InvalidBlock, Ledger, Proposal},
+    ledger::{BlockError, InvalidBlock, Ledger},
     params::LedgerParams,
     state::nullifier_of,
     stf::{Dimension, InvalidTx},
     store::{StateStore, memory::MemoryStore},
 };
-use hux_types::consensus::{
-    Block, BlockHeader, BlockId, CausalStamp, QuorumCertificate, Resource, Transaction,
-    ValidatorId, Vote, VotePhase,
-};
+use hux_types::consensus::{Block, BlockHeader, BlockId, Resource};
 
-fn header_suite() -> AlgoSuite {
-    AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1)
-}
-
-fn config(allocations: Vec<Resource>) -> GenesisConfig {
-    GenesisConfig {
-        suite: header_suite(),
-        allocations,
-        causal_stamp: CausalStamp {
-            vclock: BTreeMap::from([(0, 0)]),
-            hlc: 1_800_000_000_000,
-        },
-        timestamp: 1_800_000_000,
-    }
-}
-
-/// A one-signer certificate for `tip`. Its signatures and quorum are G6's to judge; the ledger
-/// checks only that it is for the tip.
-fn qc_for(tip: &BlockHeader) -> QuorumCertificate {
-    qc_at(tip.height, tip.id())
-}
-
-/// A one-signer certificate for the block `block_id` at `height`, matching or not.
-fn qc_at(height: u64, block_id: BlockId) -> QuorumCertificate {
-    let validator = key(200);
-    let vote = Vote::sign(
-        &validator,
-        header_suite(),
-        NET,
-        height,
-        0,
-        VotePhase::Commit,
-        block_id,
-        ValidatorId([200; 32]),
-    )
-    .unwrap();
-    QuorumCertificate::from_votes(&[vote]).unwrap()
-}
-
-/// The next block's proposal on `tip`: its QC, and a causal stamp one tick ahead.
-fn proposal(tip: &BlockHeader) -> Proposal {
-    let mut causal_stamp = tip.causal_stamp.clone();
-    *causal_stamp.vclock.entry(0).or_default() += 1;
-    causal_stamp.hlc += 1_000;
-    Proposal {
-        qc: qc_for(tip),
-        proposer: ValidatorId([7; 32]),
-        causal_stamp,
-        timestamp: tip.timestamp + 1,
-    }
-}
-
-/// A ledger at genesis over the world's four resources.
+/// A ledger at genesis over the world's four resources, in memory.
 fn ledger(w: &World) -> Ledger<MemoryStore> {
-    let mut ledger = Ledger::open(MemoryStore::new(), params());
-    ledger
-        .init_genesis(&config(vec![
-            w.a.clone(),
-            w.a2.clone(),
-            w.g.clone(),
-            w.b.clone(),
-        ]))
-        .unwrap();
-    ledger
-}
-
-/// Proposes `txs` on the tip and applies the block.
-fn extend(ledger: &mut Ledger<MemoryStore>, txs: Vec<Transaction>) -> Block {
-    let tip = ledger.tip().unwrap().unwrap();
-    let block = ledger.propose(txs, proposal(&tip)).unwrap();
-    ledger.apply_block(&block).unwrap();
-    block
+    ledger_on(MemoryStore::new(), w)
 }
 
 // ─── Genesis ────────────────────────────────────────────────────────────────────────────────
@@ -515,46 +442,9 @@ fn g3_t2_any_order_of_non_conflicting_transactions_gives_one_state() {
 
 // ─── Replay from genesis ────────────────────────────────────────────────────────────────────
 
-/// Five blocks of transfers among Alice, Bob and Carol, deterministic in everything that reaches
-/// a header: TxIds exclude witnesses, so ML-DSA's randomized signatures do not move any root.
+/// The fixture chain (`common::chain_on`), in memory.
 fn build_chain() -> Ledger<MemoryStore> {
-    let w = World::new();
-    let carol = key(3);
-    let mut ledger = ledger(&w);
-    let b1 = owned(&carol, HUX, 70, 40);
-    let a1 = owned(&w.alice, HUX, 30, 41);
-    extend(
-        &mut ledger,
-        vec![transfer(
-            &[w.a.clone()],
-            &[&w.alice],
-            vec![b1.clone(), a1.clone()],
-        )],
-    );
-    let g1 = owned(&w.bob, GOLD, 7, 42);
-    let c1 = owned(&carol, HUX, 50, 43);
-    extend(
-        &mut ledger,
-        vec![
-            transfer(&[w.g.clone()], &[&w.alice], vec![g1.clone()]),
-            transfer(&[w.b.clone()], &[&w.bob], vec![c1.clone()]),
-        ],
-    );
-    extend(&mut ledger, vec![]);
-    let merged = owned(&w.bob, HUX, 120, 44);
-    extend(
-        &mut ledger,
-        vec![transfer(&[b1, c1], &[&carol, &carol], vec![merged.clone()])],
-    );
-    extend(
-        &mut ledger,
-        vec![transfer(
-            &[merged, a1, w.a2.clone()],
-            &[&w.bob, &w.alice, &w.alice],
-            vec![owned(&w.alice, HUX, 250, 45)],
-        )],
-    );
-    ledger
+    chain_on(MemoryStore::new())
 }
 
 #[test]

@@ -458,6 +458,84 @@ fn a_missing_altered_or_substituted_node_is_corrupt() {
     assert!(set.contains(&store, &keys[0]).unwrap());
 }
 
+// ─── The walk (S7) ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_walk_finds_exactly_the_set_and_its_stored_nodes() {
+    let mut rng = Rng(0x3A1C_0000_0000_000B);
+    for _ in 0..50 {
+        let mut store = MemoryNodes::default();
+        let mut set = SparseMerkleSet::new();
+        let mut model = BTreeSet::new();
+        for _ in 0..60 {
+            let (insert, k) = random_step(&mut rng, &model);
+            if insert {
+                set.insert(&store, &k).unwrap();
+                model.insert(k);
+            } else {
+                set.remove(&store, &k).unwrap();
+                model.remove(&k);
+            }
+            store.apply(set.take_changes());
+        }
+        let walk = set.walk(&store).unwrap();
+        assert_eq!(walk.keys, model.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            walk.nodes,
+            store.nodes().keys().copied().collect::<BTreeSet<_>>()
+        );
+    }
+    assert!(
+        SparseMerkleSet::new()
+            .walk(&store_of(&[]))
+            .unwrap()
+            .keys
+            .is_empty()
+    );
+}
+
+/// A store holding exactly `nodes`.
+fn store_of(nodes: &[(NodeKey, Node)]) -> MemoryNodes {
+    let mut store = MemoryNodes::default();
+    store.apply(nodes.iter().map(|(at, node)| (*at, Some(*node))).collect());
+    store
+}
+
+#[test]
+fn a_walk_refuses_trees_no_operation_builds_even_with_consistent_digests() {
+    let root = NodeKey {
+        depth: 0,
+        prefix: [0; 32],
+    };
+    let walk = |node: Node| {
+        SparseMerkleSet::at(Child::Node(node.digest())).walk(&store_of(&[(root, node)]))
+    };
+    let left = key(&[]); // first bit 0
+    let right = key(&[(0, 0x80)]); // first bit 1
+
+    // The control: the canonical two-key tree.
+    let canonical = Node {
+        left: Child::Leaf(left),
+        right: Child::Leaf(right),
+    };
+    assert_eq!(walk(canonical).unwrap().keys, vec![left, right]);
+
+    // One key under a node: a set of one is a leaf, so this root is not the set's root.
+    let lonely = Node {
+        left: Child::Leaf(left),
+        right: Child::Empty,
+    };
+    assert!(matches!(walk(lonely), Err(StoreError::Corrupt(_))));
+    assert_ne!(lonely.digest(), reference_root(&[left]));
+
+    // A leaf on the wrong side: `contains` would look for it on the other one and miss it.
+    let off_path = Node {
+        left: Child::Leaf(right),
+        right: Child::Leaf(left),
+    };
+    assert!(matches!(walk(off_path), Err(StoreError::Corrupt(_))));
+}
+
 #[test]
 fn present_and_absent_keys_are_no_ops() {
     let a = key(&[(0, 1)]);

@@ -18,8 +18,9 @@
 //! | S5 · the storage boundary, in memory | [`store`] |
 //! | S5 · building valid transactions | [`builder`] |
 //! | S6 · blocks, genesis, the ledger | [`ledger`] |
+//! | S7 · the ledger on disk, and a full consistency audit | [`store::redb`], [`store::audit()`] |
 //!
-//! redb (S7) and snapshots (S8) land here next.
+//! Pruning and snapshots (S8) land here next.
 //!
 //! # Layering
 //!

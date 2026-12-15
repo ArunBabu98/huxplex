@@ -46,7 +46,7 @@
 //! [`SparseMerkleSet::take_diff`] for the order-independent net change the ledger commits), or
 //! drops to discard a proposal that failed validation (G3 decision D11).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hux_crypto::{hash::domain::HashDomain, traits::state_hasher};
 
@@ -156,18 +156,38 @@ pub struct NodeKey {
 impl NodeKey {
     /// The position at `depth` on the path to `key`.
     fn on_path(key: &Key, depth: u16) -> NodeKey {
-        let depth = u8::try_from(depth).expect("an internal node is never deeper than bit 255");
-        let mut prefix = *key;
-        let whole = usize::from(depth / 8);
-        let bits = depth % 8;
+        NodeKey {
+            depth: u8::try_from(depth).expect("an internal node is never deeper than bit 255"),
+            prefix: leading_bits(key, depth),
+        }
+    }
+}
+
+/// `key` with every bit at and beyond `depth` cleared. `depth` may be 256, the whole key.
+pub(crate) fn leading_bits(key: &Key, depth: u16) -> Key {
+    debug_assert!(depth <= KEY_BITS);
+    let mut prefix = *key;
+    let whole = usize::from(depth / 8);
+    let bits = depth % 8;
+    if whole < prefix.len() {
         if bits > 0 {
             prefix[whole] &= 0xFF << (8 - bits);
             prefix[whole + 1..].fill(0);
         } else {
             prefix[whole..].fill(0);
         }
-        NodeKey { depth, prefix }
     }
+    prefix
+}
+
+/// Everything a committed tree holds, found by walking it from its root: what
+/// [`SparseMerkleSet::walk`] returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Walk {
+    /// Every key in the set, ascending.
+    pub keys: Vec<Key>,
+    /// The position of every internal node reachable from the root.
+    pub nodes: BTreeSet<NodeKey>,
 }
 
 /// Read access to committed nodes: the in-memory store in tests, the database in a node (S7).
@@ -280,6 +300,68 @@ impl SparseMerkleSet {
     /// The uncommitted changes, without taking them.
     pub fn changes(&self) -> &NodeChanges {
         &self.changes
+    }
+
+    /// Every key and every node position of the set, found by walking the whole tree from its
+    /// root, with each node checked as it is loaded. O(n), for audits (G3-T5) and snapshots (S8),
+    /// never on the block path.
+    ///
+    /// Checks what the incremental operations rely on and never re-check:
+    ///
+    /// - every node matches the digest its parent recorded (as every load does);
+    /// - every node sits at the position its path names, and every leaf's key lies on that path,
+    ///   so `contains` would find it;
+    /// - the tree is **canonical**: every internal node holds at least two keys. A node with one
+    ///   key would give a root different from [`reference_root`] for the same set.
+    ///
+    /// Any failure is [`StoreError::Corrupt`].
+    pub fn walk(&self, source: &dyn NodeSource) -> Result<Walk, StoreError> {
+        let mut walk = Walk::default();
+        self.walk_at(source, self.root, 0, [0; 32], &mut walk)?;
+        Ok(walk)
+    }
+
+    /// Walks `child`, found at `depth` on the path `prefix`, and returns how many keys it holds.
+    fn walk_at(
+        &self,
+        source: &dyn NodeSource,
+        child: Child,
+        depth: u16,
+        prefix: Key,
+        walk: &mut Walk,
+    ) -> Result<usize, StoreError> {
+        match child {
+            Child::Empty => Ok(0),
+            Child::Leaf(key) => {
+                if leading_bits(&key, depth) != prefix {
+                    return Err(StoreError::Corrupt(format!(
+                        "a leaf at depth {depth} is off its key's path"
+                    )));
+                }
+                walk.keys.push(key);
+                Ok(1)
+            }
+            Child::Node(digest) => {
+                let at = NodeKey {
+                    depth: u8::try_from(depth).map_err(|_| {
+                        StoreError::Corrupt("an internal node below bit 255".into())
+                    })?,
+                    prefix,
+                };
+                let node = self.load(source, &at, &digest)?;
+                walk.nodes.insert(at);
+                let mut right = prefix;
+                right[usize::from(depth / 8)] |= 0x80 >> (depth % 8);
+                let held = self.walk_at(source, node.left, depth + 1, prefix, walk)?
+                    + self.walk_at(source, node.right, depth + 1, right, walk)?;
+                if held < 2 {
+                    return Err(StoreError::Corrupt(format!(
+                        "the node at depth {depth} holds {held} key(s); a canonical node holds two or more"
+                    )));
+                }
+                Ok(held)
+            }
+        }
     }
 
     /// The new subtree after inserting `key` into `child` at `depth`, or `None` if it is present.

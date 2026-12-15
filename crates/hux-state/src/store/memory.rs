@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hux_types::consensus::{Block, BlockHeader, Nullifier, Resource, ResourceCommitment};
 
-use super::{SetRoots, StateChanges, StateStore, check_extends};
+use super::{SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends};
 use crate::{
     error::StoreError,
     smt::{MemoryNodes, Node, NodeKey, NodeSource},
@@ -85,6 +85,36 @@ impl StateStore for MemoryStore {
 
     fn block(&self, height: u64) -> Result<Option<Block>, StoreError> {
         Ok(self.blocks.get(&height).cloned())
+    }
+
+    fn scan_resources(
+        &self,
+        visit: Visit<'_, (ResourceCommitment, Resource)>,
+    ) -> Result<(), StoreError> {
+        self.resources
+            .iter()
+            .try_for_each(|(commitment, resource)| visit((*commitment, resource.clone())))
+    }
+
+    fn scan_spent(&self, visit: Visit<'_, Nullifier>) -> Result<(), StoreError> {
+        self.spent
+            .iter()
+            .try_for_each(|nullifier| visit(*nullifier))
+    }
+
+    fn scan_nodes(
+        &self,
+        set: SetKind,
+        visit: Visit<'_, (NodeKey, Node)>,
+    ) -> Result<(), StoreError> {
+        let nodes = match set {
+            SetKind::Commitments => &self.commitment_nodes,
+            SetKind::Nullifiers => &self.nullifier_nodes,
+        };
+        nodes
+            .nodes()
+            .iter()
+            .try_for_each(|(at, node)| visit((*at, *node)))
     }
 
     fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError> {

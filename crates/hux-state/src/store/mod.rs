@@ -16,9 +16,14 @@
 //! "two concurrent submissions" shape of G3-T1, enforced where the write happens and not by
 //! caller discipline.
 //!
-//! Implementations: [`memory::MemoryStore`] (tests, property checks) and, from G3 · S7, redb.
+//! Implementations: [`memory::MemoryStore`] (tests, property checks) and [`redb::RedbStore`] (a
+//! node's disk). [`audit()`] checks either one against itself.
 
+pub mod audit;
 pub mod memory;
+pub mod redb;
+
+pub use audit::{Audit, audit};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,6 +87,19 @@ pub struct StateChanges {
     pub block: Option<Block>,
 }
 
+/// One of the two sets, where a method serves either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SetKind {
+    /// The CommitmentSet: live resources.
+    Commitments,
+    /// The NullifierSet: spent nullifiers.
+    Nullifiers,
+}
+
+/// A visitor over a scan, given each item by value. Returning an error stops the scan and
+/// returns that error.
+pub type Visit<'v, T> = &'v mut dyn FnMut(T) -> Result<(), StoreError>;
+
 /// Committed ledger state.
 pub trait StateStore {
     /// The live resource committed to by `commitment`, if any.
@@ -104,6 +122,22 @@ pub trait StateStore {
 
     /// The committed block at `height`, as stored: after S8, possibly with its witnesses pruned.
     fn block(&self, height: u64) -> Result<Option<Block>, StoreError>;
+
+    /// Visits every live resource with its commitment, in ascending commitment order.
+    ///
+    /// The three `scan_` methods read the whole store: they are for [`audit()`] and snapshots
+    /// (S8), never for the block path.
+    fn scan_resources(
+        &self,
+        visit: Visit<'_, (ResourceCommitment, Resource)>,
+    ) -> Result<(), StoreError>;
+
+    /// Visits every spent nullifier, in ascending order.
+    fn scan_spent(&self, visit: Visit<'_, Nullifier>) -> Result<(), StoreError>;
+
+    /// Visits every stored node of `set`'s tree with its position, in ascending position order.
+    fn scan_nodes(&self, set: SetKind, visit: Visit<'_, (NodeKey, Node)>)
+    -> Result<(), StoreError>;
 
     /// Applies `changes` atomically.
     ///
