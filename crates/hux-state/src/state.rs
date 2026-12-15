@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hux_types::consensus::{Hash32, Nullifier, Resource, ResourceCommitment, Transaction};
+use hux_types::consensus::{BlockId, Hash32, Nullifier, Resource, ResourceCommitment, Transaction};
 
 use crate::{
     error::StoreError,
@@ -40,6 +40,7 @@ use crate::{
 pub struct PendingState<'s, S: StateStore + ?Sized> {
     store: &'s S,
     base: SetRoots,
+    base_tip: Option<BlockId>,
     resources: BTreeMap<ResourceCommitment, Option<Resource>>,
     spent: BTreeSet<Nullifier>,
     commitments: SparseMerkleSet,
@@ -50,9 +51,11 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
     /// An empty overlay on `store`'s committed state.
     pub fn open(store: &'s S) -> Result<Self, StoreError> {
         let base = store.roots()?;
+        let base_tip = store.tip()?.map(|header| header.id());
         Ok(PendingState {
             store,
             base,
+            base_tip,
             resources: BTreeMap::new(),
             spent: BTreeSet::new(),
             commitments: SparseMerkleSet::at(base.commitments),
@@ -117,17 +120,35 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         Ok(())
     }
 
-    /// The changes to commit. Their `base` is the roots this overlay was opened on, so a store
-    /// that has moved since refuses them.
-    pub fn into_changes(mut self) -> StateChanges {
-        StateChanges {
-            base: self.base,
-            roots: self.roots(),
-            commitment_nodes: self.commitments.take_changes(),
-            nullifier_nodes: self.nullifiers.take_changes(),
-            resources: self.resources,
-            spent: self.spent,
+    /// The changes to commit, with no block (the ledger attaches one). Their base is the roots
+    /// and tip this overlay was opened on, so a store that has moved since refuses them.
+    ///
+    /// Every part is the exact difference from the store: tree nodes through
+    /// [`SparseMerkleSet::take_diff`], and resources without the ones created and consumed within
+    /// this overlay, which the store never held. So the changes depend only on the base and the
+    /// resulting state, never on the order transactions were applied in (G3-T2).
+    pub fn into_changes(mut self) -> Result<StateChanges, StoreError> {
+        let store = self.store;
+        let roots = self.roots();
+        let commitment_nodes = self.commitments.take_diff(&CommitmentNodes(store))?;
+        let nullifier_nodes = self.nullifiers.take_diff(&NullifierNodes(store))?;
+        let mut resources = BTreeMap::new();
+        for (commitment, resource) in self.resources {
+            // A `None` for a resource the store does not hold was created and consumed here.
+            if resource.is_some() || store.resource(&commitment)?.is_some() {
+                resources.insert(commitment, resource);
+            }
         }
+        Ok(StateChanges {
+            base: self.base,
+            base_tip: self.base_tip,
+            block: None,
+            roots,
+            commitment_nodes,
+            nullifier_nodes,
+            resources,
+            spent: self.spent,
+        })
     }
 
     /// Removes a live resource and spends its nullifier. Validation has established both facts;

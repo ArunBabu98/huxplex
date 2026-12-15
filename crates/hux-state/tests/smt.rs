@@ -314,6 +314,85 @@ fn nothing_reaches_the_store_until_committed_and_batches_commit_alike() {
     }
 }
 
+#[test]
+fn the_diff_depends_on_the_result_and_never_on_the_route() {
+    let mut rng = Rng(0xD1FF_0000_0000_0009);
+    for _ in 0..40 {
+        // A committed base, then a target that keeps some keys, drops others and adds new ones.
+        let base_keys: Vec<Key> = (0..30).map(|_| rng.key()).collect();
+        let (base_set, base_store) = build(&base_keys);
+        let mut target: BTreeSet<Key> = base_keys.iter().copied().skip(10).collect();
+        let near = base_keys[15];
+        target.extend((0..10).map(|_| rng.key()));
+        target.extend((0..5).map(|_| rng.neighbour(&near)));
+
+        // Route one: straight there, every change made once.
+        let mut direct = SparseMerkleSet::at(base_set.root_child());
+        for k in &base_keys[..10] {
+            direct.remove(&base_store, k).unwrap();
+        }
+        for k in &target {
+            direct.insert(&base_store, k).unwrap();
+        }
+        let direct_diff = direct.take_diff(&base_store).unwrap();
+
+        // Route two: a detour through keys that come and go, and base keys removed and restored,
+        // which leaves no-op entries in the raw changes (a deletion of a node the store never had,
+        // a write of the node it already has).
+        let mut detour = SparseMerkleSet::at(base_set.root_child());
+        let passing: Vec<Key> = (0..12).map(|_| rng.neighbour(&near)).collect();
+        for k in &passing {
+            detour.insert(&base_store, k).unwrap();
+        }
+        for k in &base_keys {
+            detour.remove(&base_store, k).unwrap();
+        }
+        let mut order: Vec<Key> = target.iter().copied().collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i + 1));
+        }
+        for k in &order {
+            detour.insert(&base_store, k).unwrap();
+        }
+        for k in passing.iter().filter(|k| !target.contains(*k)) {
+            detour.remove(&base_store, k).unwrap();
+        }
+        assert_eq!(detour.root(), direct.root());
+        let detour_diff = detour.take_diff(&base_store).unwrap();
+        assert!(
+            detour.changes().is_empty(),
+            "take_diff left the overlay full"
+        );
+
+        assert_eq!(detour_diff, direct_diff, "the diff followed the route");
+        for (at, node) in &detour_diff {
+            assert_ne!(
+                base_store.nodes().get(at).copied(),
+                *node,
+                "a no-op entry survived"
+            );
+        }
+        // And it is the right diff: applied to the base, it gives a fresh build of the target.
+        let mut store = base_store.clone();
+        store.apply(detour_diff);
+        let keys: Vec<Key> = target.into_iter().collect();
+        assert_eq!(store, build(&keys).1);
+    }
+
+    // A key added and removed within one overlay changes nothing at all.
+    let (set, store) = build(&[[0x11; 32], [0x22; 32]]);
+    let mut round_trip = SparseMerkleSet::at(set.root_child());
+    round_trip.insert(&store, &[0x12; 32]).unwrap();
+    round_trip.remove(&store, &[0x11; 32]).unwrap();
+    round_trip.insert(&store, &[0x11; 32]).unwrap();
+    round_trip.remove(&store, &[0x12; 32]).unwrap();
+    assert!(
+        !round_trip.changes().is_empty(),
+        "the route left no trace to remove"
+    );
+    assert!(round_trip.take_diff(&store).unwrap().is_empty());
+}
+
 // ─── Integrity ──────────────────────────────────────────────────────────────────────────────
 
 /// A store that serves one wrong answer.

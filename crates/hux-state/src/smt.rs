@@ -42,7 +42,8 @@
 //! # Writes
 //!
 //! A [`SparseMerkleSet`] never writes to its [`NodeSource`]. Changes accumulate in an overlay that
-//! the caller commits atomically with the rest of a block ([`SparseMerkleSet::take_changes`]), or
+//! the caller commits atomically with the rest of a block ([`SparseMerkleSet::take_changes`], or
+//! [`SparseMerkleSet::take_diff`] for the order-independent net change the ledger commits), or
 //! drops to discard a proposal that failed validation (G3 decision D11).
 
 use std::collections::BTreeMap;
@@ -255,6 +256,25 @@ impl SparseMerkleSet {
     /// set is out of step with its store and the next load reports [`StoreError::Corrupt`].
     pub fn take_changes(&mut self) -> NodeChanges {
         std::mem::take(&mut self.changes)
+    }
+
+    /// The uncommitted changes reduced to **exactly the difference** from `source`: a write only
+    /// where the node differs from the committed one, a deletion only where a committed node goes
+    /// away. Leaves the overlay empty.
+    ///
+    /// [`Self::take_changes`] can also hold no-op entries: a node created and deleted within one
+    /// overlay leaves a deletion of a node the store never had, and a node changed and changed
+    /// back leaves a write of what is already there. Which no-ops appear depends on the order of
+    /// operations, while the diff does not. So two overlays that reach one set from one base,
+    /// by any route, commit identical changes (G3-T2). Costs one read per touched node.
+    pub fn take_diff(&mut self, source: &dyn NodeSource) -> Result<NodeChanges, StoreError> {
+        let mut diff = NodeChanges::new();
+        for (at, node) in self.take_changes() {
+            if source.node(&at)? != node {
+                diff.insert(at, node);
+            }
+        }
+        Ok(diff)
     }
 
     /// The uncommitted changes, without taking them.

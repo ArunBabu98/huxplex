@@ -186,7 +186,7 @@ fn g3_t3_no_transaction_creates_or_destroys_value() {
         let mut pending = PendingState::open(&store).unwrap();
         match (attack, pending.apply(&params(), &tx)) {
             (None, Ok(_)) => {
-                let changes = pending.into_changes();
+                let changes = pending.into_changes().unwrap();
                 store.commit(changes).unwrap();
                 accepted += 1;
             }

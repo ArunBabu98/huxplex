@@ -141,7 +141,7 @@ fn g3_t1_two_concurrent_submissions() {
     let mut two = PendingState::open(&w.store).unwrap();
     one.apply(&params(), &to_bob).unwrap();
     two.apply(&params(), &to_alice).unwrap();
-    let (one, two) = (one.into_changes(), two.into_changes());
+    let (one, two) = (one.into_changes().unwrap(), two.into_changes().unwrap());
 
     // Only the first commit lands. The second was computed against a state that no longer exists.
     w.store.commit(one).unwrap();

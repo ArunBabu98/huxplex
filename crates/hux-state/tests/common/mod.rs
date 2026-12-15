@@ -54,7 +54,7 @@ pub fn commit_block(store: &mut MemoryStore, txs: &[Transaction]) -> Result<(), 
     for tx in txs {
         pending.apply(&params(), tx)?;
     }
-    let changes = pending.into_changes();
+    let changes = pending.into_changes()?;
     store.commit(changes)?;
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn genesis(resources: &[Resource]) -> MemoryStore {
     let mut store = MemoryStore::new();
     let mut pending = PendingState::open(&store).unwrap();
     pending.allocate(&params(), resources).unwrap();
-    let changes = pending.into_changes();
+    let changes = pending.into_changes().unwrap();
     store.commit(changes).unwrap();
     store
 }

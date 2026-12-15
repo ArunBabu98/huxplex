@@ -1,16 +1,18 @@
 //! The ledger's storage boundary: the [`StateStore`] trait (ADR-0024 §2).
 //!
 //! A store holds the **committed** state: live resources by commitment, spent nullifiers, the
-//! nodes of both sparse Merkle sets, and their roots. Everything uncommitted lives in a
+//! nodes of both sparse Merkle sets, their roots, and the chain those roots belong to: every
+//! committed block by height, and the tip. Everything uncommitted lives in a
 //! [`crate::state::PendingState`] overlay, and reaches the store only through
 //! [`StateStore::commit`], which MUST apply a [`StateChanges`] atomically: all of it, or none.
 //!
 //! # Optimistic concurrency
 //!
-//! A `StateChanges` names the roots it was computed against (`base`). A store refuses it with
-//! [`StoreError::Stale`] unless those are still the committed roots. Two overlays opened on one
-//! state, each spending the same resource, both validate. Only the first commits; the second is
-//! stale and has to be recomputed, at which point the spend is a double spend. That is the
+//! A `StateChanges` names the roots and the tip it was computed against (`base`, `base_tip`). A
+//! store refuses it with [`StoreError::Stale`] unless those are still the committed ones. Two
+//! overlays opened on one state, each spending the same resource, both validate. Only the first
+//! commits; the second is stale and has to be recomputed, at which point the spend is a double
+//! spend. That is the
 //! "two concurrent submissions" shape of G3-T1, enforced where the write happens and not by
 //! caller discipline.
 //!
@@ -21,7 +23,9 @@ pub mod memory;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hux_crypto::{hash::domain::HashDomain, traits::state_hasher};
-use hux_types::consensus::{Hash32, Nullifier, Resource, ResourceCommitment};
+use hux_types::consensus::{
+    Block, BlockHeader, BlockId, Hash32, Nullifier, Resource, ResourceCommitment,
+};
 
 use crate::{
     error::StoreError,
@@ -59,6 +63,9 @@ pub struct StateChanges {
     /// The committed roots these changes were computed against. A store whose roots differ
     /// refuses them as [`StoreError::Stale`].
     pub base: SetRoots,
+    /// The committed tip these changes were computed on, `None` before genesis. Checked with
+    /// `base`.
+    pub base_tip: Option<BlockId>,
     /// The roots after the changes.
     pub roots: SetRoots,
     /// `Some` creates a live resource, `None` consumes one.
@@ -70,6 +77,9 @@ pub struct StateChanges {
     pub commitment_nodes: NodeChanges,
     /// Node writes and deletions in the NullifierSet's tree.
     pub nullifier_nodes: NodeChanges,
+    /// The block these changes are, which becomes the new tip. `None` only for state changes
+    /// outside a chain (the S5 transaction tests); the [`crate::ledger::Ledger`] always sets it.
+    pub block: Option<Block>,
 }
 
 /// Committed ledger state.
@@ -89,9 +99,46 @@ pub trait StateStore {
     /// The committed roots.
     fn roots(&self) -> Result<SetRoots, StoreError>;
 
-    /// Applies `changes` atomically, or refuses them as [`StoreError::Stale`] if `changes.base`
-    /// is not the committed roots.
+    /// The header of the last committed block, `None` before genesis.
+    fn tip(&self) -> Result<Option<BlockHeader>, StoreError>;
+
+    /// The committed block at `height`, as stored: after S8, possibly with its witnesses pruned.
+    fn block(&self, height: u64) -> Result<Option<Block>, StoreError>;
+
+    /// Applies `changes` atomically.
+    ///
+    /// Refuses them as [`StoreError::Stale`] if `changes.base` or `changes.base_tip` is not what
+    /// is committed, and as [`StoreError::Inconsistent`] if `changes.block` does not extend the
+    /// tip (the next height, the tip as parent) or does not carry the new roots' `state_root`.
+    /// The second check is the ledger's job, repeated here so that no caller can make the stored
+    /// tip disagree with the stored state, which is the property G3-T5 checks after a crash.
     fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError>;
+}
+
+/// Whether `block` may become the tip after `tip`, carrying `roots`: [`StateStore::commit`]'s
+/// consistency check, shared by every store.
+pub fn check_extends(
+    tip: Option<&BlockHeader>,
+    block: &Block,
+    roots: &SetRoots,
+) -> Result<(), StoreError> {
+    let header = &block.header;
+    let (height, parent) = match tip {
+        Some(tip) => (tip.height.checked_add(1), tip.id()),
+        None => (Some(0), BlockId([0; 32])),
+    };
+    if Some(header.height) != height || header.parent != parent {
+        return Err(StoreError::Inconsistent(format!(
+            "block at height {} does not extend the tip",
+            header.height
+        )));
+    }
+    if header.state_root != roots.state_root() {
+        return Err(StoreError::Inconsistent(
+            "block's state_root is not the committed state's".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A store's CommitmentSet tree as a [`NodeSource`].

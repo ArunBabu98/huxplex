@@ -17,8 +17,9 @@
 //! | S5 · the uncommitted overlay, and application | [`state`] |
 //! | S5 · the storage boundary, in memory | [`store`] |
 //! | S5 · building valid transactions | [`builder`] |
+//! | S6 · blocks, genesis, the ledger | [`ledger`] |
 //!
-//! Blocks and genesis (S6), redb (S7) and snapshots (S8) land here next.
+//! redb (S7) and snapshots (S8) land here next.
 //!
 //! # Layering
 //!
@@ -28,6 +29,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod ledger;
 pub mod logic;
 pub mod params;
 pub mod smt;

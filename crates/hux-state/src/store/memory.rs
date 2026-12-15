@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hux_types::consensus::{Nullifier, Resource, ResourceCommitment};
+use hux_types::consensus::{Block, BlockHeader, Nullifier, Resource, ResourceCommitment};
 
-use super::{SetRoots, StateChanges, StateStore};
+use super::{SetRoots, StateChanges, StateStore, check_extends};
 use crate::{
     error::StoreError,
     smt::{MemoryNodes, Node, NodeKey, NodeSource},
@@ -21,6 +21,10 @@ pub struct MemoryStore {
     commitment_nodes: MemoryNodes,
     nullifier_nodes: MemoryNodes,
     roots: SetRoots,
+    /// Kept apart from `blocks`: a store restored from a snapshot (S8) has a tip but not the
+    /// blocks below it.
+    tip: Option<BlockHeader>,
+    blocks: BTreeMap<u64, Block>,
 }
 
 impl MemoryStore {
@@ -32,6 +36,8 @@ impl MemoryStore {
             commitment_nodes: MemoryNodes::default(),
             nullifier_nodes: MemoryNodes::default(),
             roots: SetRoots::EMPTY,
+            tip: None,
+            blocks: BTreeMap::new(),
         }
     }
 
@@ -73,10 +79,23 @@ impl StateStore for MemoryStore {
         Ok(self.roots)
     }
 
+    fn tip(&self) -> Result<Option<BlockHeader>, StoreError> {
+        Ok(self.tip.clone())
+    }
+
+    fn block(&self, height: u64) -> Result<Option<Block>, StoreError> {
+        Ok(self.blocks.get(&height).cloned())
+    }
+
     fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError> {
-        if changes.base != self.roots {
+        let tip = self.tip()?;
+        if changes.base != self.roots || changes.base_tip != tip.as_ref().map(BlockHeader::id) {
             return Err(StoreError::Stale);
         }
+        if let Some(block) = &changes.block {
+            check_extends(tip.as_ref(), block, &changes.roots)?;
+        }
+        // Nothing below can fail: the commit is all or nothing.
         for (commitment, resource) in changes.resources {
             match resource {
                 Some(resource) => self.resources.insert(commitment, resource),
@@ -87,6 +106,10 @@ impl StateStore for MemoryStore {
         self.commitment_nodes.apply(changes.commitment_nodes);
         self.nullifier_nodes.apply(changes.nullifier_nodes);
         self.roots = changes.roots;
+        if let Some(block) = changes.block {
+            self.tip = Some(block.header.clone());
+            self.blocks.insert(block.header.height, block);
+        }
         Ok(())
     }
 }

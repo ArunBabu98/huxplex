@@ -19,6 +19,12 @@ pub enum StoreError {
     #[error("state changes were computed against roots that are no longer committed")]
     Stale,
 
+    /// Changes that contradict the store or themselves: a block that does not extend the tip, or
+    /// whose `state_root` is not the state committed with it. A caller bug, refused before
+    /// anything is written.
+    #[error("state changes are inconsistent: {0}")]
+    Inconsistent(String),
+
     /// The storage backend failed: I/O, or the database refused the operation.
     #[error("state store backend error: {0}")]
     Backend(String),
