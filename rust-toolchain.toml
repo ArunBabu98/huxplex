@@ -1,7 +1,12 @@
 # Pinned toolchain for reproducible builds.
 # Edition 2024 (Cargo.toml) requires Rust >= 1.85. We pin a concrete stable
 # release as the MSRV so CI, contributors, and audits all build identically.
+#
+# 1.88.0 since ADR-0023 (from 1.85.0): libp2p 0.57, the first release line carrying the fix for
+# RUSTSEC-2026-0534 (unbounded GossipSub PRUNE backoff state), requires it. A bump is never
+# routine: it changes codegen, so it moves the reproducible-build container digest in
+# .github/workflows/ci.yml (G0-7) with it, and G0-T2 must be re-run.
 [toolchain]
-channel = "1.85.0"
+channel = "1.88.0"
 components = ["rustfmt", "clippy"]
 profile = "default"

@@ -233,7 +233,7 @@ fn test_ten_validators_each_with_unique_peer_id_and_valid_dht_entries() {
             let dht = DhtEntry::sign(
                 &kp,
                 pid.id.to_vec(),
-                format!("192.168.1.{}:30333", i).into_bytes(),
+                format!("192.168.1.{i}:30333").into_bytes(),
                 "mainnet",
             )
             .unwrap();

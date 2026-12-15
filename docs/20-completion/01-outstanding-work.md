@@ -55,9 +55,23 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    seed. `Keypair::generate` refuses rather than inventing a derivation;
    `Keypair::generate_from_seed` takes the 48 bytes. The `Identity` key's derivation needs
    specifying before validator registration exists. **Owner: crypto.**
-4. **`multibase` is pinned at 0.9.2** in `Cargo.lock` because `base45` 3.2 needs rustc 1.88
+4. ~~**`multibase` is pinned at 0.9.2** in `Cargo.lock` because `base45` 3.2 needs rustc 1.88
    without declaring it. A `cargo update` without `--precise` will break the 1.85 build; the pin
-   lifts when the toolchain moves. **Owner: build.**
+   lifts when the toolchain moves. **Owner: build.**~~ **Closed 2026-12-15:** the toolchain moved
+   to 1.88.0 ([ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md)) and `multibase` to 0.9.3.
+
+## Dependency advisories — 2026-12-15
+
+The weekly `Security` run on `master` failed from 2026-11-23: fourteen RustSec advisories against
+nine crates, and one yanked release, published after Layer 0 closed. **All fixed, none ignored**,
+by [ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md). The one that mattered most,
+RUSTSEC-2026-0534, is a remote memory-exhaustion through GossipSub PRUNE backoffs. Fixing it
+required libp2p 0.57, and with it rustc 1.88. `bip32` 0.6 retired the `crypto-bigint` timing
+advisory, with every derived seed proven byte-identical.
+
+> **The lesson is about the alarm, not the advisories.** The scheduled job went red four weeks
+> running and nothing noticed, because a scheduled failure notifies no one who is not watching
+> the Actions tab. A failing `Security` run should be treated like a failing gate.
 
 ---
 

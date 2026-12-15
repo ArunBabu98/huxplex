@@ -163,6 +163,9 @@ driven directly, so Huxplex constructs the `(PeerId, StreamMuxerBox)` pair itsel
 > `rust-toolchain.toml` pins **1.85.0**. The toolchain bump is an input to the reproducible-build
 > recipe, so **G0-T2 must be re-verified** at G5 entry — alongside, and kept separate from, the
 > `aws-lc-rs` C-toolchain pin (G0-7).
+>
+> **Resolved 2026-12-15 by [ADR-0023](0023-toolchain-1-88-and-libp2p-0-57.md):** rustc 1.88.0 and
+> libp2p 0.57, taken to fix RUSTSEC-2026-0534 (GossipSub PRUNE backoff DoS); G0-T2 re-verified.
 
 ## Links
 - Amended by [ADR-0019](0019-transport-authentication.md) (transport authentication)

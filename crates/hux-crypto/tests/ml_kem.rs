@@ -32,14 +32,12 @@ fn test_keygen_output_sizes_match_fips203_spec() {
     assert_eq!(
         ek.len(),
         EK_SIZE,
-        "Encapsulation key must be {} bytes",
-        EK_SIZE
+        "Encapsulation key must be {EK_SIZE} bytes"
     );
     assert_eq!(
         dk.len(),
         DK_SIZE,
-        "Decapsulation key must be {} bytes",
-        DK_SIZE
+        "Decapsulation key must be {DK_SIZE} bytes"
     );
 }
 #[test]
@@ -513,10 +511,7 @@ fn test_pqtls_handshake_simulation_both_sides_derive_same_session_key() {
     assert_ne!(key_initiator, [0u8; 32], "Session key must be non-trivial");
 
     println!("✓ PQTLS handshake complete");
-    println!(
-        "  EK: {} B | CT: {} B | SS: 32 B | Session key: 32 B",
-        EK_SIZE, CT_SIZE
-    );
+    println!("  EK: {EK_SIZE} B | CT: {CT_SIZE} B | SS: 32 B | Session key: 32 B");
 }
 
 // ── Group 9: Context binding and replay prevention ────────────────────────
@@ -688,8 +683,7 @@ fn test_kem_and_mldsa_key_sizes_are_distinct_no_type_confusion() {
     );
 
     println!(
-        "✓ No key size collisions — ML-KEM-768: EK={} B DK={} B CT={} B | ML-DSA-44: PK=1312 B SK=2560 B",
-        EK_SIZE, DK_SIZE, CT_SIZE
+        "✓ No key size collisions — ML-KEM-768: EK={EK_SIZE} B DK={DK_SIZE} B CT={CT_SIZE} B | ML-DSA-44: PK=1312 B SK=2560 B"
     );
 }
 

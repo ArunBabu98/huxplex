@@ -229,7 +229,7 @@ G5-T1…T7 and the exit test pass locally (`tests/transport.rs`, `tests/network.
 
 | Choice | Why |
 |---|---|
-| **libp2p 0.56**, not 0.57 | 0.56 / `libp2p-identity` 0.2.14 support the pinned rustc 1.85, so the toolchain bump ADR-0021 anticipated was not needed. The identity multihash works unchanged (I1–I4 tested) |
+| **libp2p 0.56**, not 0.57 | 0.56 / `libp2p-identity` 0.2.14 support the pinned rustc 1.85, so the toolchain bump ADR-0021 anticipated was not needed. The identity multihash works unchanged (I1–I4 tested). **Superseded 2026-12-15 by [ADR-0023](../adr/0023-toolchain-1-88-and-libp2p-0-57.md):** libp2p 0.57 on rustc 1.88, for the GossipSub PRUNE DoS fix (RUSTSEC-2026-0534) |
 | TLS signatures through **libcrux**, empty context | the transport key never leaves `hux-crypto`'s zeroizing types; aws-lc-rs supplies only KEX, AEAD and key schedule. C11 holds the two ML-DSA implementations to identical verdicts |
 | **Dial configs cached per peer** | rustls resumes only under the same verifier `Arc` — a per-dial config silently disabled resumption (found by N7's test) |
 | **Initial padding 1,372 B**, **4-byte connection IDs** | G5-T6 measured the planned 1,350 B / 8-byte IDs at a ≈ 20 B margin, briefly negative. See ADR-0019's 2026-10-07 amendment |
@@ -237,7 +237,7 @@ G5-T1…T7 and the exit test pass locally (`tests/transport.rs`, `tests/network.
 | Kademlia learns addresses from inbound connections | one QUIC socket listens and dials, so a peer's remote address *is* its listen address — libp2p `identify` is not usable (its key check cannot accept an ML-DSA identity) |
 | DHT records must be keyed by their signer's `PeerId` | tightened from SHOULD: it is what makes squatting impossible (G5-T5). Raises an open role/purpose question — see `20-completion/01-outstanding-work.md` |
 | **G0-7**: reproducible job in a digest-pinned container | AWS-LC is compiled from C; `check-reproducible.sh` now compares its rlib too. Reproducible locally |
-| `multibase` held at 0.9.2 | `base45` 3.2 needs rustc 1.88 without declaring it |
+| `multibase` held at 0.9.2 | `base45` 3.2 needs rustc 1.88 without declaring it. **Lifted 2026-12-15** with the 1.88 pin (ADR-0023) |
 
 ## 🎯 Gate tests
 

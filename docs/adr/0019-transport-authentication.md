@@ -289,6 +289,10 @@ and is now the *sole authority* for identity; see
 > toolchain variable beside it: the current libp2p stack requires rustc 1.88 against a pinned
 > 1.85.0. Both are G5-entry work and both feed the reproducible-build recipe; keep them separate
 > so a G0-T2 failure has one cause, not two.
+>
+> **2026-12-15:** the rustc variable moved to 1.88.0, with libp2p 0.57, by
+> [ADR-0023](0023-toolchain-1-88-and-libp2p-0-57.md). The container digest moved with it, as one
+> commit; G0-T2 was re-verified there.
 
 ## Amendment — 2026-10-07: the first-flight budget, measured
 

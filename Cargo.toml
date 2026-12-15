@@ -10,7 +10,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/ArunBabu98/huxplex"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.lints.rust]
 # Principle #8 (docs/01-vision/principles.md): memory safety is a security property.
@@ -31,7 +31,11 @@ hkdf = "0.13.0"
 sha2 = "0.11.0"
 thiserror = "2.0.18"
 hex = "0.4.3"
-bip32 = "0.5.3"
+# HD derivation (ADR-0014). 0.6 moves secp256k1 onto k256 0.14 / crypto-bigint 0.7, retiring the
+# timing advisory on crypto-bigint 0.5 (RUSTSEC-2026-0387, ADR-0023). `alloc` brings back
+# `DerivationPath`, which 0.6 no longer enables by default. Derived seeds are pinned by
+# tests/hd_derivation.rs and the walkthrough, so the upgrade is proven byte-neutral, not assumed.
+bip32 = { version = "0.6.0", default-features = false, features = ["alloc", "secp256k1"] }
 rand = "0.10.0"
 
 # Secret hygiene (docs/18-implementation-plan/01-g0-repository-health.md, G0 item 7).

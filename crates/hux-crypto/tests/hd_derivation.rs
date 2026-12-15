@@ -66,8 +66,7 @@ fn test_bip32_high_index_derivation_produces_valid_keypairs() {
     }
 
     println!(
-        "✓ BIP32-ML high-index derivation: indexes {:?} all produce valid keypairs",
-        boundary_indexes
+        "✓ BIP32-ML high-index derivation: indexes {boundary_indexes:?} all produce valid keypairs"
     );
 }
 
@@ -172,9 +171,7 @@ fn test_hd_wallet_derivation() {
             assert_ne!(
                 validators[i].public_key().bytes,
                 validators[j].public_key().bytes,
-                "Validators {} and {} should have different keys",
-                i,
-                j
+                "Validators {i} and {j} should have different keys"
             );
         }
     }
