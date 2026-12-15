@@ -22,7 +22,21 @@
 //! LogicProof  = kind: u8 ‖ witness: varint u16 ‖ program: len ‖ bytes
 //!               kind 1 = Signature (program empty), kind 2 = Program (witness 0); 0 never
 //! Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
+//!             ‖ outputs: len ‖ Resource…                       (G3 · S1, ADR-0024 §1)
 //! ```
+//!
+//! # Output disclosure (G3, [ADR-0024](../../../../docs/adr/0024-g3-ledger-foundations.md) §1)
+//!
+//! The body names what a transaction creates by **commitment**, the shape a shielded mode needs.
+//! But the ledger needs the resources themselves, to check balance and to record what a later
+//! transaction may spend. `outputs` discloses them: `outputs[i]` MUST open `body.created[i]`,
+//! and this is checked **at decode**, so a `Transaction` whose outputs do not open its
+//! commitments cannot exist, nested in a block or not.
+//!
+//! `outputs` sits outside [`TxId`] and outside the signed bytes, and that costs nothing: by
+//! collision resistance, each commitment has exactly one opening, so the body already fixes
+//! `outputs` uniquely. Unlike witnesses, outputs are **not prunable**: they are the data the next
+//! state is computed from.
 
 use hux_crypto::{
     context::{self, Network, Purpose},
@@ -35,7 +49,7 @@ use hux_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_TRANSACTION_LEN, Nullifier, ResourceCommitment, TxId};
+use super::{MAX_TRANSACTION_LEN, Nullifier, Resource, ResourceCommitment, TxId};
 use crate::{
     codec::{Codec, CodecError, from_canonical, to_canonical},
     wire,
@@ -154,18 +168,93 @@ impl TxBody {
     }
 }
 
+/// A transaction: its body, the signatures over it, and the resources it creates.
+///
+/// Serialized field by field. Deserialized through a private wire form that refuses outputs
+/// that do not open `body.created` (D1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TransactionWire")]
 pub struct Transaction {
     pub body: TxBody,
     /// ML-DSA-44 under `tx:v1` in suite v1. Prunable after finality; outside [`TxId`].
     #[serde(with = "wire::signatures")]
     pub witnesses: Vec<Signature>,
+    /// The created resources, `outputs[i]` opening `body.created[i]`. Outside [`TxId`]; **not**
+    /// prunable (ADR-0024 §1).
+    pub outputs: Vec<Resource>,
+}
+
+/// Outputs that do not open the body's created commitments (ADR-0024 §1): the wrong count, or
+/// an output whose commitment is not the one at its position.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct OutputsMismatch(String);
+
+/// The decode-side form of [`Transaction`]: the same fields in the same order, so the layout is
+/// one layout. [`TryFrom`] adds the one check serde cannot express.
+#[derive(Deserialize)]
+struct TransactionWire {
+    body: TxBody,
+    #[serde(with = "wire::signatures")]
+    witnesses: Vec<Signature>,
+    outputs: Vec<Resource>,
+}
+
+impl TryFrom<TransactionWire> for Transaction {
+    type Error = OutputsMismatch;
+
+    fn try_from(w: TransactionWire) -> Result<Self, OutputsMismatch> {
+        let tx = Transaction {
+            body: w.body,
+            witnesses: w.witnesses,
+            outputs: w.outputs,
+        };
+        tx.check_outputs()?;
+        Ok(tx)
+    }
 }
 
 impl Transaction {
-    /// The transaction's identity — its body's. Unchanged by any change to `witnesses` (G2-T3).
+    /// A transaction over `body` with no witnesses yet, disclosing `outputs`.
+    ///
+    /// Refuses outputs that do not open `body.created`, so a value built here decodes again.
+    pub fn new(body: TxBody, outputs: Vec<Resource>) -> Result<Self, OutputsMismatch> {
+        let tx = Transaction {
+            body,
+            witnesses: Vec::new(),
+            outputs,
+        };
+        tx.check_outputs()?;
+        Ok(tx)
+    }
+
+    /// The transaction's identity — its body's. Unchanged by any change to `witnesses` or
+    /// `outputs` (G2-T3; outputs are fixed by the body in any decodable transaction).
     pub fn id(&self) -> TxId {
         self.body.id()
+    }
+
+    /// ADR-0024 §1: one output per created commitment, in order, each opening its commitment.
+    fn check_outputs(&self) -> Result<(), OutputsMismatch> {
+        let created = &self.body.created;
+        if self.outputs.len() != created.len() {
+            return Err(OutputsMismatch(format!(
+                "{} outputs disclosed for {} created commitments",
+                self.outputs.len(),
+                created.len()
+            )));
+        }
+        if let Some(i) = self
+            .outputs
+            .iter()
+            .zip(created)
+            .position(|(output, commitment)| output.commitment() != *commitment)
+        {
+            return Err(OutputsMismatch(format!(
+                "output {i} does not open created commitment {i}"
+            )));
+        }
+        Ok(())
     }
 
     /// Whether `witnesses[index]` is `key`'s signature over the body on `network`. Which key a

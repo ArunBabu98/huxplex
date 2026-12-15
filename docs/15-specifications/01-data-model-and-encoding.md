@@ -7,8 +7,8 @@
 > [ADR-0003](../adr/0003-state-model-hrm.md) (HRM).
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Status: 🟢 the `Codec` and the
-> wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, 2026-10-08 —
-> implemented on branch `g2b/consensus-encoding`, not yet run in CI).
+> wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, closed in CI
+> 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -63,6 +63,7 @@ stated width; `[u8; 32]` is 32 raw bytes; `len ‖ …` is a varint count. Plan 
 | `proposer: PeerId`, `voter: PeerId` | `ValidatorId` — opaque 32 bytes; derivation left to G6 | a transport `PeerId` is the wrong key's identity — D5 |
 | `vclock: Map<ShardId\|NodeId, u64>` | `BTreeMap<ShardId, u64>` | a single-shard v1 can populate a shard key; `NodeId` was undefined |
 | `qc: QuorumCertificate` | `Option<QuorumCertificate>`, certifying the **parent** | genesis has no parent; HotStuff-2 shape (ADR-0004) — D5 |
+| `created: [Resource]` (transaction-model) | `created` commitments in the body **and** `outputs: [Resource]` after the witnesses | the body stays commitment-only (shielding-ready); the ledger still gets what it must check and store — G3 · S1, [ADR-0024](../adr/0024-g3-ledger-foundations.md) §1 |
 
 ### 3.1 HRM Resource
 ```
@@ -83,12 +84,22 @@ TxBody      = suite: (role = Transaction, version)
 LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
               kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
 Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
-TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses excluded
+            ‖ outputs: len ‖ Resource…                                   // G3, ADR-0024 §1
+TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses and outputs excluded
 ```
 Each witness signs `Codec(TxBody)` under `huxplex-{network}:tx:v1`. Witnesses are outside both the
 signed bytes and `TxId`, so they can be **pruned after finality** without changing transaction
 identity — proven by **G2-T3** in both directions (no witness change moves `TxId`; every body
 field does).
+
+**`outputs` discloses the created resources** (G3 · S1, [ADR-0024](../adr/0024-g3-ledger-foundations.md)
+§1). The body names them by commitment only, which cannot be balance-checked or spent later. A
+decoder MUST refuse a transaction unless `|outputs| = |created|` and
+`ResourceCommitment(outputs[i]) = created[i]` for every `i`, wherever the transaction is nested.
+`outputs` lies outside `TxId` and the signed bytes without adding malleability, because a
+commitment has one opening. Unlike witnesses, outputs are **not** prunable. Added 2026-12-15,
+before anything was deployed: `transaction_v1` and `block_v1` were re-pinned by splicing the
+section into the committed bytes; the pinned `TxId`, commitment and `BlockId` are unchanged.
 
 ### 3.3 Block
 ```

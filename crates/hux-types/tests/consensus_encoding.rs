@@ -70,12 +70,18 @@ fn body() -> TxBody {
     }
 }
 
+/// The resources [`body`] creates, in order: what its outputs disclose (G3 · S1, ADR-0024 §1).
+fn outputs() -> Vec<Resource> {
+    vec![resource(2), resource(3)]
+}
+
 fn transaction() -> Transaction {
     let body = body();
     let witness = body.witness(&kp(1), Network::Testnet).unwrap();
     Transaction {
         body,
         witnesses: vec![witness],
+        outputs: outputs(),
     }
 }
 
@@ -189,6 +195,7 @@ fn g2_t1_round_trip_and_re_encode_stability() {
             ..body()
         },
         witnesses: vec![],
+        outputs: outputs(),
     });
     both_ways(header(u64::MAX));
     both_ways(block());
@@ -314,7 +321,8 @@ fn g2_t2_tags_are_explicit_codes_and_zero_is_never_one() {
     }
 }
 
-/// Encoded length of a transaction's witness list.
+/// Encoded length of everything after a transaction's body: its witnesses and, since G3 · S1, its
+/// outputs. Used to find where the body ends.
 fn wit_len(t: &Transaction) -> usize {
     t.encode().len() - hux_types::codec::to_canonical(&t.body).len()
 }
@@ -498,6 +506,99 @@ fn witnesses_verify_under_tx_v1_on_their_network_only() {
     assert!(
         !changed.verify_witness(0, &key, Network::Testnet).unwrap(),
         "body changed"
+    );
+}
+
+// ─── Output disclosure (G3 · S1, ADR-0024 §1) ────────────────────────────────────────────────
+
+/// Encodes `tx` with its outputs replaced, **bypassing** the constructor's check: the bytes a
+/// hostile peer could send.
+fn with_outputs(tx: &Transaction, outputs: Vec<Resource>) -> Vec<u8> {
+    let mut bytes = hux_types::codec::to_canonical(&tx.body);
+    bytes.extend(hux_types::codec::to_canonical(&(
+        tx.witnesses
+            .iter()
+            .map(|w| (w.scheme.as_u16(), w.bytes.clone()))
+            .collect::<Vec<_>>(),
+        outputs,
+    )));
+    bytes
+}
+
+#[test]
+fn outputs_must_open_the_created_commitments_in_order() {
+    let tx = transaction();
+    assert_eq!(
+        with_outputs(&tx, outputs()),
+        tx.encode(),
+        "the helper spells a valid transaction exactly as encode() does"
+    );
+
+    let mut wrong = outputs();
+    wrong[1].quantity -= 1;
+    let mut reordered = outputs();
+    reordered.reverse();
+    let mut extra = outputs();
+    extra.push(resource(4));
+    for (what, outs) in [
+        ("an output that opens nothing", wrong),
+        ("outputs in the wrong order", reordered),
+        ("a missing output", vec![resource(2)]),
+        ("no outputs", vec![]),
+        ("an extra output", extra),
+    ] {
+        assert!(
+            matches!(
+                Transaction::decode(&with_outputs(&tx, outs.clone())),
+                Err(CodecError::Malformed(_))
+            ),
+            "{what}: accepted alone"
+        );
+        assert!(
+            Transaction::new(tx.body.clone(), outs.clone()).is_err(),
+            "{what}: accepted by the constructor"
+        );
+
+        // Nested: the check lives in Deserialize, so a block cannot carry what a transaction
+        // alone could not.
+        let b = block();
+        let at = b.header.encode().len() + 1;
+        let honest = b.body[0].encode();
+        let mut nested = b.encode();
+        assert_eq!(&nested[at..at + honest.len()], &honest[..]);
+        nested.splice(at..at + honest.len(), with_outputs(&b.body[0], outs));
+        assert!(
+            Block::decode(&nested).is_err(),
+            "{what}: accepted in a block"
+        );
+    }
+}
+
+#[test]
+fn outputs_are_outside_the_txid_and_fixed_by_the_body() {
+    let tx = transaction();
+    assert!(
+        tx.encode()
+            .ends_with(&hux_types::codec::to_canonical(&outputs())),
+        "the encoding is body ‖ witnesses ‖ outputs"
+    );
+    assert!(
+        !hux_types::codec::to_canonical(&tx.body)
+            .windows(5)
+            .any(|w| w == b"datum"),
+        "an output's contents are inside the body"
+    );
+    // Changing an output changes the body's commitment, so the only decodable change to
+    // `outputs` is one that also moves the TxId. The constructor agrees.
+    let mut changed = outputs();
+    changed[0].nonce += 100;
+    assert!(Transaction::new(tx.body.clone(), changed.clone()).is_err());
+    let mut body = tx.body.clone();
+    body.created[0] = changed[0].commitment();
+    assert_ne!(
+        Transaction::new(body, changed).unwrap().id(),
+        tx.id(),
+        "a different output set has a different TxId"
     );
 }
 
