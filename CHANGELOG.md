@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G3 — HRM state and the single-node ledger: exit met in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); closes on review of D5–D13
+### G3 — HRM state and the single-node ledger, closed in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402))
+All five gate tests green on `x86_64`, `aarch64` and `arm64`; plan decisions D5–D13 accepted by the
+owner 2026-12-16.
 Plan: [`docs/18-implementation-plan/06-g3-hrm-state.md`](docs/18-implementation-plan/06-g3-hrm-state.md).
 Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
 

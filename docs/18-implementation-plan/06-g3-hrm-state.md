@@ -10,14 +10,14 @@
 > tree, and the transparent v1 semantics. This file is the *how*: which file, in what order,
 > proven by which test.
 >
-> **Status: 🟦 all ten tasks done, exit met in CI; awaiting the owner's review** on branch
-> `g3/hrm-state`, PR [#30](https://github.com/ArunBabu98/huxplex/pull/30). **All five gate tests,
-> G3-T1 to G3-T5, are green in CI** on the three-architecture matrix: run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) at
-> `2090586`, rustc 1.88.0, every job passed. The test legs ran on `uname -m` = `x86_64`,
-> `aarch64` and `arm64`, each **358 passed · 0 failed · 59 ignored** (355 + 3 doctests). The
-> ledger replays from genesis to a pinned root, and a snapshot restores. S10 brought the specs to
-> what is built (2026-12-16). **G3 closes when the owner accepts D5–D13** (§ *Decisions*), which
-> this plan made and the PR puts up for review. D1–D4 are ADR-0024's, already accepted.
+> **Status: 🟢 CLOSED 2026-12-16 in CI**, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402) on PR
+> [#30](https://github.com/ArunBabu98/huxplex/pull/30) at `2090586`, on rustc 1.88.0. Every job
+> passed. The test legs ran on `uname -m` = `x86_64`, `aarch64` and `arm64`, each **358 passed · 0
+> failed · 59 ignored** (355 + 3 doctests), with the G3 gate suite OK on each. All five gate tests,
+> G3-T1 to G3-T5, are green; the ledger replays from genesis to a pinned root, and a snapshot
+> restores. All ten tasks S1–S10 are done. Decisions D1–D4 are ADR-0024's (accepted 2026-12-15),
+> and **D5–D13 were accepted by the owner on 2026-12-16**. The PR's head after S10 (`05ced58`,
+> docs only) is green on the same matrix: run [49629392879](https://github.com/ArunBabu98/huxplex/actions/runs/49629392879).
 
 ## Why this gate is load-bearing
 
@@ -58,8 +58,9 @@ crates/hux-state/tests/                     # G3-T1…T5, replay; run by scripts
 | **D3** | An owned sparse Merkle set: `EMPTY = 0³²`, a one-key subtree collapses to `H(smt:leaf, k)`, otherwise `H(smt:node, left ‖ right)` |
 | **D4** | Signature logic is the builtin `SIGNATURE_LOGIC_V1`, owner key in `data`; `spender_binding = H(spender-binding, network)`; genesis-only supply, exact per-label balance |
 
-**D5–D13 follow from D1–D4 and the frozen layouts.** They are recorded here so each is made once,
-and they are open to the owner's review in the G3 PR. D12 and D13 were added with S8:
+**D5–D13 follow from D1–D4 and the frozen layouts.** They are recorded here so each is made once.
+D12 and D13 were added with S8. **All nine were accepted by the owner on 2026-12-16**, in the
+review of PR [#30](https://github.com/ArunBabu98/huxplex/pull/30):
 
 | # | Question | Decision | Why |
 |---|---|---|---|
@@ -259,6 +260,8 @@ snapshot restore works. Green in CI on the three-architecture matrix (standing r
   `x86_64` / `aarch64` / `arm64`, 358 · 0 · 59 on each, the gate suite OK on each.
 - [x] **Specs say what is built** (S10): the HRM spec 🟢 per section, with what is stubbed and
   where.
-- [ ] **D5–D13 accepted by the owner** (PR #30 review). A change to D3, D5 or D6 moves the
-  pinned roots and the golden vectors, and a change to D10 moves every transaction's weight, so
-  each would be made, and pinned, before the close.
+- [x] **D5–D13 accepted by the owner**, 2026-12-16, in the review of PR #30. A later change to
+  D3, D5 or D6 moves the pinned roots and golden vectors, and one to D10 moves every
+  transaction's weight: each needs an ADR.
+
+**G3 is closed. G4 (execution) and G6 (consensus) are unblocked.**

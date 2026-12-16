@@ -51,8 +51,8 @@ message *types* but no actual swarm, transport, or peer state machine.
 > 2026-10-08**, green on the three-architecture CI matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). The transport exists:
 > QUIC with native ML-DSA-44 TLS certificates, GossipSub and Kademlia, tested against a live
 > attacker peer. Beyond Layer 0, **G2b** (the consensus encoding) closed 2026-12-15. **G3**, a
-> single-shard HRM ledger on redb with post-finality witness pruning and snapshots, met its exit
-> in CI on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)), pending review of its decisions. The table
+> single-shard HRM ledger on redb with post-finality witness pruning and snapshots, closed in CI
+> on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). The table
 > and the paragraph above are the 2026-09 baseline: a ledger and a storage engine now exist;
 > consensus and a VM still do not.
 

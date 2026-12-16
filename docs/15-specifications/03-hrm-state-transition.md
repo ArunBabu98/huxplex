@@ -18,8 +18,9 @@
 > The v1 choices come from two places. [ADR-0024](../adr/0024-g3-ledger-foundations.md) (D1–D4,
 > accepted) adds the transaction's `outputs`, specifies the sparse Merkle set, and fixes the
 > transparent v1 semantics. The [G3 plan](../18-implementation-plan/06-g3-hrm-state.md#decisions)
-> (D5–D13) fixes `tx_root`, `state_root`, freshness, the program-logic stub, weight accounting,
-> the ledger/consensus split, pruning and snapshots. This section cites them by number.
+> (D5–D13, accepted 2026-12-16) fixes `tx_root`, `state_root`, freshness, the program-logic stub,
+> weight accounting, the ledger/consensus split, pruning and snapshots. This spec cites them by
+> number. G3 closed 2026-12-16.
 
 ### Where each part is built
 
