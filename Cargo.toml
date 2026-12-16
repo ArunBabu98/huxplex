@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/hux-crypto", "crates/hux-types", "crates/hux-network"]
+members = ["crates/hux-crypto", "crates/hux-types", "crates/hux-state", "crates/hux-network"]
 
 # Crates depend downward only — see docs/10-development/repository-structure.md.
-# Current layering: hux-network → hux-types → hux-crypto. A cycle is a build failure.
+# Current layering: {hux-network, hux-state} → hux-types → hux-crypto. A cycle is a build failure.
 
 [workspace.package]
 version = "0.1.0"
@@ -55,9 +55,16 @@ subtle = "2.6"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
 
+# The ledger's disk (ADR-0024 §2): pure Rust, one file, ACID commits, no required dependencies.
+# Held to 2.6.x: 2.6 is the newest line whose MSRV (1.85) admits the pinned rustc 1.88. redb ≥ 3
+# needs 1.89 and ≥ 4.2 needs 1.90, so moving up is a toolchain decision. The on-disk format is
+# redb's file format plus ours (hux-state/src/store/redb.rs).
+redb = "~2.6.4"
+
 # Internal
 hux-crypto = { path = "crates/hux-crypto" }
 hux-types = { path = "crates/hux-types" }
+hux-state = { path = "crates/hux-state" }
 
 # SLH-DSA-128s signing is a few hundred hash-tree evaluations per signature; unoptimised it turns
 # the conformance suite from seconds into minutes. Optimising only the hash-based signature crates

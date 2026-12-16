@@ -23,7 +23,7 @@ which match framework defaults. The existing code is already a standalone Rust c
 ## Decision
 
 **Option C — custom Rust workspace** ([repository-structure](../10-development/repository-structure.md)),
-*reusing mature libraries* (`libp2p`, `wasmtime`/`wasmi`, `rocksdb`, `libcrux`) but owning
+*reusing mature libraries* (`libp2p`, `wasmtime`/`wasmi`, `rocksdb`[^storage], `libcrux`) but owning
 consensus, state, and execution. We may borrow CometBFT/HotStuff *algorithms* (ADR-0004) without
 adopting a framework.
 
@@ -70,3 +70,5 @@ rewrite: the move is mechanical, and the 108 passing tests are the regression ha
 - [repository-structure](../10-development/repository-structure.md), [consensus](../02-architecture/consensus.md)
 - Implementation plan: [`18-implementation-plan/00-workspace-migration.md`](../18-implementation-plan/00-workspace-migration.md)
 </content>
+
+[^storage]: v1 uses `redb` instead, behind a `StateStore` trait: [ADR-0024](0024-g3-ledger-foundations.md) §2 (2026-12-15).

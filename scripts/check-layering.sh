@@ -4,7 +4,11 @@
 #   docs/10-development/repository-structure.md § Dependency rule (enforced)
 #   "Crates depend downward only (no cycles) … a cycle is a build failure."
 #
-# Layer 0 today:  hux-network → hux-types → hux-crypto → (nothing in-workspace)
+# Today:  {hux-network, hux-state} → hux-types → hux-crypto → (nothing in-workspace)
+#
+# hux-state (G3) and hux-network are peers in the design (repository-structure.md: {vm, scheduler,
+# state, network} → {types}). A linear order cannot say "peers", so hux-state sits just below
+# hux-network; neither depends on the other today, and a review should keep it that way.
 #
 # Add a row to LAYERS as each new crate lands. Lower index = lower layer.
 # A crate may depend on any crate with a STRICTLY LOWER index, and on nothing else in-workspace.
@@ -16,6 +20,7 @@ cd "$(dirname "$0")/.."
 LAYERS=(
   hux-crypto
   hux-types
+  hux-state
   hux-network
 )
 

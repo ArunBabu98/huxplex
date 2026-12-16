@@ -30,6 +30,7 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0021](0021-peer-identity-across-libp2p.md) | Peer identity across the libp2p boundary — one identity, two encodings | Accepted |
 | [0022](0022-g2-split-wire-and-consensus-encoding.md) | Split G2 into wire (G2a) and consensus (G2b) encoding; Layer 0 = G0+G1+G2a+G5 | Accepted |
 | [0023](0023-toolchain-1-88-and-libp2p-0-57.md) | rustc 1.88 and libp2p 0.57, for the GossipSub PRUNE DoS fix; bip32 0.6; no deny ignores | Accepted |
+| [0024](0024-g3-ledger-foundations.md) | G3 foundations: transaction output disclosure, redb behind `StateStore`, an owned sparse Merkle tree, transparent v1 semantics | Accepted |
 
 ## Process
 

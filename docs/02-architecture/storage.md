@@ -1,5 +1,7 @@
 # Storage
 
+> **v1 storage: see [ADR-0024](../adr/0024-g3-ledger-foundations.md)** (2026-12-15). v1 uses **redb** (pure Rust) behind a `StateStore` trait and an owned, specified sparse Merkle set in place of RocksDB and a third-party JMT. RocksDB remains a candidate second `StateStore` once measured load calls for it.
+
 ## The problem statement
 
 PQ signatures are large (2,420 B each). A naive chain that stores every signature forever has

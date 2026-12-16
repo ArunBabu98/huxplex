@@ -120,6 +120,32 @@ These are asserted by tests and MUST hold for suite v1.
 | `PeerId` (SHAKE-256 squeeze) | **32** (hex display **64** lowercase chars) |
 | HKDF output (session key) | **32** |
 
+### Hash-domain registry (BLAKE3-256, `derive_key` mode) — NORMATIVE
+
+Every state and Merkle hash is `BLAKE3-derive_key(domain, input)` with a 32-byte output, the
+domain being one of these strings and nothing else ([ADR-0010](../adr/0010-hash-function-domains.md)
+rule 1; G2b decision D1). Code: `HashDomain` in `crates/hux-crypto/src/hash/domain.rs`, the only
+place a domain can be constructed. Adding a domain is an append; changing a string re-hashes all
+state that used it.
+
+| Domain | Input | Defines | Since |
+|---|---|---|---|
+| `huxplex:commitment:v1` | `Codec(Resource)` | `ResourceCommitment` ([01 §3.1](01-data-model-and-encoding.md)) | G2b |
+| `huxplex:nullifier:v1` | `Codec(Resource) ‖ spender_binding (32)` | `Nullifier` | G2b |
+| `huxplex:txid:v1` | `Codec(TxBody)` | `TxId`, witnesses and outputs excluded | G2b |
+| `huxplex:blockid:v1` | `Codec(BlockHeader)` | `BlockId` | G2b |
+| `huxplex:smt:leaf:v1` | `key (32)` | a sparse Merkle set's one-key subtree | G3 |
+| `huxplex:smt:node:v1` | `left (32) ‖ right (32)` | a sparse Merkle set's internal node; an empty subtree is `0³²`, never hashed | G3 |
+| `huxplex:txroot:leaf:v1` | `TxId (32)` | a `tx_root` leaf | G3 |
+| `huxplex:txroot:node:v1` | `left (32) ‖ right (32)` | a `tx_root` node; an odd last node is promoted, not duplicated | G3 |
+| `huxplex:state-root:v1` | `commitment_root (32) ‖ nullifier_root (32)` | `BlockHeader.state_root` | G3 |
+| `huxplex:spender-binding:v1` | the network name (`"mainnet"`, `"testnet"`) | the v1 transparent `spender_binding` | G3 |
+| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`) | a builtin logic's `logic_ref` | G3 |
+
+The tree shapes the G3 rows hash are defined in [ADR-0024](../adr/0024-g3-ledger-foundations.md)
+§3 (the sparse Merkle set) and the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md),
+decisions D5 (`tx_root`) and D6 (`state_root`).
+
 ## 3. Signing & verification (ML-DSA-44)
 
 ML-DSA-44 is used with the **context** (domain-separation) parameter of the FIPS 204 signing API.

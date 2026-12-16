@@ -33,6 +33,7 @@ cd "$(dirname "$0")/.."
 # starts at the exact bytes the freeze tests pin. `check` fails if a row and the code disagree.
 CONSENSUS=crates/hux-types/tests/consensus
 WIRE=crates/hux-network/tests/wire
+STATE=crates/hux-state/tests/vectors
 TARGETS=(
   "decode_resource|Resource|$CONSENSUS/resource_v1.hex"
   "decode_transaction|Transaction|$CONSENSUS/transaction_v1.hex"
@@ -42,6 +43,7 @@ TARGETS=(
   "decode_quorum_certificate|QuorumCertificate|$CONSENSUS/qc_v1.hex"
   "decode_gossip_message|GossipMessage|$WIRE/gossip_message_v1.hex"
   "decode_dht_entry|DhtEntry|$WIRE/dht_entry_v1.hex"
+  "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
 )
 
 # Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and

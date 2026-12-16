@@ -50,7 +50,11 @@ message *types* but no actual swarm, transport, or peer state machine.
 > and as of **2026-10-08 it is complete**: G0 closed in CI 2026-09-23; **G1, G2a and G5 closed
 > 2026-10-08**, green on the three-architecture CI matrix (run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760)). The transport exists:
 > QUIC with native ML-DSA-44 TLS certificates, GossipSub and Kademlia, tested against a live
-> attacker peer.
+> attacker peer. Beyond Layer 0, **G2b** (the consensus encoding) closed 2026-12-15. **G3**, a
+> single-shard HRM ledger on redb with post-finality witness pruning and snapshots, closed in CI
+> on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). The table
+> and the paragraph above are the 2026-09 baseline: a ledger and a storage engine now exist;
+> consensus and a VM still do not.
 
 ## 3. What is claimed but does not exist (🟡 / 🔴 the gap)
 
@@ -60,7 +64,7 @@ Everything below is **vision-only** and is the subject of this blueprint:
 - **Consensus**: Q-BFT, LB-VRF leader election, PQ-SSLE, epoch rotation, vector-clock causal ordering.
 - **Execution**: HuxVM deterministic WASM, gas schedule, TCHAO parallel scheduler.
 - **Networking**: actual libp2p/QUIC transport, PQ-TLS handshake, swarm, peer scoring.
-- **Storage**: RocksDB-backed state, signature pruning after finality, snapshots.
+- **Storage**: redb-backed state behind a `StateStore` trait ([ADR-0024](adr/0024-g3-ledger-foundations.md); RocksDB stays a later option), signature pruning after finality, snapshots.
 - **Economy**: HUX/SVRGN/SNTNC tokens, staking, slashing, fee market, treasury.
 - **AI economy**: Work Visa credentials, intents/solvers, zk-STARK task proofs, agent reputation, Agentic DAOs.
 - **Connectors**: HCP/1 external-system adapters, authorization envelopes, connector sessions, typed evidence.
@@ -112,7 +116,7 @@ resource state model sharded via **S-EUTXO**; a **HotStuff-derived, DAG-mempool,
 PQ-authenticated BFT** (Narwhal/Bullshark-style mempool + Jolteon/HotStuff-2 commit) rather
 than naive PBFT; **HuxVM** deterministic WASM execution with a **TCHAO** optimistic-parallel
 scheduler; **libp2p/QUIC** transport with a **hybrid (X25519 + ML-KEM-768)** handshake and
-ML-DSA-44 authentication; **RocksDB** + Jellyfish Merkle state with **post-finality
+ML-DSA-44 authentication; **redb** + a Jellyfish-shaped sparse Merkle state ([ADR-0024](adr/0024-g3-ledger-foundations.md)) with **post-finality
 signature pruning**; a **triple-token** economy (HUX utility / SVRGN human-sovereignty /
 SNTNC agent-merit) with a burn-based fee market; **`did:huxplex`** identities and **Work
 Visa** capability credentials for agents; and **four-phase Hive-Mind governance** with a

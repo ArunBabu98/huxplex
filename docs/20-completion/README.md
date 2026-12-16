@@ -46,13 +46,28 @@ On the way, the toolchain moved from 1.85.0 to **1.88.0** and libp2p from 0.56 t
 including a GossipSub memory-exhaustion DoS, that had been failing the weekly `Security` run
 since 2026-11-23.
 
-**Merge order: #24 → #28 → #27.** Each is green and none is merged; merging is the owner's
-call. **Next is G3** (HRM state, the single-node ledger), which G2b unblocks.
+**Merged 2026-12-15 in order #24 → #28 → #27** (`0b582a6`, `ef4105e`, `b045e76`); `master`'s CI
+and Security runs on `b045e76` are green.
 
-**Against the v1 Definition of Done:** 7 of 21 boxes, with 2 more partly built
-([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). By effort, v1 is roughly a quarter
-to a third done. This is a judgement, not a measurement: what remains is G3, G4, G6 and G7, the
-largest and riskiest gates, with no ledger, execution engine or consensus yet.
+## G3 — closed 2026-12-16
+
+**G3 (HRM state, the single-node ledger) closed in CI on 2026-12-16**: run
+[49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402), PR [#30](https://github.com/ArunBabu98/huxplex/pull/30) at
+`2090586`. All ten tasks S1–S10 are done. Every job passed on rustc 1.88.0, and the test legs ran
+on `x86_64`, `aarch64` and `arm64`, each **358 passed · 0 failed · 59 ignored**. The gate suite
+ran G3-T1 to G3-T5 by name on each, and the crash test (G3-T5) took 432 `SIGKILL`s with every
+reopen consistent. The ledger replays from genesis to a pinned root, and a node restored from a
+snapshot agrees with full history. The [HRM spec](../15-specifications/03-hrm-state-transition.md)
+is 🟢 for what is built. The owner accepted plan decisions D5–D13 on 2026-12-16: `tx_root`,
+`state_root`, freshness, the program-logic stub, weight accounting, the ledger/consensus split,
+pruning and snapshots. Decisions D1–D4 are in [ADR-0024](../adr/0024-g3-ledger-foundations.md),
+accepted 2026-12-15. G4 (execution) and G6 (consensus) are unblocked. Tasks, evidence and the 49 mutations
+that were caught: the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md#g3-exit).
+
+**Against the v1 Definition of Done:** 11 of 21 boxes
+([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). By effort, v1 is perhaps a third
+done. This is a judgement, not a measurement: what remains is G4, G6 and G7, with no execution
+engine or consensus yet, and consensus is the largest and riskiest gate.
 
 ## What was proven, and how
 
@@ -112,8 +127,9 @@ Implementation contradicted the plan in five places, each recorded where it live
    [`01-outstanding-work.md`](01-outstanding-work.md#open-items).
 
 **The wider v1** — the devnet of [`15-specifications/06-v1-scope.md`](../15-specifications/06-v1-scope.md)
-— remains well beyond Layer 0. G2b is closed (2026-12-15); G3, G4, G6 and G7 have no code. Layer 0
-is the *floor* of v1.
+— remains well beyond Layer 0. G2b is closed (2026-12-15); G3 is closed (2026-12-16); G4, G6
+and G7 have no code. Layer 0 is the
+*floor* of v1.
 
 ## Contents
 

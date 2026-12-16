@@ -39,6 +39,8 @@ canary = []
 libfuzzer-sys = "0.4.13"
 hux-types = { path = "../crates/hux-types" }
 hux-network = { path = "../crates/hux-network" }
+# The ledger's one decoder: Snapshot (G3 · S8). Brings redb into this lockfile, at the root's version.
+hux-state = { path = "../crates/hux-state" }
 
 [lints.rust]
 # The workspace forbids `unsafe_code` (principle 8). The harness library keeps that rule with a
@@ -101,6 +103,13 @@ bench = false
 [[bin]]
 name = "decode_dht_entry"
 path = "fuzz_targets/decode_dht_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_snapshot"
+path = "fuzz_targets/decode_snapshot.rs"
 test = false
 doc = false
 bench = false

@@ -15,8 +15,10 @@
 > passed. The test legs ran on `uname -m` = `x86_64`, `aarch64` and `arm64`, each **300 passed · 0
 > failed · 59 ignored** (297 + 3 doctests), and the first `fuzz` job ran 2.0–12.2 million inputs
 > per decoder with no finding. E1–E9 all done; decisions D1–D5 accepted 2026-10-08, with D5's
-> derivation clause deferred (see § *As built*). The PR is green but **not merged**: it is
-> stacked on #28 and #24, and merging is the owner's call.
+> derivation clause deferred (see § *As built*). **Merged 2026-12-15** as `b045e76`, after #24 and
+> #28. **Amended by G3 · S1** ([ADR-0024](../adr/0024-g3-ledger-foundations.md) §1): `Transaction`
+> gained the `outputs` section and `transaction_v1` / `block_v1` were re-pinned; the pinned `TxId`,
+> commitment and `BlockId` are unchanged.
 
 ## Why this gate is load-bearing
 

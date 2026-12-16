@@ -10,6 +10,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G3 — HRM state and the single-node ledger, closed in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402))
+All five gate tests green on `x86_64`, `aarch64` and `arm64`; plan decisions D5–D13 accepted by the
+owner 2026-12-16.
+Plan: [`docs/18-implementation-plan/06-g3-hrm-state.md`](docs/18-implementation-plan/06-g3-hrm-state.md).
+Decisions: [ADR-0024](docs/adr/0024-g3-ledger-foundations.md).
+
+#### Added
+- **ADR-0024**: output disclosure on `Transaction`; redb behind a `StateStore` trait instead of
+  RocksDB; an owned, specified sparse Merkle tree instead of the `jmt` crate; transparent v1
+  semantics (pay-to-public-key signature logic, a per-network `spender_binding`, genesis-only
+  supply with exact per-label balance).
+- **`crates/hux-state`** (G3 · S3): a new crate, `hux-state → hux-types → hux-crypto`, with the
+  sparse Merkle set behind every `state_root`. Incremental insert/remove in O(depth) over a
+  `NodeSource` with an uncommitted overlay, digest-checked loads, and a reference root computed
+  straight from the definition. Tested by 12,000 random steps against the reference, permutation
+  invariance of root *and* stored nodes, and golden roots derived from the formula.
+- **`tx_root`** (G3 · S4): `hux_types::consensus::tx_root` and `Block::compute_tx_root`, a Merkle
+  tree over the body's `TxId`s with odd-node promotion (no CVE-2012-2459 duplication), pinned.
+- **The state-transition function** (G3 · S5): `hux_state::stf::validate`, a pure validity
+  predicate with ten ordered checks (HRM §2, decisions D7–D10) and a named `InvalidTx` for each;
+  `PendingState`, the overlay a block is applied into; `StateStore` with an in-memory
+  implementation and stale-commit refusal; signature logic (`logic`); `LedgerParams` with the
+  §3.4 weight coefficients and devnet limits; a transaction `builder` that reaches the weight
+  fixed point. **G3-T1** (double spend in all four shapes) and **G3-T3** (conservation under 400
+  adversarial steps) are green locally.
+- **Blocks, genesis and the ledger** (G3 · S6): `hux_state::ledger::Ledger` builds genesis from a
+  `GenesisConfig`, checks a block against the tip (height, parent, shard, a QC for the parent,
+  causal non-regression, `tx_root`, block weight limits) and applies it into one overlay, refusing
+  it with one of fourteen named `InvalidBlock`s and writing nothing, or committing it atomically
+  as the new tip. Stores keep blocks by height, refuse a commit on a moved tip, and refuse a block
+  that does not fit the state it carries. State changes are an exact diff, so **G3-T2**
+  (24 random orders, one commit) is green locally, and a five-block chain replays from genesis
+  to a pinned `state_root` and tip.
+- **The ledger on disk** (G3 · S7): `hux_state::store::redb::RedbStore`, redb 2.6 behind
+  `StateStore`. Each block commits in one write transaction, durable before `commit` returns,
+  with two-phase commit, and a new store is created atomically. The on-disk format (version 1)
+  is documented in the module. `hux_state::store::audit()` checks any store against itself:
+  both trees walked and digest-checked from their roots, no orphan or missing row, and the tip
+  carrying the stored roots. **G3-T5** (crash consistency: SIGKILL at random points, 360 kills
+  over 15 runs) is green locally.
+- **Witness pruning and snapshots** (G3 · S8, plan decisions D12 and D13):
+  `Ledger::prune_witnesses(finalized)` drops every witness at or below a height the caller
+  declares final, atomically and incrementally. Block ids, `TxId`s, `tx_root`s, outputs and state
+  are unchanged. `hux_state::snapshot::Snapshot` (`Codec`, one canonical encoding per state)
+  exports the state at the tip, checked against the reference root, and restores into an empty
+  store only if it is the state of the block the caller trusts. **G3-T4** is green locally on both
+  stores: a node restored from a snapshot agrees with a full-history node on every later root. The
+  snapshot decoder is the ninth fuzz target, and its golden vector is pinned.
+- **The G3 gate suite** (G3 · S9): `scripts/g3-gate.sh` runs G3-T1 to G3-T5 and
+  replay-to-a-pinned-root by name, refusing a gate test that silently stopped running. It is a
+  CI step on every architecture of the matrix, where the crash test runs five more times.
+  **Green in CI** (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402), `x86_64` / `aarch64` / `arm64`, 358 · 0 · 59 each): all five gate
+  tests, and 432 crash-test kills, every reopen consistent.
+- **Seven hash domains** (G3 · S2): `smt:leaf`, `smt:node`, `txroot:leaf`, `txroot:node`,
+  `state-root`, `spender-binding`, `builtin-logic`. The crypto spec now lists every BLAKE3 domain
+  (ADR-0010 rule 1), including G2b's four.
+
+#### Changed
+- **The specs say what is built** (G3 · S10). The HRM state-transition spec is rewritten from the
+  code and marked 🟢 per section. It gives the sets and roots, the ten ordered checks with their
+  errors, weight accounting with the devnet limits, the eight block checks, genesis, pruning and
+  snapshots, and block-level causality, with a table of where each part is built and which test
+  proves it. Program logic (G4), the causal frontier (G6) and sharding stay 🟡. Data-model §3.3
+  and §3.4 give `tx_root`, `state_root` and weight accounting. v1 scope: the four ledger boxes
+  ticked, 11 of 21.
+- **`Transaction` gains `outputs: Vec<Resource>`** after its witnesses (G3 · S1, ADR-0024 §1).
+  `outputs[i]` must open `body.created[i]`, checked at decode wherever the transaction is
+  nested. It is outside `TxId` and the signed bytes, and not prunable. `transaction_v1` and
+  `block_v1` golden encodings re-pinned by splicing; the pinned `TxId`, commitment and `BlockId`
+  are unchanged.
+
 ### G2b — consensus encoding, closed in CI 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559))
 Plan: [`docs/18-implementation-plan/05-g2b-consensus-encoding.md`](docs/18-implementation-plan/05-g2b-consensus-encoding.md).
 

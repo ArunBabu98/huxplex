@@ -1,0 +1,139 @@
+//! Ledger parameters: the network, the `TxWeight` coefficients and the capacity limits
+//! (data-model spec §3.4; G3 decision D10).
+//!
+//! The coefficients and limits are **governance parameters**, fixed at genesis for v1. Only the
+//! *shape* of the weight formula is consensus-fixed:
+//!
+//! ```text
+//! scalar_weight = bytes·c_bytes + inputs·c_inputs + outputs·c_outputs
+//!               + wasm_gas·c_wasm_gas + causal_complexity·c_causal
+//! ```
+//!
+//! Every node of a network must run with the same `LedgerParams`, or they compute different
+//! validity verdicts. Where they live on-chain is a governance question for later (v1 scope §2,
+//! *basic governance parameter voting*). Until then they are part of the genesis configuration.
+
+use hux_crypto::context::Network;
+use hux_types::consensus::{MAX_TRANSACTION_LEN, TxWeight};
+
+/// Per-dimension weight coefficients. Data-model §3.4 gives the genesis values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightCoefficients {
+    pub bytes: u64,
+    pub inputs: u64,
+    pub outputs: u64,
+    pub wasm_gas: u64,
+    pub causal_complexity: u64,
+}
+
+impl WeightCoefficients {
+    /// `1, 10, 5, 2, 3` — data-model §3.4.
+    pub const GENESIS: WeightCoefficients = WeightCoefficients {
+        bytes: 1,
+        inputs: 10,
+        outputs: 5,
+        wasm_gas: 2,
+        causal_complexity: 3,
+    };
+
+    /// The scalar weight of `w`. Computed in `u128`: a `u64` dimension times a `u64` coefficient
+    /// fits, and five such products cannot overflow it.
+    pub fn scalar(&self, w: &WeightTotals) -> u128 {
+        u128::from(w.bytes) * u128::from(self.bytes)
+            + u128::from(w.inputs) * u128::from(self.inputs)
+            + u128::from(w.outputs) * u128::from(self.outputs)
+            + u128::from(w.wasm_gas) * u128::from(self.wasm_gas)
+            + u128::from(w.causal_complexity) * u128::from(self.causal_complexity)
+    }
+}
+
+/// A weight vector wide enough to sum a block's transactions: [`TxWeight`]'s dimensions in `u64`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeightTotals {
+    pub bytes: u64,
+    pub inputs: u64,
+    pub outputs: u64,
+    pub wasm_gas: u64,
+    pub causal_complexity: u64,
+}
+
+impl WeightTotals {
+    /// `self + w`, or `None` if any dimension overflows `u64`, which no block within its limits
+    /// can reach.
+    pub fn checked_add(&self, w: &TxWeight) -> Option<WeightTotals> {
+        Some(WeightTotals {
+            bytes: self.bytes.checked_add(u64::from(w.bytes))?,
+            inputs: self.inputs.checked_add(u64::from(w.inputs))?,
+            outputs: self.outputs.checked_add(u64::from(w.outputs))?,
+            wasm_gas: self.wasm_gas.checked_add(w.wasm_gas)?,
+            causal_complexity: self
+                .causal_complexity
+                .checked_add(u64::from(w.causal_complexity))?,
+        })
+    }
+}
+
+impl From<TxWeight> for WeightTotals {
+    fn from(w: TxWeight) -> Self {
+        WeightTotals::default()
+            .checked_add(&w)
+            .expect("one transaction's weight fits in u64 dimensions")
+    }
+}
+
+/// An upper bound on each weight dimension and on the scalar weight. Applied per transaction and
+/// (summed over the body) per block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightLimits {
+    pub bytes: u64,
+    pub inputs: u64,
+    pub outputs: u64,
+    pub wasm_gas: u64,
+    pub causal_complexity: u64,
+    pub scalar: u128,
+}
+
+/// Everything a node needs, beyond the state itself, to decide whether a transaction or a block
+/// is valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerParams {
+    /// Selects the `tx:v1` signing context and the `spender_binding` (ADR-0024 §4).
+    pub network: Network,
+    pub coefficients: WeightCoefficients,
+    pub tx_limits: WeightLimits,
+    pub block_limits: WeightLimits,
+}
+
+impl LedgerParams {
+    /// The v1 devnet genesis values.
+    ///
+    /// Per transaction, `bytes` is the codec's own bound, and 256 inputs or outputs keeps one
+    /// transaction's signature checks to well under a second. Per block, the limits allow about
+    /// sixteen maximal transactions, or some 3,100 one-input, two-output transfers (5,340 B each,
+    /// measured: mostly the two 1,312-byte owner keys and the 2,420-byte signature). These are
+    /// starting values, to be tuned with the measurements v1 exists to produce (v1 scope §4,
+    /// criterion 3). `wasm_gas` and `causal_complexity` are capped at 0, which is all v1 computes
+    /// (decision D10).
+    pub const fn devnet(network: Network) -> LedgerParams {
+        LedgerParams {
+            network,
+            coefficients: WeightCoefficients::GENESIS,
+            tx_limits: WeightLimits {
+                bytes: MAX_TRANSACTION_LEN as u64,
+                inputs: 256,
+                outputs: 256,
+                wasm_gas: 0,
+                causal_complexity: 0,
+                scalar: 2_000_000,
+            },
+            block_limits: WeightLimits {
+                bytes: 16 * 1024 * 1024,
+                inputs: 8_192,
+                outputs: 8_192,
+                wasm_gas: 0,
+                causal_complexity: 0,
+                scalar: 20_000_000,
+            },
+        }
+    }
+}
