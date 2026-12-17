@@ -14,6 +14,9 @@ pub mod asm;
 #[path = "../../../hux-vm/tests/common/examples.rs"]
 pub mod examples;
 
+/// G4-T4's chain and block generator (G4 · S8), shared with the `parallel_block` fuzz target.
+pub mod blocks;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -613,12 +616,17 @@ pub fn chain_on<S: StateStore>(store: S) -> Ledger<S> {
 
 /// A fresh directory under cargo's per-target scratch space, removed on drop. Unique per process
 /// and per call, so parallel tests (and the crash test's child processes) never share one.
+///
+/// Outside an integration test (the fuzz crate compiles this module too, G4 · S10) cargo sets no
+/// scratch space, and the system's temporary directory stands in.
 pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let scratch =
+            option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = scratch.join(format!(
             "hux-state-{name}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

@@ -170,8 +170,22 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   random sets. On the reference machine the tree work in G4-T5's block falls from 39 ms to
   5.5 ms, and the speedup rises from 1.4× to 1.56× (parallel 107 → 76 ms). Apply's own
   validation, 45 ms on one thread, now bounds it.
+- **G4 · S10, the gate suite, fuzzing and the calibration on the matrix** (in progress):
+  - `scripts/g4-gate.sh`: G4-T1…T5 by name across `hux-vm` and `hux-state`, counts held to the
+    source; G4-T4 three times; G4-T5 in release; then the calibration in release, every price
+    compared to V1's, one above it failing. CI runs it on each of the three runners.
+  - Three fuzz targets, each with a canary proving it reaches its comparison: `vm_validate` (the
+    deploy path: canonical containers, block charges equal to the reference's walk),
+    `vm_execute` (the interpreter against the reference, at the budget and one unit short of an
+    exit) and `parallel_block` (parallel validation and proposals against sequential, on blocks
+    assembled from G4-T4's transactions). `scripts/fuzz.sh` holds them in a second table.
+  - Locally, 10 minutes per target found nothing. The calibration finds V1's control price, 3,
+    on the boundary on the reference machine (3.0–3.1 anchors, so 4 rounded up): V1 is to be
+    raised from the matrix's measurements before G4 closes.
 
 #### Changed
+- **`hux-state`'s test `TempDir`** uses the system's temporary directory when cargo sets no
+  per-target scratch space, so the fuzz crate can compile the test fixtures (G4 · S10).
 - **`PendingState::roots` and `state_root` take `&mut self` and return a `Result`** (G4 · S9a):
   the trees catch up with the block's recorded changes when a root is asked for, which reads the
   store. A tree out of step with the live-resource or nullifier tables is reported as corrupt

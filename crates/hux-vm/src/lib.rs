@@ -26,6 +26,7 @@
 //! | S5 · the host interface v1: the transaction view, seven functions, their traps | [`host`] |
 //! | S5 · what a run produced: its [`Outcome`] and the witnesses it verified | [`Execution`] |
 //! | S9 · the example programs, and G4-T1's golden corpus and random-corpus digest (tests only) | `tests/common/examples.rs`, `tests/determinism.rs`, `tests/vectors/` |
+//! | S10 · the calibration held to V1 on every runner; the deploy path and the interpreter fuzzed against the reference (tests and tooling only) | `tests/calibrate.rs`, `scripts/g4-gate.sh`, `fuzz/src/vm.rs` |
 //!
 //! # Validity is ours
 //!

@@ -8,6 +8,10 @@
 //! cargo test --release -p hux-vm --test calibrate -- --ignored --nocapture
 //! ```
 //!
+//! It ends by comparing every price this machine implies to V1's. With `HUX_CALIBRATION_STRICT`
+//! set, as `scripts/g4-gate.sh` sets it on every runner of the CI matrix (G4 · S10), a price
+//! above V1's fails the run.
+//!
 //! # Method
 //!
 //! Every workload is a real program run by the interpreter through [`Loaded::run`], so its time
@@ -577,4 +581,64 @@ fn calibrate() {
         worst / median
     );
     println!("\nderived: {derived:#?}");
+
+    // ── against V1 (G4 · S10) ──
+    // A price this machine implies above V1's means V1 charges less than the operation's time
+    // in anchors here: a program could buy more time per gas than straight-line code costs.
+    let prices = [
+        ("control", derived.control, V1.control),
+        ("memory", derived.memory, V1.memory),
+        ("multiply", derived.multiply, V1.multiply),
+        ("divide", derived.divide, V1.divide),
+        ("host_base", derived.host_base, V1.host_base),
+        ("copy_per_chunk", derived.copy_per_chunk, V1.copy_per_chunk),
+        ("hash_base", derived.hash_base, V1.hash_base),
+        ("hash_per_chunk", derived.hash_per_chunk, V1.hash_per_chunk),
+        ("verify_base", derived.verify_base, V1.verify_base),
+        (
+            "verify_per_chunk",
+            derived.verify_per_chunk,
+            V1.verify_per_chunk,
+        ),
+        (
+            "instantiate_base",
+            derived.instantiate_base,
+            V1.instantiate_base,
+        ),
+        (
+            "instantiate_per_byte",
+            derived.instantiate_per_byte,
+            V1.instantiate_per_byte,
+        ),
+        (
+            "instantiate_per_kib",
+            derived.instantiate_per_kib,
+            V1.instantiate_per_kib,
+        ),
+    ];
+    println!(
+        "\nagainst V1 on {}: {:<22} {:>9} {:>9}",
+        std::env::consts::ARCH,
+        "price",
+        "here",
+        "V1"
+    );
+    let mut over = Vec::new();
+    for (name, here, v1) in prices {
+        let verdict = if here > v1 {
+            over.push(name);
+            "OVER"
+        } else {
+            "ok"
+        };
+        println!("  {name:<22} {here:>9} {v1:>9}  {verdict}");
+    }
+    // The gate (scripts/g4-gate.sh) runs this strictly: no price may exceed V1's on any
+    // architecture of the matrix, or V1 is raised before G4 closes.
+    if std::env::var_os("HUX_CALIBRATION_STRICT").is_some() {
+        assert!(
+            over.is_empty(),
+            "prices this machine implies above V1's: {over:?}"
+        );
+    }
 }

@@ -27,6 +27,7 @@
 //! | G4 · S8 · parallel validation: resolve, compute in parallel, apply in order | [`parallel`], [`ledger::Ledger::check_block_sequential`] |
 //! | G4 · S9 · the example programs through the ledger; G4-T1's pinned cases and replay (tests only) | `tests/examples.rs`, `tests/vectors/examples_golden_v1.txt` |
 //! | G4 · S9a · a block's set changes applied to each sparse Merkle set as one batch | [`smt::SparseMerkleSet::apply_batch`], [`state`] |
+//! | G4 · S10 · G4-T4's world shared; parallel validation fuzzed against sequential (tests and tooling only) | `tests/common/blocks.rs`, `fuzz/src/parallel.rs` |
 //!
 //! # Layering
 //!

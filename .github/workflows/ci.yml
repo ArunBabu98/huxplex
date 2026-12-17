@@ -88,6 +88,14 @@ jobs:
         # timing-dependent points, so on each runner it runs five more times: a slower machine
         # moves where the kills land, which is exactly what the matrix is for.
         run: ./scripts/g3-gate.sh 5
+      - name: G4 gate suite — G4-T1…T5 by name, G4-T5 and the calibration in release (G4 · S10)
+        # As the G3 step: each gate on its own, counts held to the source. G4-T1's pins are the
+        # same constants on every runner, so a green matrix is bit-identical execution across the
+        # three architectures. G4-T4 runs three more times (threads interleave differently each
+        # run). G4-T5 prints this runner's speedup and worker count in release, and the
+        # calibration prints every price this runner implies against V1, Linux's first-touch page
+        # faults included; a price above V1's fails the step.
+        run: ./scripts/g4-gate.sh 3
       - name: Self-verifying walkthroughs
         run: |
           cargo run -q -p hux-crypto  --example crypto_walkthrough
@@ -117,15 +125,17 @@ jobs:
         run: ./scripts/check-reproducible.sh
 
   fuzz:
-    name: fuzz every decoder (G2-T4, G2b · E8)
+    name: fuzz every decoder and the HuxVM oracles (G2-T4, G2b · E8, G4 · S10)
     # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — the six
     # consensus types, the two wire envelopes and the ledger's snapshot — on the dated nightly pinned in
-    # fuzz/rust-toolchain.toml. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
+    # fuzz/rust-toolchain.toml. G4 · S10 adds three oracle targets: the deploy path and the gas
+    # path, the interpreter against its reference, and parallel validation against sequential. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
     # reproducible build are untouched. What each step proves: fuzz/README.md.
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     env:
-      # Per target. Nine targets, so ≈ 9 minutes of fuzzing after the build. A smoke run on every
+      # Per target. Twelve targets (nine decoders, three G4 oracles), so ≈ 12 minutes of fuzzing
+      # after the build. A smoke run on every
       # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
       HUX_FUZZ_SECONDS: 60
     defaults:
@@ -148,7 +158,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features canary -- -D warnings
-      - name: "Canary — every target must crash on its own golden vector (the reachability proof)"
+      - name: "Canary — every target must crash on its own canary seeds (the reachability proof)"
         # A fuzz run that never reaches its decoder, or reaches the wrong one, is green too.
         # This step is what rules both out, and proves a crash fails the job.
         run: ../scripts/fuzz.sh canary
@@ -158,7 +168,7 @@ jobs:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
-      - name: Fuzz each decoder for ${{ env.HUX_FUZZ_SECONDS }}s
+      - name: Fuzz each target for ${{ env.HUX_FUZZ_SECONDS }}s
         run: ../scripts/fuzz.sh run "$HUX_FUZZ_SECONDS"
       - name: Save the corpus
         if: always()

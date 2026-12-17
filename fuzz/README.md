@@ -1,8 +1,12 @@
-# `fuzz/` — every canonical decoder, under libFuzzer
+# `fuzz/` — every canonical decoder, and the HuxVM and parallel-validation oracles, under libFuzzer
 
 > Gate **G2b**, task **E8** ([plan](../docs/18-implementation-plan/05-g2b-consensus-encoding.md)).
 > G2's exit criterion is *"fuzz target in CI"*; this directory is that target, for both halves of
 > the gate: the consensus types (G2b) and the wire envelopes (G2a).
+>
+> Gate **G4**, task **S10** ([plan](../docs/18-implementation-plan/07-g4-huxvm-execution.md)) adds
+> three **oracle targets**: the deploy path, the interpreter against its reference, and parallel
+> validation against sequential ([below](#the-oracle-targets-g4--s10)).
 
 Decoders are the node's largest untrusted-input surface. Every byte a peer sends reaches one of
 them before anything else looks at it. The unit tests (**G2-T4**) already throw 10⁶ random
@@ -38,6 +42,33 @@ decoder has no target.
 
 Semantic validity is out of scope: balances, quorum size and signature validity belong to G3 and
 G6. Decoding verifies no signatures, so the targets need no keys.
+
+## The oracle targets (G4 · S10)
+
+A decoder has one property, so one harness checks them all. Consensus code beyond the decoders
+is checked a different way: against an independent implementation of the same rule, which must
+agree on every input. These targets are the plan's answers to three rows of its risk table.
+
+| Target | Checks | Against | Seeds |
+|---|---|---|---|
+| `vm_validate` | `hux_vm::validate_program` on any bytes: no panic, linear (libFuzzer's 10 s timeout); an accepted program is the canonical encoding of its own fields; the loader's charge for entering a block at every instruction (`meter::block_costs`, the gas path) | the reference's walk of the same block, with its own decoder (`reference::block_charge`) | the 66 riscv-tests conformance programs and the Rust-built hash locks (`crates/hux-vm/tests/{conformance/vectors,vectors}`) |
+| `vm_execute` | the interpreter, on both inputs of `hux-vm`'s fixture transaction, with 200,000 gas and again one unit short of what an exiting run spent | the reference (plan D15): outcome, gas and verified witnesses equal, and one unit short is out of gas | the same programs; mutations of their code words mostly stay valid, and run |
+| `parallel_block` | `Ledger::check_block_on` at 1–8 workers, and `propose`, on blocks assembled from G4-T4's signed transactions in any order: chains cut or reordered, repeats, deploys and uses swapped, faults interleaved | `check_block_sequential` (the G3 path, D18's oracle): the same changes or the same first error, every check answered by the memo; a proposal equal to sequential application | [`seeds/parallel_block/`](seeds/parallel_block): three valid blocks, whole even cases of G4-T4 |
+
+Their harness is in [`src/vm.rs`](src/vm.rs) and [`src/parallel.rs`](src/parallel.rs). The
+fixtures are the tests' own, included by path: `hux-vm`'s fixture transaction, and `hux-state`'s
+test fixtures with G4-T4's chain and block generator (`tests/common/blocks.rs`). The parallel
+target signs nothing while fuzzing: G4-T4's world is built on the first input and reused.
+
+**Their canary** is a reachability proof too, one level deeper: with `canary` on, a target
+panics when its input reaches the comparison it exists for (a program accepted, a program run to
+its exit, a valid block validated both ways), with the marker `HUX-FUZZ-CANARY[<target>:<what>]`.
+Each must crash on its canary seeds. A parallel target whose blocks never got past the first
+transaction would be green; this rules it out.
+
+`scripts/fuzz.sh check` holds them in a second table, `ORACLES` (target, harness function,
+seeds, canary seeds, canary label): each needs a `[[bin]]`, a target file calling its harness,
+and seeds that exist.
 
 ## Running it
 
