@@ -19,6 +19,13 @@
 //! | 7 | every transaction is valid, applied in order (HRM §2) | `Transaction { index, error }` |
 //! | 8 | `state_root` is the resulting state's (D6) | `StateRootMismatch` |
 //!
+//! Check 7 is validated **in parallel** since G4 · S8 ([`crate::parallel`], G4 D18), by
+//! [`Ledger::check_block`] and [`Ledger::propose`] alike: signatures and programs are computed
+//! ahead on several threads, then the transactions are applied in order exactly as before. The
+//! result is the sequential result, by construction, and
+//! [`Ledger::check_block_sequential`] is kept as the oracle G4-T4 compares it with. The number of
+//! threads is a node setting ([`Ledger::set_max_workers`]), never consensus.
+//!
 //! Not checked here: the QC's signatures, its phase and quorum, the proposer's eligibility, and
 //! whether an HLC is ahead of the frontier it claims. Those need a validator set and a view of
 //! the network, which is G6's. The ledger is the pure function `(state, block) → state'` that G6
@@ -39,6 +46,7 @@ use hux_types::consensus::{
 
 use crate::{
     error::StoreError,
+    parallel::{self, TxMemo, Validation},
     params::{LedgerParams, WeightTotals},
     snapshot::Snapshot,
     state::PendingState,
@@ -121,12 +129,33 @@ pub struct Proposal {
 pub struct Ledger<S: StateStore> {
     store: S,
     params: LedgerParams,
+    /// The most threads parallel validation may use: a node setting, not consensus.
+    max_workers: Option<usize>,
 }
 
 impl<S: StateStore> Ledger<S> {
     /// A ledger over `store`, which may be empty (call [`Self::init_genesis`]) or hold a chain.
+    /// It validates blocks on as many threads as the machine offers, until
+    /// [`Self::set_max_workers`] caps them.
     pub fn open(store: S, params: LedgerParams) -> Self {
-        Ledger { store, params }
+        Ledger {
+            store,
+            params,
+            max_workers: None,
+        }
+    }
+
+    /// Caps the threads parallel validation uses at `max` (at least 1), or lifts the cap with
+    /// `None`. A node setting: it changes how fast blocks are checked, never what is valid.
+    pub fn set_max_workers(&mut self, max: Option<usize>) {
+        self.max_workers = max.map(|max| max.max(1));
+    }
+
+    /// The threads parallel validation uses: the machine's available parallelism, capped by
+    /// [`Self::set_max_workers`].
+    pub fn workers(&self) -> usize {
+        let available = parallel::default_workers();
+        self.max_workers.map_or(available, |max| available.min(max))
     }
 
     /// The parameters blocks are checked against.
@@ -213,15 +242,45 @@ impl<S: StateStore> Ledger<S> {
 
     /// Checks `block` against the tip and computes the state it leads to, **without
     /// committing**: how a validator evaluates a proposal (D11).
+    ///
+    /// The body is validated in parallel on [`Self::workers`] threads ([`crate::parallel`]),
+    /// with exactly [`Self::check_block_sequential`]'s result.
     pub fn check_block(&self, block: &Block) -> Result<StateChanges, BlockError> {
+        self.check_block_on(block, self.workers()).0
+    }
+
+    /// [`Self::check_block`] on exactly `workers` threads, with how the work went: how G4-T4
+    /// checks every worker count, and G4-T5 measures. The verdict does not depend on `workers`.
+    pub fn check_block_on(
+        &self,
+        block: &Block,
+        workers: usize,
+    ) -> (Result<StateChanges, BlockError>, Validation) {
+        let mut validation = Validation { workers, inline: 0 };
+        let result = self.check_block_with(block, Some(workers), &mut validation);
+        (result, validation)
+    }
+
+    /// [`Self::check_block`] with no parallel phase: every transaction applied in order through
+    /// the STF, each check computed where it falls. The definition parallel validation must
+    /// equal, kept as its oracle (G4 D18, G4-T4).
+    pub fn check_block_sequential(&self, block: &Block) -> Result<StateChanges, BlockError> {
+        self.check_block_with(block, None, &mut Validation::default())
+    }
+
+    /// Checks `block`, validating its body in parallel on `workers` threads, or sequentially
+    /// with `None`.
+    fn check_block_with(
+        &self,
+        block: &Block,
+        workers: Option<usize>,
+        validation: &mut Validation,
+    ) -> Result<StateChanges, BlockError> {
         let tip = self.store.tip()?.ok_or(InvalidBlock::NoGenesis)?;
+        // The header first, block limits included: they bound the parallel phase's work.
         check_header(&self.params, &tip, block)?;
         let mut pending = PendingState::open(&self.store)?;
-        for (index, tx) in block.body.iter().enumerate() {
-            pending
-                .apply(&self.params, tx)
-                .map_err(|error| in_block(index, error))?;
-        }
+        self.apply_body(&mut pending, &block.body, workers, validation)?;
         let computed = pending.state_root();
         if block.header.state_root != computed {
             return Err(InvalidBlock::StateRootMismatch {
@@ -245,14 +304,19 @@ impl<S: StateStore> Ledger<S> {
     /// The block a proposer would build on the tip from `txs`, with `tx_root` and `state_root`
     /// filled in. Every transaction must be valid in order: a proposer filters its mempool before
     /// proposing, and an invalid transaction here is reported, not skipped.
+    ///
+    /// Validated in parallel, as [`Self::check_block`] is, when `txs` are within the block
+    /// limits. A proposal checks no header, so nothing else bounds the parallel phase's work,
+    /// which computes every transaction before Apply stops at the first invalid one. Over the
+    /// limits, `txs` are applied sequentially instead, which stops computing there. The result
+    /// is the same either way.
     pub fn propose(&self, txs: Vec<Transaction>, proposal: Proposal) -> Result<Block, BlockError> {
         let tip = self.store.tip()?.ok_or(InvalidBlock::NoGenesis)?;
         let mut pending = PendingState::open(&self.store)?;
-        for (index, tx) in txs.iter().enumerate() {
-            pending
-                .apply(&self.params, tx)
-                .map_err(|error| in_block(index, error))?;
-        }
+        let workers = check_block_weight(&self.params, &txs)
+            .is_ok()
+            .then(|| self.workers());
+        self.apply_body(&mut pending, &txs, workers, &mut Validation::default())?;
         let mut block = Block {
             header: BlockHeader {
                 suite: tip.suite,
@@ -270,6 +334,48 @@ impl<S: StateStore> Ledger<S> {
         };
         block.header.tx_root = block.compute_tx_root();
         Ok(block)
+    }
+
+    /// Applies `txs` in order into `pending`: check 7. With `workers`, through parallel
+    /// validation (G4 D18): resolve against the state `pending` starts from, compute on `workers`
+    /// threads, then apply each transaction with its memo. Without, the plain sequential STF.
+    /// Either way the first invalid transaction is reported at its index.
+    ///
+    /// Transaction `i` is given only a memo that says it was computed for position `i`; any
+    /// other is ignored and every check computed inline. `validation.inline` counts the checks
+    /// computed inline, for every transaction applied or refused.
+    fn apply_body(
+        &self,
+        pending: &mut PendingState<'_, S>,
+        txs: &[Transaction],
+        workers: Option<usize>,
+        validation: &mut Validation,
+    ) -> Result<(), BlockError> {
+        let Some(workers) = workers else {
+            for (index, tx) in txs.iter().enumerate() {
+                pending
+                    .apply(&self.params, tx)
+                    .map_err(|error| in_block(index, error))?;
+            }
+            return Ok(());
+        };
+        let resolved = parallel::resolve(&*pending, txs)?;
+        let memos = parallel::compute_all(&self.params, txs, &resolved, workers);
+        for (index, tx) in txs.iter().enumerate() {
+            let placed = memos.get(index).filter(|memo| memo.position() == index);
+            let fallback;
+            let memo = match placed {
+                Some(memo) => memo,
+                None => {
+                    fallback = TxMemo::empty(index);
+                    &fallback
+                }
+            };
+            let result = pending.apply_with(&self.params, tx, Some(memo));
+            validation.inline += memo.inline();
+            result.map_err(|error| in_block(index, error))?;
+        }
+        Ok(())
     }
 }
 
@@ -308,10 +414,16 @@ fn check_header(
     if header.tx_root != block.compute_tx_root() {
         return Err(InvalidBlock::TxRootMismatch);
     }
-    // Computed, not declared, weights: a body whose transactions lie about their weight is
-    // refused when they are applied, but must not slip past the block limit first.
+    check_block_weight(params, &block.body)
+}
+
+/// Check 6 of the module table: the summed weight of `txs` is within the block limits.
+///
+/// Computed, not declared, weights: a body whose transactions lie about their weight is refused
+/// when they are applied, but must not slip past the block limit first.
+fn check_block_weight(params: &LedgerParams, txs: &[Transaction]) -> Result<(), InvalidBlock> {
     let mut totals = WeightTotals::default();
-    for tx in &block.body {
+    for tx in txs {
         let weight = computed_weight(tx).map_err(over_block_limit)?;
         totals = totals
             .checked_add(&weight)

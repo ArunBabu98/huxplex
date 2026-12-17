@@ -111,6 +111,33 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   - `hux_vm::host::TxView::for_input` lets a transaction with many program inputs encode and
     hash its body once, rather than once per input.
   - G3-T1 and G3-T3 also run with resources that programs control, and `g3-gate.sh` counts them.
+- **G4 · S8, parallel validation** (D1, D18), in `hux_state::parallel`:
+  - `Ledger::check_block` and `Ledger::propose` validate a block in three phases:
+    - *resolve*, sequential: every input and program is read from the block's own creations or
+      the base state;
+    - *compute*, on all workers: each transaction's signatures are verified and its programs
+      run, as a memo of pure functions placed by position;
+    - *apply*, sequential: the STF in block order, reading the memo.
+  - The verdict is exactly the sequential one. `Ledger::check_block_sequential` is kept as the
+    oracle.
+  - The worker count is the machine's available parallelism, capped by
+    `Ledger::set_max_workers`, and is not consensus.
+  - `Ledger::check_block_on` reports the workers used and how many checks Apply had to compute
+    itself, which is 0 when the memo is complete.
+  - Nothing is computed for a transaction whose declared weight is wrong or over the
+    per-transaction limits, so wasted work stays within the limits.
+  - `propose` runs the parallel phase only on transactions within the block limits, and
+    applies an oversized batch sequentially, so a proposer's work is bounded too.
+  - G4-T4: 48 seeded blocks, valid and faulty, each at 1, 2, 4 and 8 workers and at available
+    parallelism, 15 rounds, always equal to the oracle.
+  - G4-T5: on a block at the weight limits (2,316 ML-DSA transfers, a tenth of them spends under
+    a program), parallel validation is 1.4× faster than sequential on a 10-core `aarch64`
+    machine in release. Apply bounds the speedup: it takes 83 of the 108 ms, most of it in
+    sparse Merkle set updates.
+  - `stf::validate_with` and `PendingState::apply_with` take a memo; `validate` and `apply` are
+    them without one.
+  - Mutation-checked: 11 mutants, all caught, among them the two the plan names, a memo keyed
+    without the witness index and one written in completion order.
 
 #### Changed
 - **Three G3 refusals are replaced** (G4 · S7). Under program logic, every `logic_ref` other than

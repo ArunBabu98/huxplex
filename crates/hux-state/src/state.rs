@@ -30,9 +30,10 @@ use hux_types::consensus::{BlockId, Hash32, Nullifier, Resource, ResourceCommitm
 use crate::{
     error::StoreError,
     logic::spender_binding,
+    parallel::TxMemo,
     params::LedgerParams,
     smt::SparseMerkleSet,
-    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate},
+    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate_with},
     store::{CommitmentNodes, NullifierNodes, SetRoots, StateChanges, StateStore},
 };
 
@@ -83,7 +84,18 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         params: &LedgerParams,
         tx: &Transaction,
     ) -> Result<CheckedTx, StfError> {
-        let checked = validate(params, self, tx)?;
+        self.apply_with(params, tx, None)
+    }
+
+    /// [`Self::apply`], with the signature and program results parallel validation computed
+    /// ahead for `tx` (G4 D18; see [`validate_with`]). The outcome is exactly [`Self::apply`]'s.
+    pub fn apply_with(
+        &mut self,
+        params: &LedgerParams,
+        tx: &Transaction,
+        memo: Option<&TxMemo>,
+    ) -> Result<CheckedTx, StfError> {
+        let checked = validate_with(params, self, tx, memo)?;
         for (commitment, nullifier) in tx.body.consumed.iter().zip(&tx.body.nullifiers) {
             self.consume(commitment, nullifier)?;
         }

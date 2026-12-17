@@ -94,6 +94,7 @@ use crate::{
     logic::{
         deployed_program, is_canonical_code, is_code, owner_key, signature_logic, spender_binding,
     },
+    parallel::TxMemo,
     params::{LedgerParams, WeightLimits, WeightTotals},
 };
 
@@ -306,6 +307,24 @@ pub fn validate(
     view: &dyn StateView,
     tx: &Transaction,
 ) -> Result<CheckedTx, StfError> {
+    validate_with(params, view, tx, None)
+}
+
+/// [`validate`], consulting `memo` for the two expensive checks: each (witness, key) pair's
+/// verification (check 10) and the programs' run (check 11). This is parallel validation's
+/// *Apply* (G4 D18): the memo was computed ahead, in parallel, by [`crate::parallel`].
+///
+/// The verdict is exactly [`validate`]'s whatever the memo holds, as long as each result in it
+/// is the result of the pure function it memoises on the same arguments. A memo is consulted
+/// only at the point the sequential STF would compute the same thing, after every earlier check
+/// has passed, so it never changes which error is reported. A result the memo lacks is computed
+/// here instead, *inline*, and counted ([`TxMemo::inline`]).
+pub fn validate_with(
+    params: &LedgerParams,
+    view: &dyn StateView,
+    tx: &Transaction,
+    memo: Option<&TxMemo>,
+) -> Result<CheckedTx, StfError> {
     let body = &tx.body;
     let binding = spender_binding(params.network);
 
@@ -421,20 +440,35 @@ pub fn validate(
         if verified.contains(&(witness, owner.bytes.clone())) {
             continue;
         }
-        if !matches!(tx.verify_witness(witness, &owner, params.network), Ok(true)) {
+        let valid = match memo.and_then(|memo| memo.signature(witness, &owner.bytes)) {
+            Some(valid) => valid,
+            None => {
+                memo.inspect(|memo| memo.count_inline());
+                matches!(tx.verify_witness(witness, &owner, params.network), Ok(true))
+            }
+        };
+        if !valid {
             return Err(InvalidTx::BadWitness { input }.into());
         }
         verified.insert((witness, owner.bytes));
     }
 
     // 11. Programs, in input order, sharing the declared gas.
-    let run = run_programs(
-        params.network,
-        tx,
-        &consumed,
-        &programs,
-        body.weight.wasm_gas,
-    )?;
+    let run = match memo.and_then(TxMemo::programs) {
+        Some(result) => result.clone()?,
+        None => {
+            if !programs.is_empty() {
+                memo.inspect(|memo| memo.count_inline());
+            }
+            run_programs(
+                params.network,
+                tx,
+                &consumed,
+                &programs,
+                body.weight.wasm_gas,
+            )?
+        }
+    };
 
     // 12. Gas equality. Without a program input, check 5 already held the declaration to 0.
     if run.gas != body.weight.wasm_gas {
@@ -489,11 +523,11 @@ pub struct ProgramRun {
 /// validated when it was deployed, under the same rules. So it is reported as
 /// [`StoreError::Corrupt`], never as a verdict, as is a caller that passes the wrong number of
 /// inputs ([`StoreError::Inconsistent`]).
-pub fn run_programs(
+pub fn run_programs<P: AsRef<[u8]>>(
     network: Network,
     tx: &Transaction,
     inputs: &[Resource],
-    programs: &BTreeMap<Hash32, Vec<u8>>,
+    programs: &BTreeMap<Hash32, P>,
     budget: u64,
 ) -> Result<ProgramRun, StfError> {
     let interpreter = Interpreter::new(GAS_SCHEDULE);
@@ -516,7 +550,7 @@ pub fn run_programs(
                 let bytes = programs
                     .get(&id)
                     .ok_or(InvalidTx::ProgramNotDeployed { input })?;
-                let program = interpreter.load(bytes).map_err(|refusal| {
+                let program = interpreter.load(bytes.as_ref()).map_err(|refusal| {
                     StoreError::Corrupt(format!(
                         "deployed program {} does not validate: {refusal}",
                         hex(&id)
