@@ -1,9 +1,16 @@
 //! [`TxView`]: the read-only view of one transaction that a program runs against (plan D9).
 //!
 //! A program sees the transaction it is validating, and nothing else: no state, no block, no
-//! clock (ADR-0025 §4, G4-T3). The view is built once per input from the transaction and its
-//! resolved inputs, and is immutable while the program runs, so a run is a pure function of
-//! the program, the view and the budget. That is what lets D18 run programs in parallel.
+//! clock (ADR-0025 §4, G4-T3). The view is built from the transaction and its resolved inputs,
+//! and is immutable while the program runs, so a run is a pure function of the program, the view
+//! and the budget. That is what lets D18 run programs in parallel.
+//!
+//! A transaction may have a program input at every position, so the view of each further input
+//! is derived from the first ([`TxView::for_input`]): the body is encoded and hashed once per
+//! transaction, not once per input. Nothing charges gas for building a view, so its cost must
+//! not grow with the number of inputs times the size of the body.
+
+use std::sync::Arc;
 
 use hux_crypto::context::Network;
 use hux_types::consensus::{LogicProof, Resource, Transaction};
@@ -88,8 +95,10 @@ pub struct TxView<'a> {
     tx_id: [u8; 32],
     /// The length of the body's canonical encoding, which `verify_witness` signs over.
     body_len: u64,
-    inputs: Vec<Fields<'a>>,
-    outputs: Vec<Fields<'a>>,
+    /// Every input's fields, shared by the views of all the transaction's inputs.
+    inputs: Arc<[Fields<'a>]>,
+    /// Every output's fields, shared likewise.
+    outputs: Arc<[Fields<'a>]>,
 }
 
 impl<'a> TxView<'a> {
@@ -112,20 +121,7 @@ impl<'a> TxView<'a> {
                 consumed: consumed.len(),
             });
         }
-        let Some(proof) = tx
-            .body
-            .proofs
-            .get(input_index)
-            .filter(|_| input_index < inputs.len())
-        else {
-            return Err(ViewError::NoSuchInput {
-                index: input_index,
-                inputs: inputs.len(),
-            });
-        };
-        let LogicProof::Program { bytes: args } = proof else {
-            return Err(ViewError::NotAProgramProof { index: input_index });
-        };
+        let args = program_args(tx, input_index, inputs.len())?;
         debug_assert!(
             inputs
                 .iter()
@@ -151,6 +147,22 @@ impl<'a> TxView<'a> {
                 .zip(&tx.body.created)
                 .map(|(r, c)| Fields::of(r, &c.0))
                 .collect(),
+        })
+    }
+
+    /// The view of the same transaction for its input `input_index`: exactly what
+    /// [`TxView::new`] builds for that input, from the same transaction, inputs and network,
+    /// without encoding or hashing the body again. Constant time: the resources' fields are
+    /// shared, not copied.
+    ///
+    /// Refused, as by [`TxView::new`], if there is no such input or its proof is not a program
+    /// proof.
+    pub fn for_input(&self, input_index: usize) -> Result<TxView<'a>, ViewError> {
+        let args = program_args(self.tx, input_index, self.inputs.len())?;
+        Ok(TxView {
+            input_index,
+            args,
+            ..self.clone()
         })
     }
 
@@ -201,6 +213,18 @@ impl<'a> TxView<'a> {
         };
         // index < count = resources.len(), so it fits a usize.
         resources[index as usize].get(field).ok_or(Missing::Field)
+    }
+}
+
+/// The arguments of input `index` of `tx`, which has `inputs` resolved inputs: its program
+/// proof's bytes. Refused if there is no such input, or its proof is not a program proof.
+fn program_args(tx: &Transaction, index: usize, inputs: usize) -> Result<&[u8], ViewError> {
+    let Some(proof) = tx.body.proofs.get(index).filter(|_| index < inputs) else {
+        return Err(ViewError::NoSuchInput { index, inputs });
+    };
+    match proof {
+        LogicProof::Program { bytes } => Ok(bytes),
+        LogicProof::Signature { .. } => Err(ViewError::NotAProgramProof { index }),
     }
 }
 

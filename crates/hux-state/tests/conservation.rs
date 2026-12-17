@@ -16,6 +16,12 @@
 //!
 //! After **every** step, accepted or refused, each label's total over the live resources equals
 //! its genesis total, and the stored roots are the reference roots of the stored sets.
+//!
+//! **G4 · S7 re-runs it with program-controlled resources**: genesis also deploys `sig_lock` (a
+//! signature lock written as a program) and a program that accepts anything, and each honest
+//! output goes, at random, under signature logic or either program. A program decides who may
+//! spend a resource, never how much value a transaction moves: even a program that accepts
+//! everything cannot mint or burn, because balance is checked before any program runs.
 
 mod common;
 
@@ -24,7 +30,8 @@ use std::collections::BTreeMap;
 use common::*;
 use hux_crypto::signature::Keypair;
 use hux_state::{
-    logic::owner_key,
+    builder::Spend,
+    logic::{is_code, owner_key, program_id},
     state::PendingState,
     stf::{InvalidTx, StfError},
     store::{StateStore, memory::MemoryStore},
@@ -64,7 +71,21 @@ fn supply(store: &MemoryStore) -> BTreeMap<Hash32, u128> {
 
 #[test]
 fn g3_t3_no_transaction_creates_or_destroys_value() {
+    conservation(0x7E57_0000_0000_0033, false);
+}
+
+#[test]
+fn g3_t3_under_programs_no_transaction_creates_or_destroys_value() {
+    conservation(0x7E57_0000_0000_0047, true);
+}
+
+/// The G3-T3 run: 400 steps from `seed`, half honest transfers and half forgeries. With
+/// `programs`, resources also live under `sig_lock` and an anyone-may-spend program; without, it
+/// draws exactly what G3's run drew, so that run is unchanged.
+fn conservation(seed: u64, programs: bool) {
     let owners: Vec<Keypair> = (1..=4).map(key).collect();
+    let (lock, open) = (sig_lock(), exiting(1));
+    let (lock_id, open_id) = (program_id(suite(), &lock), program_id(suite(), &open));
     let owner_of = |resource: &Resource| {
         let key = owner_key(resource).expect("a signature-logic resource");
         owners
@@ -86,15 +107,25 @@ fn g3_t3_no_transaction_creates_or_destroys_value() {
         allocation.push(owned(owner, GOLD, 77, fresh()));
         allocation.push(owned(owner, GIANT, u128::MAX / 4, fresh()));
     }
+    if programs {
+        allocation.push(code(lock.clone()));
+        allocation.push(code(open.clone()));
+    }
     let mut store = genesis(&allocation);
     let genesis_supply = supply(&store);
     assert_eq!(genesis_supply[&GIANT], u128::MAX - 3);
 
-    let mut rng = Rng(0x7E57_0000_0000_0033);
+    let mut rng = Rng(seed);
     let (mut accepted, mut refused) = (0, BTreeMap::<&str, usize>::new());
+    let mut program_spends = 0;
     for step in 0..400 {
-        // Inputs: 1–3 distinct live resources.
-        let live: Vec<Resource> = store.live_resources().values().cloned().collect();
+        // Inputs: 1–3 distinct live resources, never a deployed program.
+        let live: Vec<Resource> = store
+            .live_resources()
+            .values()
+            .filter(|r| !is_code(r))
+            .cloned()
+            .collect();
         let mut inputs: Vec<Resource> = Vec::new();
         for _ in 0..1 + rng.below(3) {
             let pick = live[rng.below(live.len())].clone();
@@ -120,12 +151,18 @@ fn g3_t3_no_transaction_creates_or_destroys_value() {
                     1 + rng.next() as u128 % (left - remaining + 1)
                 };
                 left -= share;
-                outputs.push(owned(
-                    &owners[rng.below(owners.len())],
-                    label,
-                    share,
-                    fresh(),
-                ));
+                let output = owned(&owners[rng.below(owners.len())], label, share, fresh());
+                // Under programs, a third of the outputs each under signature logic, the lock
+                // and the open program.
+                let logic_ref = match programs.then(|| rng.below(3)) {
+                    Some(1) => lock_id,
+                    Some(2) => open_id,
+                    _ => output.logic_ref,
+                };
+                outputs.push(Resource {
+                    logic_ref,
+                    ..output
+                });
             }
         }
 
@@ -181,14 +218,46 @@ fn g3_t3_no_transaction_creates_or_destroys_value() {
             output.nonce = fresh();
         }
 
-        let signers: Vec<&Keypair> = inputs.iter().map(|i| &owners[owner_of(i)]).collect();
-        let tx = transfer(&inputs, &signers, outputs);
+        let under_program = inputs.iter().any(|i| i.logic_ref != inputs[0].logic_ref)
+            || inputs[0].logic_ref == lock_id
+            || inputs[0].logic_ref == open_id;
+        let tx = if programs {
+            // One witness per distinct owner who must sign: by signature logic, or checked by
+            // the lock. The open program needs none.
+            // `signing[w]` is the index in `owners` of witness `w`'s signer.
+            let mut signing: Vec<usize> = Vec::new();
+            let mut witness = |owner: usize| {
+                signing.iter().position(|&s| s == owner).unwrap_or_else(|| {
+                    signing.push(owner);
+                    signing.len() - 1
+                })
+            };
+            let spends: Vec<Spend<'_>> = inputs
+                .iter()
+                .map(|input| {
+                    let owner = owner_of(input);
+                    if input.logic_ref == lock_id {
+                        by_program(input, &lock, witness_arg(witness(owner) as u64))
+                    } else if input.logic_ref == open_id {
+                        by_program(input, &open, vec![])
+                    } else {
+                        by_signature(input, witness(owner) as u16)
+                    }
+                })
+                .collect();
+            let signers: Vec<&Keypair> = signing.iter().map(|&o| &owners[o]).collect();
+            build(&spends, outputs, &signers)
+        } else {
+            let signers: Vec<&Keypair> = inputs.iter().map(|i| &owners[owner_of(i)]).collect();
+            transfer(&inputs, &signers, outputs)
+        };
         let mut pending = PendingState::open(&store).unwrap();
         match (attack, pending.apply(&params(), &tx)) {
             (None, Ok(_)) => {
                 let changes = pending.into_changes().unwrap();
                 store.commit(changes).unwrap();
                 accepted += 1;
+                program_spends += usize::from(under_program);
             }
             (None, Err(e)) => panic!("step {step}: an honest transfer was refused: {e}"),
             (Some(kind), Err(StfError::Invalid(e))) => {
@@ -215,7 +284,16 @@ fn g3_t3_no_transaction_creates_or_destroys_value() {
         assert_roots_match_sets(&store);
     }
 
-    eprintln!("G3-T3: {accepted} honest transfers accepted; forgeries refused: {refused:?}");
+    eprintln!(
+        "G3-T3 (programs: {programs}): {accepted} honest transfers accepted, {program_spends} \
+         spending a program-controlled resource; forgeries refused: {refused:?}"
+    );
+    if programs {
+        assert!(
+            program_spends >= 100,
+            "only {program_spends} spends under programs"
+        );
+    }
     // Not vacuous: plenty of each outcome, both refusal reasons included.
     assert!(accepted >= 150, "only {accepted} honest transfers");
     assert!(

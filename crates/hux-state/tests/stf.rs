@@ -1,10 +1,11 @@
-//! **G3 · S5** — the state-transition function, check by check
+//! **G3 · S5**, extended by **G4 · S6–S7** — the state-transition function, check by check
 //! ([HRM spec §2](../../../docs/15-specifications/03-hrm-state-transition.md),
-//! [ADR-0024](../../../docs/adr/0024-g3-ledger-foundations.md), plan decisions D7–D10).
+//! [ADR-0024](../../../docs/adr/0024-g3-ledger-foundations.md), G3 plan decisions D7–D10;
+//! [ADR-0025](../../../docs/adr/0025-g4-huxvm-foundations.md), G4 plan decisions D8, D10–D12).
 //!
 //! | Test | Property |
 //! |---|---|
-//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error |
+//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them |
 //! | application | a valid transfer moves exactly its inputs and outputs, and the root tracks the sets |
 //! | weight | the builder's sealed weight is the computed weight, at every varint width |
 //! | genesis | allocation obeys D8 like any output, and is all-or-nothing |
@@ -66,19 +67,18 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::DuplicateOutput { .. } => "DuplicateOutput",
         InvalidTx::WeightMismatch { .. } => "WeightMismatch",
         InvalidTx::OverLimit(_) => "OverLimit",
-        InvalidTx::ProgramLogicUnavailable { .. } => "ProgramLogicUnavailable",
         InvalidTx::InputNotLive { .. } => "InputNotLive",
         InvalidTx::WrongNullifier { .. } => "WrongNullifier",
         InvalidTx::AlreadySpent { .. } => "AlreadySpent",
         InvalidTx::CodeNotSpendable { .. } => "CodeNotSpendable",
-        InvalidTx::UnknownLogic { .. } => "UnknownLogic",
+        InvalidTx::ProofKindMismatch { .. } => "ProofKindMismatch",
+        InvalidTx::ProgramNotDeployed { .. } => "ProgramNotDeployed",
         InvalidTx::MalformedOwner { .. } => "MalformedOwner",
         InvalidTx::MissingWitness { .. } => "MissingWitness",
-        InvalidTx::UnusedWitness { .. } => "UnusedWitness",
         InvalidTx::OutputEphemeral { .. } => "OutputEphemeral",
         InvalidTx::OutputSuiteMismatch { .. } => "OutputSuiteMismatch",
         InvalidTx::OutputTooLarge { .. } => "OutputTooLarge",
-        InvalidTx::OutputLogicUnavailable { .. } => "OutputLogicUnavailable",
+        InvalidTx::OutputProgramUnavailable { .. } => "OutputProgramUnavailable",
         InvalidTx::OutputMalformedOwner { .. } => "OutputMalformedOwner",
         InvalidTx::NonCanonicalCode { .. } => "NonCanonicalCode",
         InvalidTx::InvalidProgram { .. } => "InvalidProgram",
@@ -87,6 +87,12 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::Unbalanced { .. } => "Unbalanced",
         InvalidTx::BalanceOverflow { .. } => "BalanceOverflow",
         InvalidTx::BadWitness { .. } => "BadWitness",
+        InvalidTx::ProgramRejected { .. } => "ProgramRejected",
+        InvalidTx::ProgramTrapped { .. } => "ProgramTrapped",
+        InvalidTx::OutOfGas { .. } => "OutOfGas",
+        InvalidTx::StackExhausted { .. } => "StackExhausted",
+        InvalidTx::GasMismatch { .. } => "GasMismatch",
+        InvalidTx::UnusedWitness { .. } => "UnusedWitness",
     }
 }
 
@@ -229,7 +235,8 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         InvalidTx::OverLimit(Dimension::Scalar),
     );
 
-    // 6. Inputs.
+    // 6. Inputs. A program proof on a signature-logic resource is the wrong kind (G4 · S7; until
+    // then, G3's `ProgramLogicUnavailable`). The witness stays, so the fault is the kind alone.
     expect(
         refused(
             &p,
@@ -240,7 +247,7 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
                 };
             }),
         ),
-        InvalidTx::ProgramLogicUnavailable { input: 0 },
+        InvalidTx::ProofKindMismatch { input: 0 },
     );
     let never = owned(alice, HUX, 100, 999);
     expect(
@@ -276,6 +283,9 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         refused(&p, &stub, &build(&[deployed], &[alice], vec![], none)),
         InvalidTx::CodeNotSpendable { input: 0 },
     );
+    // A live resource under a logic that names no deployed program: unreachable through valid
+    // history (D8), so served by a stub. Every logic but the builtins names a program, so it is
+    // `ProgramNotDeployed` to a program proof (G4 · S7; until then, G3's `UnknownLogic`).
     let foreign = Resource {
         logic_ref: [0x77; 32],
         ..a.clone()
@@ -285,8 +295,12 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         spent: false,
     };
     expect(
-        refused(&p, &stub, &build(&[foreign], &[alice], split(), none)),
-        InvalidTx::UnknownLogic { input: 0 },
+        refused(
+            &p,
+            &stub,
+            &assemble(&[foreign], vec![program_proof(vec![])], split(), &[], 0),
+        ),
+        InvalidTx::ProgramNotDeployed { input: 0 },
     );
     let junk = Resource {
         data: b"not a key".to_vec(),
@@ -322,7 +336,7 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         InvalidTx::MissingWitness { input: 0 },
     );
 
-    // 7. Every witness used.
+    // 13 (G3's 7). Every witness used.
     expect(
         refused(
             &p,
@@ -352,9 +366,11 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
             &|r: &mut Resource| r.data = vec![0; 64 * 1024],
             InvalidTx::OutputTooLarge { output: 1 },
         ),
+        // A logic that is no builtin names a program, and none is deployed under it (G4 · S7;
+        // until then, G3's `OutputLogicUnavailable`).
         (
             &|r: &mut Resource| r.logic_ref = [0x77; 32],
-            InvalidTx::OutputLogicUnavailable { output: 1 },
+            InvalidTx::OutputProgramUnavailable { output: 1 },
         ),
         // Code logic is evaluable since G4 · S6, but only in the canonical form: this one keeps
         // a transfer's label, quantity and nonce.
@@ -445,6 +461,78 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         InvalidTx::BadWitness { input: 0 },
     );
 
+    // 6, 11, 12 with programs (G4 · S7): on a state where every test program is deployed and a
+    // resource is locked under each, so only the named fault differs from a valid spend.
+    let pw = ProgramWorld::new();
+    let programs = PendingState::open(&pw.w.store).unwrap();
+    let to_bob = |quantity| vec![owned(&pw.w.bob, HUX, quantity, 70)];
+    // Far more than any of these programs uses before it ends, yet within the limits: the full
+    // per-transaction gas limit would itself be over the scalar limit, with the bytes added.
+    let plenty = p.tx_limits.wasm_gas / 2;
+    let alone = |resource: &Resource, quantity, gas| {
+        assemble(
+            std::slice::from_ref(resource),
+            vec![program_proof(vec![])],
+            to_bob(quantity),
+            &[],
+            gas,
+        )
+    };
+    // The control: the anyone-may-spend resource, its gas found by a dry run, is valid.
+    let honest = common::build(
+        &[by_program(&pw.open, &pw.p.accept, vec![])],
+        to_bob(20),
+        &[],
+    );
+    validate(&p, &programs, &honest).unwrap();
+    // 6. A signature proof on a resource under a program.
+    expect(
+        refused(
+            &p,
+            &programs,
+            &assemble(
+                &[pw.signed.clone()],
+                vec![LogicProof::Signature { witness: 0 }],
+                to_bob(30),
+                &[&pw.w.alice],
+                0,
+            ),
+        ),
+        InvalidTx::ProofKindMismatch { input: 0 },
+    );
+    // 11. Each way a program can fail to accept, with plenty of gas, so gas is never the fault.
+    expect(
+        refused(&p, &programs, &alone(&pw.rejecting, 10, plenty)),
+        InvalidTx::ProgramRejected { input: 0, code: 7 },
+    );
+    expect(
+        refused(&p, &programs, &alone(&pw.trapping, 10, plenty)),
+        InvalidTx::ProgramTrapped {
+            input: 0,
+            trap: hux_vm::Trap::UnknownHostFunction {
+                pc: hux_vm::profile::CODE_BASE + 4,
+                id: 0x100,
+            },
+        },
+    );
+    expect(
+        refused(&p, &programs, &alone(&pw.spinning, 10, plenty)),
+        InvalidTx::OutOfGas { input: 0 },
+    );
+    expect(
+        refused(&p, &programs, &alone(&pw.recursing, 10, plenty)),
+        InvalidTx::StackExhausted { input: 0 },
+    );
+    // 12. One more gas declared than consumed.
+    let gas = honest.body.weight.wasm_gas;
+    expect(
+        refused(&p, &programs, &alone(&pw.open, 20, gas + 1)),
+        InvalidTx::GasMismatch {
+            declared: gas + 1,
+            consumed: gas,
+        },
+    );
+
     // Every variant but one has been produced. UnsupportedSuite cannot be reached while suite v1
     // is the only version and resolves for every role; it is reachable the day a second version
     // registers a row this build does not implement.
@@ -456,7 +544,7 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         );
     }
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 30, "variants produced: {produced:?}");
+    assert_eq!(produced.len(), 35, "variants produced: {produced:?}");
 }
 
 #[test]

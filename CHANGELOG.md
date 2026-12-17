@@ -87,8 +87,44 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   - Every new resource must now encode within `MAX_RESOURCE_LEN` (`OutputTooLarge`). That is the
     bound every store reads resources back under, and the largest programs would have exceeded it.
   - Creating resources under a program comes with S7, together with spending them.
+- **G4 · S7, program logic in the STF**:
+  - A resource may be controlled by a program. It names the program's id as its `logic_ref`, and
+    may be created only while that program is live (`OutputProgramUnavailable`). It is consumed by
+    a program proof, whose bytes are the program's arguments, when the program, run once for that
+    input, exits with 1.
+  - New refusals:
+    - `ProofKindMismatch` and `ProgramNotDeployed` when the input is read;
+    - `ProgramRejected { code }`, `ProgramTrapped { trap }`, `OutOfGas` and `StackExhausted` when
+      the programs run;
+    - `GasMismatch` when the gas they consumed is not the gas declared.
+  - The declared `wasm_gas` is the budget the transaction's programs share, in input order, and
+    must equal what they consume. A transaction whose program runs out of gas is invalid, and so
+    is a block that includes it; nothing is charged.
+  - A witness a program verifies successfully counts as used. The every-witness-used check
+    therefore runs after the programs.
+  - Devnet gas limits: 1,000,000 per transaction and 10,000,000 per block. At S5's worst
+    measured case these are about 1.5 ms and 15 ms of execution on the reference machine.
+  - `builder::build` builds any mix of signature and program inputs, and finds the exact gas by a
+    dry run. It reports a program whose gas never settles rather than looping.
+  - `stf::run_programs` runs a transaction's programs as a pure function of the transaction,
+    its inputs and the programs: the unit S8 runs in parallel.
+  - `hux_vm::host::TxView::for_input` lets a transaction with many program inputs encode and
+    hash its body once, rather than once per input.
+  - G3-T1 and G3-T3 also run with resources that programs control, and `g3-gate.sh` counts them.
 
 #### Changed
+- **Three G3 refusals are replaced** (G4 · S7). Under program logic, every `logic_ref` other than
+  the two builtins names a program:
+  - `ProgramLogicUnavailable` becomes `ProofKindMismatch`;
+  - an input's `UnknownLogic` becomes `ProofKindMismatch` under a signature proof, and
+    `ProgramNotDeployed` under a program proof;
+  - `OutputLogicUnavailable` becomes `OutputProgramUnavailable`.
+
+  The checks are otherwise unchanged. G3's case for each now expects its successor.
+- **The every-witness-used check moves after the programs** (G4 D11): check 7 is now check 13.
+  A transaction with an unused witness and a later fault now reports the later fault.
+- **`builder::seal_weight` keeps a declared `wasm_gas`** rather than resetting it to 0. Every
+  earlier caller passed 0.
 - **The STF reads each input's resource before its proof's kind** (G4 · S6). A code resource is
   refused as `CodeNotSpendable` whatever its proof. A program proof on an input that fails an
   earlier input check (not live, wrong nullifier, spent) now reports that fault rather than

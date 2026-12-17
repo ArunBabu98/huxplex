@@ -19,6 +19,8 @@
 //!   anything; a call that returns ends its block, so the next instruction is charged as a block
 //!   entry (S4's surviving mutant E13).
 //! - **The hash lock**, the corpus's real program, accepts its preimage and nothing else.
+//! - **The view** is refused for an inconsistent caller, and a view derived for another input
+//!   (`for_input`, G4 · S7) is indistinguishable from one built for it.
 
 mod common;
 
@@ -1005,8 +1007,65 @@ fn a_view_is_refused_for_an_inconsistent_caller() {
     );
     // The other input is still a program's.
     assert!(TxView::new(&signed, &f.inputs, 0, NETWORK).is_ok());
+    // A derived view is refused for the same reasons.
+    let first = TxView::new(&signed, &f.inputs, 0, NETWORK).unwrap();
+    assert_eq!(
+        first.for_input(1).unwrap_err(),
+        ViewError::NotAProgramProof { index: 1 }
+    );
+    assert_eq!(
+        first.for_input(2).unwrap_err(),
+        ViewError::NoSuchInput {
+            index: 2,
+            inputs: 2
+        }
+    );
     let view = tx::view(1);
     assert_eq!(view.input_index(), 1);
     assert_eq!(view.network(), NETWORK);
     assert_eq!(view.transaction(), &f.tx);
+}
+
+/// `for_input` (G4 · S7) derives the view of another input without encoding the body again. It
+/// must be indistinguishable from the view [`TxView::new`] builds for that input: the same index,
+/// arguments, fields, id and network, so the same verdicts and the same verified witnesses.
+#[test]
+fn a_derived_view_is_the_view_new_builds() {
+    let f = tx::fixture();
+    let [k1, k2] = [tx::encoded_key(&f.keys[0]), tx::encoded_key(&f.keys[1])];
+    let (index_program, _) = exit_with(hux_vm::host::INPUT_INDEX, &[]);
+    for from in 0..2 {
+        let base = TxView::new(&f.tx, &f.inputs, from, NETWORK).unwrap();
+        for to in 0..2 {
+            let derived = base.for_input(to).unwrap();
+            assert_eq!(derived.input_index(), to);
+            assert_eq!(derived.network(), NETWORK);
+            assert_eq!(derived.transaction(), &f.tx);
+            assert_eq!(
+                run_on(&derived, &index_program, BUDGET),
+                run_on(tx::view(to), &index_program, BUDGET),
+                "{from} → {to}: input_index"
+            );
+            for (address, bytes) in every_field(to) {
+                assert!(
+                    reads(&derived, address, 0, bytes.len(), &bytes),
+                    "{from} → {to}: {address:?}"
+                );
+            }
+            // Arguments are the derived input's own, not the base's.
+            let args: &[u8] = if to == 0 { PREIMAGE } else { b"second" };
+            assert!(reads(
+                &derived,
+                [object::ARGS, 0, field::BYTES],
+                0,
+                args.len(),
+                args
+            ));
+            assert_eq!(
+                verify_on(&derived, &[(0, &k1), (1, &k2), (0, &k2)]),
+                (vec![true, true, false], vec![0, 1]),
+                "{from} → {to}: verify_witness"
+            );
+        }
+    }
 }

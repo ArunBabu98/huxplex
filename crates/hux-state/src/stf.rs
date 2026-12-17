@@ -1,6 +1,9 @@
-//! The state-transition function's validity predicate, **G3 · S5**
+//! The state-transition function's validity predicate: **G3 · S5**, extended by **G4 · S6–S7**
+//! with program logic
 //! ([HRM spec §2](../../../../docs/15-specifications/03-hrm-state-transition.md),
-//! [ADR-0024](../../../../docs/adr/0024-g3-ledger-foundations.md), G3 decisions D7–D10).
+//! [ADR-0024](../../../../docs/adr/0024-g3-ledger-foundations.md), G3 decisions D7–D10;
+//! [ADR-0025 §3–§4](../../../../docs/adr/0025-g4-huxvm-foundations.md), G4 decisions D8,
+//! D10–D12).
 //!
 //! [`validate`] is a **pure function** of the parameters, a read-only [`StateView`] and the
 //! transaction: no clock, no randomness, no iteration over an unordered collection (HRM §5).
@@ -8,10 +11,11 @@
 //!
 //! # Order of checks
 //!
-//! Cheap and structural first, state lookups next, signatures last (transaction-model
-//! *validation pipeline*), so a malformed or unbalanced transaction never costs an ML-DSA
-//! verification. The order also decides which error a transaction with several faults reports,
-//! and that has to be deterministic too, because peers score on it.
+//! Cheap and structural first, state lookups next, signatures and programs last
+//! (transaction-model *validation pipeline*), so a malformed or unbalanced transaction never
+//! costs an ML-DSA verification or a program run. The order also decides which error a
+//! transaction with several faults reports, and that has to be deterministic too, because peers
+//! score on it.
 //!
 //! | # | Check | Error | Source |
 //! |---|---|---|---|
@@ -19,15 +23,41 @@
 //! | 2 | at least one input | [`InvalidTx::NoInputs`] | D7 |
 //! | 3 | one nullifier and one proof per input | `NullifierCount`, `ProofCount` | HRM §2.3 |
 //! | 4 | no repeated input, nullifier or output | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | HRM §2.5, D8 |
-//! | 5 | declared weight = computed weight, within limits | `WeightMismatch`, `OverLimit` | HRM §2.8, D10 |
-//! | 6 | each input: live, its nullifier, unspent, not code, a signature proof, signature logic, a valid owner key, its witness present | `InputNotLive` … `MissingWitness` | HRM §2.4, §2.6, D9; G4 D11 |
-//! | 7 | every witness is used by some input | `UnusedWitness` | D10 (every byte is accounted for) |
-//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program), fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8; G4 D4, D11 |
+//! | 5 | declared weight = computed weight, within limits: `wasm_gas` as declared if the transaction has a program input, else 0 | `WeightMismatch`, `OverLimit` | HRM §2.8, D10; G4 D8 |
+//! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness` | HRM §2.4, §2.6; G4 D11 |
+//! | 7 | *moved to 13 by G4: a program may use any witness, so use is known only after 11* | | G4 D11 |
+//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8; G4 D4, D8, D11 |
 //! | 9 | per label, Σ consumed = Σ created | `Unbalanced`, `BalanceOverflow` | HRM §2.7, ADR-0024 §4 |
-//! | 10 | each input's witness verifies under its owner key in `tx:v1` | `BadWitness` | HRM §2.6, §3 |
+//! | 10 | each signature input's witness verifies under its owner key in `tx:v1` | `BadWitness` | HRM §2.6, §3 |
+//! | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share | `ProgramRejected`, `ProgramTrapped`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
+//! | 12 | the gas the programs consumed = the declared `wasm_gas` | `GasMismatch` | G4 D8 |
+//! | 13 | every witness is used: by a signature proof, or verified by a program | `UnusedWitness` | D10 (every byte is accounted for); G4 D12 |
 //!
 //! HRM §2.9, causal validity, is a block property in v1: the frozen `TxBody` carries no causal
 //! stamp (D10, D11).
+//!
+//! # Program logic (G4 · S7)
+//!
+//! A resource under a program names the program's id, its code resource's commitment, as its
+//! `logic_ref`; one may be created only while that program is live (check 8,
+//! `OutputProgramUnavailable`). Consuming it takes a [`LogicProof::Program`], whose bytes are the
+//! program's arguments. Check 11 ([`run_programs`]) runs each such input's program once, from its
+//! entry point, against a read-only view of the transaction ([`hux_vm::host::TxView`]), and only
+//! an `exit(1)` accepts. A program sees the transaction and nothing else: no state, height or
+//! time (G4-T3), so a transaction's validity still depends only on itself and its inputs.
+//!
+//! **Gas** (D8, D10). `body.weight.wasm_gas` is the transaction's budget, shared by its program
+//! inputs in input order: each runs on what the earlier ones left. One that runs past it is
+//! `OutOfGas`, and then the transaction is invalid, nothing is charged, and a block including it
+//! is invalid: v1 has no fees to charge, so the defence is the bound, the per-transaction gas
+//! limit. Once every program has accepted, the gas consumed must **equal** the declared amount
+//! (`GasMismatch`), because the recorded weight is signed research data (G3 D10). The builder
+//! finds it by a dry run ([`crate::builder::build`]). The gas schedule is [`GAS_SCHEDULE`], a
+//! protocol constant; the limits are [`crate::params::LedgerParams`]'.
+//!
+//! **Witnesses** (D12). A witness is used if a signature proof names it, or if a program
+//! verified it successfully with `verify_witness`. Use is therefore known only once the programs
+//! have run, which is why check 7 moved to 13.
 //!
 //! # Code resources (G4 · S6)
 //!
@@ -43,9 +73,11 @@
 //! (`OutputTooLarge`): that is the bound every store and snapshot decodes a resource under, so a
 //! larger one could be created but never read back.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use hux_crypto::{publickey::PublicKey, signaturescheme::SignatureSchemeId, suite::AlgoSuite};
+use hux_crypto::{
+    context::Network, publickey::PublicKey, signaturescheme::SignatureSchemeId, suite::AlgoSuite,
+};
 use hux_types::{
     codec::Codec,
     consensus::{
@@ -53,13 +85,25 @@ use hux_types::{
         TxWeight,
     },
 };
-use hux_vm::{Refusal, validate_program};
+use hux_vm::{
+    GasSchedule, Interpreter, Loaded, Outcome, Refusal, Trap, host::TxView, validate_program,
+};
 
 use crate::{
     error::StoreError,
-    logic::{is_canonical_code, is_code, owner_key, signature_logic, spender_binding},
+    logic::{
+        deployed_program, is_canonical_code, is_code, owner_key, signature_logic, spender_binding,
+    },
     params::{LedgerParams, WeightLimits, WeightTotals},
 };
+
+/// The gas schedule programs are charged by: HuxVM's V1, as calibrated in G4 · S5.
+///
+/// A **protocol constant**, not a governance parameter (ADR-0025 §3): the price of an instruction
+/// is part of what a valid transaction is, so changing it is a protocol version change, re-run
+/// against the pinned determinism corpus. The gas *limits* are governance parameters, in
+/// [`LedgerParams`].
+pub const GAS_SCHEDULE: GasSchedule = GasSchedule::V1;
 
 /// Read access to state, committed or pending: all the STF needs.
 pub trait StateView {
@@ -109,8 +153,6 @@ pub enum InvalidTx {
     },
     #[error("over the {0:?} limit")]
     OverLimit(Dimension),
-    #[error("input {input} carries a program proof; program logic arrives at G4 (D9)")]
-    ProgramLogicUnavailable { input: usize },
     #[error("input {input} is not a live resource")]
     InputNotLive { input: usize },
     #[error("nullifier {input} is not the nullifier of input {input}")]
@@ -119,14 +161,17 @@ pub enum InvalidTx {
     AlreadySpent { input: usize },
     #[error("input {input} is a code resource: a deployed program is never consumed (G4 D4)")]
     CodeNotSpendable { input: usize },
-    #[error("input {input} is under a logic this ledger cannot evaluate")]
-    UnknownLogic { input: usize },
+    #[error(
+        "input {input}'s proof is not of its logic's kind: a signature proof for a resource under \
+         a program, or a program proof for one under signature logic (G4 D11)"
+    )]
+    ProofKindMismatch { input: usize },
+    #[error("input {input} is under a logic that names no deployed program (G4 D11)")]
+    ProgramNotDeployed { input: usize },
     #[error("input {input} names no valid owner key of the transaction's scheme")]
     MalformedOwner { input: usize },
     #[error("input {input}'s proof points at a witness the transaction does not carry")]
     MissingWitness { input: usize },
-    #[error("witness {witness} is not used by any input")]
-    UnusedWitness { witness: usize },
     #[error("output {output} is ephemeral; intents are outside v1 (D8)")]
     OutputEphemeral { output: usize },
     #[error("output {output}'s suite is not the transaction's")]
@@ -135,8 +180,11 @@ pub enum InvalidTx {
         "output {output} encodes to more than {MAX_RESOURCE_LEN} bytes, so no store could read it back"
     )]
     OutputTooLarge { output: usize },
-    #[error("output {output} is under a logic this ledger cannot evaluate (D8)")]
-    OutputLogicUnavailable { output: usize },
+    #[error(
+        "output {output} is under a logic that is neither builtin nor a deployed program: nothing \
+         could ever spend it (D8; G4 D11)"
+    )]
+    OutputProgramUnavailable { output: usize },
     #[error("output {output} names no valid owner key of the transaction's scheme (D8)")]
     OutputMalformedOwner { output: usize },
     #[error("output {output} is a code resource not in the canonical form (G4 D4)")]
@@ -160,6 +208,18 @@ pub enum InvalidTx {
     BalanceOverflow { label: Hash32 },
     #[error("input {input}'s witness does not verify under its owner key")]
     BadWitness { input: usize },
+    #[error("input {input}'s program rejected it, exiting with code {code}")]
+    ProgramRejected { input: usize, code: u64 },
+    #[error("input {input}'s program trapped: {trap} ({})", trap.name())]
+    ProgramTrapped { input: usize, trap: Trap },
+    #[error("input {input}'s program ran out of gas: the declared wasm_gas is spent (G4 D10)")]
+    OutOfGas { input: usize },
+    #[error("input {input}'s program exhausted its stack")]
+    StackExhausted { input: usize },
+    #[error("declared wasm_gas {declared} is not the {consumed} the programs consumed (G4 D8)")]
+    GasMismatch { declared: u64, consumed: u64 },
+    #[error("witness {witness} is not used by any input, nor verified by any program")]
+    UnusedWitness { witness: usize },
 }
 
 /// A transaction could not be applied: either it is invalid (its fault), or the store failed
@@ -180,17 +240,36 @@ pub struct CheckedTx {
     pub weight: TxWeight,
 }
 
-/// The weight a transaction actually has (D10): its full encoded length, its input and output
-/// counts, no gas (no VM before G4) and no causal complexity (no per-transaction stamp).
+/// The weight a transaction actually has, as far as it can be known without running anything
+/// (G3 D10, G4 D8): its full encoded length, its input and output counts, and no causal
+/// complexity (no per-transaction stamp).
+///
+/// `wasm_gas` is what the programs will consume, which only running them can tell (check 11). So
+/// for a transaction with a program input it is taken **as declared**, and check 12 then holds
+/// the declaration to the gas consumed; the limits are checked against it before anything runs.
+/// For a transaction without one it is 0, as in G3, so a declaration of anything else is a
+/// `WeightMismatch` and is refused before any signature is verified.
 pub fn computed_weight(tx: &Transaction) -> Result<TxWeight, InvalidTx> {
     let count = |n: usize, dimension| u32::try_from(n).map_err(|_| InvalidTx::OverLimit(dimension));
     Ok(TxWeight {
         bytes: count(tx.encode().len(), Dimension::Bytes)?,
         inputs: count(tx.body.consumed.len(), Dimension::Inputs)?,
         outputs: count(tx.body.created.len(), Dimension::Outputs)?,
-        wasm_gas: 0,
+        wasm_gas: if has_program_input(tx) {
+            tx.body.weight.wasm_gas
+        } else {
+            0
+        },
         causal_complexity: 0,
     })
+}
+
+/// Whether any of `tx`'s proofs is a program proof.
+fn has_program_input(tx: &Transaction) -> bool {
+    tx.body
+        .proofs
+        .iter()
+        .any(|proof| matches!(proof, LogicProof::Program { .. }))
 }
 
 /// Whether `totals` (one transaction's weight, or a block's sum) is within `limits`, each
@@ -279,9 +358,13 @@ pub fn validate(
     check_limits(params, &params.tx_limits, &WeightTotals::from(weight))?;
 
     // 6. Inputs. The resource first, then what may consume it: a code resource is refused
-    // whatever its proof, so that verdict never depends on the proof's kind (G4 D11).
+    // whatever its proof, so that verdict never depends on the proof's kind (G4 D11). Then the
+    // proof must be of the logic's kind. Every logic but signature logic names a program, so a
+    // program proof needs that program deployed; each distinct program is read once.
     let mut consumed = Vec::with_capacity(inputs);
-    let mut signers: Vec<(usize, PublicKey)> = Vec::with_capacity(inputs);
+    // (input, witness, owner key) for each signature input, in input order.
+    let mut signers: Vec<(usize, usize, PublicKey)> = Vec::with_capacity(inputs);
+    let mut programs: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
     for (input, (commitment, nullifier)) in body.consumed.iter().zip(&body.nullifiers).enumerate() {
         let resource = view
             .live_resource(commitment)?
@@ -295,28 +378,31 @@ pub fn validate(
         if is_code(&resource) {
             return Err(InvalidTx::CodeNotSpendable { input }.into());
         }
-        let LogicProof::Signature { witness } = body.proofs[input] else {
-            return Err(InvalidTx::ProgramLogicUnavailable { input }.into());
-        };
-        if resource.logic_ref != signature_logic() {
-            return Err(InvalidTx::UnknownLogic { input }.into());
+        let under_signature = resource.logic_ref == signature_logic();
+        match body.proofs[input] {
+            LogicProof::Signature { witness } if under_signature => {
+                let owner = owner_key(&resource)
+                    .filter(|key| key.scheme == scheme)
+                    .ok_or(InvalidTx::MalformedOwner { input })?;
+                let witness = usize::from(witness);
+                if witness >= tx.witnesses.len() {
+                    return Err(InvalidTx::MissingWitness { input }.into());
+                }
+                signers.push((input, witness, owner));
+            }
+            LogicProof::Program { .. } if !under_signature => {
+                if let Entry::Vacant(entry) = programs.entry(resource.logic_ref) {
+                    let program = deployed_program(view, &resource.logic_ref)?
+                        .ok_or(InvalidTx::ProgramNotDeployed { input })?;
+                    entry.insert(program);
+                }
+            }
+            _ => return Err(InvalidTx::ProofKindMismatch { input }.into()),
         }
-        let owner = owner_key(&resource)
-            .filter(|key| key.scheme == scheme)
-            .ok_or(InvalidTx::MalformedOwner { input })?;
-        let witness = usize::from(witness);
-        if witness >= tx.witnesses.len() {
-            return Err(InvalidTx::MissingWitness { input }.into());
-        }
-        signers.push((witness, owner));
         consumed.push(resource);
     }
 
-    // 7. Every witness used.
-    let used: BTreeSet<usize> = signers.iter().map(|(witness, _)| *witness).collect();
-    if let Some(witness) = (0..tx.witnesses.len()).find(|w| !used.contains(w)) {
-        return Err(InvalidTx::UnusedWitness { witness }.into());
-    }
+    // 7. Moved to 13 (G4 D11).
 
     // 8. Outputs.
     for (output, resource) in tx.outputs.iter().enumerate() {
@@ -329,7 +415,9 @@ pub fn validate(
 
     // 10. Signatures, each (witness, key) pair once.
     let mut verified: BTreeSet<(usize, Vec<u8>)> = BTreeSet::new();
-    for (input, (witness, owner)) in signers.into_iter().enumerate() {
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    for (input, witness, owner) in signers {
+        used.insert(witness);
         if verified.contains(&(witness, owner.bytes.clone())) {
             continue;
         }
@@ -339,10 +427,126 @@ pub fn validate(
         verified.insert((witness, owner.bytes));
     }
 
+    // 11. Programs, in input order, sharing the declared gas.
+    let run = run_programs(
+        params.network,
+        tx,
+        &consumed,
+        &programs,
+        body.weight.wasm_gas,
+    )?;
+
+    // 12. Gas equality. Without a program input, check 5 already held the declaration to 0.
+    if run.gas != body.weight.wasm_gas {
+        return Err(InvalidTx::GasMismatch {
+            declared: body.weight.wasm_gas,
+            consumed: run.gas,
+        }
+        .into());
+    }
+
+    // 13. Every witness used: by a signature proof (10), or verified by a program (11).
+    used.extend(run.verified_witnesses);
+    if let Some(witness) = (0..tx.witnesses.len()).find(|w| !used.contains(w)) {
+        return Err(InvalidTx::UnusedWitness { witness }.into());
+    }
+
     Ok(CheckedTx {
         inputs: consumed,
         weight,
     })
+}
+
+/// What a transaction's programs did, all of them having accepted: check 11's result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramRun {
+    /// The gas they consumed in all: each run's instantiation, instructions and host calls.
+    pub gas: u64,
+    /// The witnesses they verified successfully with `verify_witness`, which count as used
+    /// (G4 D12).
+    pub verified_witnesses: BTreeSet<usize>,
+}
+
+/// Check 11: runs the program of each of `tx`'s program inputs, in input order, on `budget`,
+/// which they share; every one must accept (G4 D8, D10, D11).
+///
+/// A **pure function** of its arguments. It reads no state: `inputs` are the consumed
+/// resources, resolved, `inputs[i]` opening `tx.body.consumed[i]`, and `programs` maps each
+/// program id to the program as deployed. That is what lets G4 · S8 compute it for a whole block
+/// in parallel and apply the results in order, and what lets the builder dry-run it
+/// ([`crate::builder::build`]).
+///
+/// Each input's program runs from its entry point with the gas the earlier ones left, and is
+/// charged its instantiation every time, even when it was loaded for an earlier input (D13).
+/// The first that does not accept decides the error, at its input: `ProgramRejected` with its
+/// exit code, `ProgramTrapped` with its trap, `OutOfGas` or `StackExhausted`. A program input
+/// whose program is not in `programs` is `ProgramNotDeployed`.
+///
+/// Building the transaction's view costs no gas, so it is done once, linear in the transaction,
+/// and shared by every input ([`TxView::for_input`]), whatever the number of program inputs.
+///
+/// A deployed program that does not validate cannot be the transaction's fault: it was
+/// validated when it was deployed, under the same rules. So it is reported as
+/// [`StoreError::Corrupt`], never as a verdict, as is a caller that passes the wrong number of
+/// inputs ([`StoreError::Inconsistent`]).
+pub fn run_programs(
+    network: Network,
+    tx: &Transaction,
+    inputs: &[Resource],
+    programs: &BTreeMap<Hash32, Vec<u8>>,
+    budget: u64,
+) -> Result<ProgramRun, StfError> {
+    let interpreter = Interpreter::new(GAS_SCHEDULE);
+    let mut loaded: BTreeMap<Hash32, Loaded> = BTreeMap::new();
+    let mut shared: Option<TxView<'_>> = None;
+    let mut run = ProgramRun::default();
+    for (input, proof) in tx.body.proofs.iter().enumerate() {
+        if !matches!(proof, LogicProof::Program { .. }) {
+            continue;
+        }
+        let view = match &shared {
+            Some(view) => view.for_input(input),
+            None => TxView::new(tx, inputs, input, network),
+        }
+        .map_err(|error| StoreError::Inconsistent(format!("a program input's view: {error}")))?;
+        let id = inputs[input].logic_ref;
+        let program = match loaded.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bytes = programs
+                    .get(&id)
+                    .ok_or(InvalidTx::ProgramNotDeployed { input })?;
+                let program = interpreter.load(bytes).map_err(|refusal| {
+                    StoreError::Corrupt(format!(
+                        "deployed program {} does not validate: {refusal}",
+                        hex(&id)
+                    ))
+                })?;
+                entry.insert(program)
+            }
+        };
+        // Every run's gas is at most what it was given, so `used ≤ budget` throughout.
+        let execution = program.run(&view, budget - run.gas);
+        shared.get_or_insert(view);
+        run.gas += match execution.outcome {
+            Outcome::Accepted { gas } => gas,
+            Outcome::Rejected { code, .. } => {
+                return Err(InvalidTx::ProgramRejected { input, code }.into());
+            }
+            Outcome::Trapped { trap } => {
+                return Err(InvalidTx::ProgramTrapped { input, trap }.into());
+            }
+            Outcome::OutOfGas => return Err(InvalidTx::OutOfGas { input }.into()),
+            Outcome::StackExhausted => return Err(InvalidTx::StackExhausted { input }.into()),
+        };
+        run.verified_witnesses.extend(
+            execution
+                .verified_witnesses
+                .iter()
+                .map(|&witness| witness as usize),
+        );
+    }
+    Ok(run)
 }
 
 /// Why a new resource (a transaction output, or a genesis allocation) is refused, before it is
@@ -352,7 +556,7 @@ pub(crate) enum NewResourceFault {
     Ephemeral,
     SuiteMismatch,
     TooLarge,
-    LogicUnavailable,
+    ProgramUnavailable,
     MalformedOwner,
     NonCanonicalCode,
     InvalidProgram(Refusal),
@@ -367,7 +571,7 @@ impl NewResourceFault {
             NewResourceFault::Ephemeral => InvalidTx::OutputEphemeral { output },
             NewResourceFault::SuiteMismatch => InvalidTx::OutputSuiteMismatch { output },
             NewResourceFault::TooLarge => InvalidTx::OutputTooLarge { output },
-            NewResourceFault::LogicUnavailable => InvalidTx::OutputLogicUnavailable { output },
+            NewResourceFault::ProgramUnavailable => InvalidTx::OutputProgramUnavailable { output },
             NewResourceFault::MalformedOwner => InvalidTx::OutputMalformedOwner { output },
             NewResourceFault::NonCanonicalCode => InvalidTx::NonCanonicalCode { output },
             NewResourceFault::InvalidProgram(reason) => {
@@ -381,9 +585,18 @@ impl NewResourceFault {
 
 /// D8: a new resource is non-ephemeral, in `suite`, storable (its encoding fits
 /// [`MAX_RESOURCE_LEN`]), under a logic the ledger evaluates, and fresh: not live, and its
-/// nullifier never spent. The logics are signature logic, with an owner key of `scheme`, and code
-/// (G4 D4), canonical and holding a valid program; the cheap form check comes before the
-/// program's linear validation. A store failure is returned as itself, never as a fault.
+/// nullifier never spent. A store failure is returned as itself, never as a fault.
+///
+/// The logics are, in the order they are told apart:
+///
+/// - signature logic, with an owner key of `scheme`;
+/// - code (G4 D4), canonical and holding a valid program; the cheap form check comes before the
+///   program's linear validation;
+/// - any other `logic_ref`, which names a program: it must be **live now**, a code resource in
+///   `view` (G4 D8, D11). Every live resource then stays spendable, because a code resource is
+///   never consumed. `view` is the state before this transaction, so a program deployed by the
+///   same transaction is not yet live for its own outputs, nor one allocated at genesis for the
+///   genesis's other allocations. A later transaction, in the same block or after, may use it.
 pub(crate) fn check_new_resource(
     params: &LedgerParams,
     view: &dyn StateView,
@@ -410,8 +623,8 @@ pub(crate) fn check_new_resource(
             return Err(F::NonCanonicalCode.into());
         }
         validate_program(&resource.data).map_err(F::InvalidProgram)?;
-    } else {
-        return Err(F::LogicUnavailable.into());
+    } else if deployed_program(view, &resource.logic_ref)?.is_none() {
+        return Err(F::ProgramUnavailable.into());
     }
     if view.live_resource(&resource.commitment())?.is_some() {
         return Err(F::NotFresh.into());

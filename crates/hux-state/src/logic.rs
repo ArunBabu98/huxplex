@@ -30,9 +30,14 @@
 //! A code resource is never consumable, so a deployed program stays deployed. Nothing about code
 //! needs a table, a set or a store format of its own (G4 plan D17).
 //!
-//! Running a program when a resource under it is consumed is G4 · S7's: until then a program
-//! proof is refused (G3 decision D9), and no resource may be created under a program, because
-//! D8 requires every live resource to stay spendable.
+//! # Resources under a program (G4 · S7)
+//!
+//! Any `logic_ref` other than the two builtins names a program: a resource under program `id`
+//! has `logic_ref = id`, and is consumed by a
+//! [`LogicProof::Program`](hux_types::consensus::LogicProof::Program) whose bytes are the
+//! program's arguments, when that program, run once for the input, accepts
+//! ([`crate::stf::run_programs`]). One may be created only while its program is live, which,
+//! code being never consumed, means for good: every live resource stays spendable (D8).
 //!
 //! [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
 

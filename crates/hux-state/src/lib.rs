@@ -23,6 +23,7 @@
 //! | S7 · the ledger on disk, and a full consistency audit | [`store::redb`], [`store::audit()`] |
 //! | S8 · witness pruning and snapshots | [`ledger::Ledger::prune_witnesses`], [`snapshot`] |
 //! | G4 · S6 · code resources: deploying a program, finding it, never consuming it | [`logic`], [`stf`] |
+//! | G4 · S7 · program logic: resources under a program, program proofs run on a shared gas budget, witnesses a program verifies, the gas limits, the builder's dry run | [`stf::run_programs`], [`params`], [`builder::build`] |
 //!
 //! # Layering
 //!

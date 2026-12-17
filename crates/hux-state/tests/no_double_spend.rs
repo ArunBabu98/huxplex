@@ -10,6 +10,11 @@
 //!
 //! Each shape is checked from both sides: the double spend fails, **and** each transaction alone
 //! is valid, so the failure is the double spend and not some other fault.
+//!
+//! **G4 · S7 re-runs every shape on a resource a program controls**: one under `sig_lock`, which
+//! accepts when a witness the program checks itself verifies under the key in the resource's
+//! data. A program decides who may spend; it never decides whether a resource can be spent twice.
+//! That is the nullifier's job, before any program runs.
 
 mod common;
 
@@ -20,6 +25,7 @@ use hux_state::{
     stf::{InvalidTx, StfError, validate},
     store::StateStore,
 };
+use hux_types::consensus::Transaction;
 
 #[test]
 fn g3_t1_within_one_transaction() {
@@ -155,4 +161,96 @@ fn g3_t1_two_concurrent_submissions() {
         StfError::Invalid(InvalidTx::InputNotLive { input: 0 })
     );
     assert_roots_match_sets(&w.store);
+}
+
+// ─── G4 · S7: the same shapes on a program-controlled resource ──────────────────────────────
+
+/// A spend of the world's sig-locked resource (30 HUX) to `owner` at `nonce`, Alice's witness
+/// verified by the program, its gas found by a dry run.
+fn spend_signed(
+    pw: &ProgramWorld,
+    owner: &hux_crypto::signature::Keypair,
+    nonce: u64,
+) -> Transaction {
+    build(
+        &[by_program(&pw.signed, &pw.p.sig_lock, witness_arg(0))],
+        vec![owned(owner, HUX, 30, nonce)],
+        &[&pw.w.alice],
+    )
+}
+
+#[test]
+fn g3_t1_under_a_program_within_one_transaction() {
+    let pw = ProgramWorld::new();
+    let pending = PendingState::open(&pw.w.store).unwrap();
+    let alone = spend_signed(&pw, &pw.w.bob, 200);
+    validate(&params(), &pending, &alone).expect("the control: one spend is fine");
+    // The same input twice, both opened by the program, the value twice on the other side.
+    let twice = assemble(
+        &[pw.signed.clone(), pw.signed.clone()],
+        vec![program_proof(witness_arg(0)), program_proof(witness_arg(0))],
+        vec![owned(&pw.w.bob, HUX, 60, 201)],
+        &[&pw.w.alice],
+        2 * alone.body.weight.wasm_gas,
+    );
+    assert_eq!(
+        validate(&params(), &pending, &twice).unwrap_err(),
+        StfError::Invalid(InvalidTx::DuplicateInput { input: 1 })
+    );
+}
+
+#[test]
+fn g3_t1_under_a_program_within_one_block() {
+    let pw = ProgramWorld::new();
+    let (to_bob, to_alice) = (
+        spend_signed(&pw, &pw.w.bob, 210),
+        spend_signed(&pw, &pw.w.alice, 211),
+    );
+    assert_ne!(to_bob.id(), to_alice.id(), "two different spends");
+    for (first, second) in [(&to_bob, &to_alice), (&to_alice, &to_bob)] {
+        let mut block = PendingState::open(&pw.w.store).unwrap();
+        validate(&params(), &block, second).expect("each is valid alone");
+        block.apply(&params(), first).unwrap();
+        assert_eq!(
+            block.apply(&params(), second).unwrap_err(),
+            StfError::Invalid(InvalidTx::InputNotLive { input: 0 })
+        );
+    }
+}
+
+#[test]
+fn g3_t1_under_a_program_across_two_blocks() {
+    let mut pw = ProgramWorld::new();
+    let first = spend_signed(&pw, &pw.w.bob, 220);
+    commit_block(&mut pw.w.store, &[first.clone()]).unwrap();
+    assert!(pw.w.store.is_spent(&first.body.nullifiers[0]).unwrap());
+    // Another spend, and the same one replayed: both refused.
+    for again in [spend_signed(&pw, &pw.w.alice, 221), first] {
+        assert_eq!(
+            commit_block(&mut pw.w.store, &[again]).unwrap_err(),
+            StfError::Invalid(InvalidTx::InputNotLive { input: 0 })
+        );
+    }
+    assert_roots_match_sets(&pw.w.store);
+}
+
+#[test]
+fn g3_t1_under_a_program_two_concurrent_submissions() {
+    let mut pw = ProgramWorld::new();
+    let (to_bob, to_alice) = (
+        spend_signed(&pw, &pw.w.bob, 230),
+        spend_signed(&pw, &pw.w.alice, 231),
+    );
+    let mut one = PendingState::open(&pw.w.store).unwrap();
+    let mut two = PendingState::open(&pw.w.store).unwrap();
+    one.apply(&params(), &to_bob).unwrap();
+    two.apply(&params(), &to_alice).unwrap();
+    let (one, two) = (one.into_changes().unwrap(), two.into_changes().unwrap());
+    pw.w.store.commit(one).unwrap();
+    assert_eq!(pw.w.store.commit(two).unwrap_err(), StoreError::Stale);
+    assert_eq!(
+        commit_block(&mut pw.w.store, &[to_alice]).unwrap_err(),
+        StfError::Invalid(InvalidTx::InputNotLive { input: 0 })
+    );
+    assert_roots_match_sets(&pw.w.store);
 }
