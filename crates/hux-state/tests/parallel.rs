@@ -425,7 +425,7 @@ fn block_of(ledger: &Ledger<MemoryStore>, case: &Case, proposal: &Proposal) -> B
         .iter()
         .all(|tx| pending.apply(&params(), tx).is_ok())
     {
-        block.header.state_root = pending.state_root();
+        block.header.state_root = pending.state_root().unwrap();
         if case.wrong_root {
             block.header.state_root[0] ^= 1;
         }
@@ -503,7 +503,11 @@ fn g4_t4_parallel_validation_is_sequential_validation() {
             sequential,
         ) {
             (Ok(block), None) => {
-                assert_eq!(block.header.state_root, pending.state_root(), "case {n}");
+                assert_eq!(
+                    block.header.state_root,
+                    pending.state_root().unwrap(),
+                    "case {n}"
+                );
                 if !case.wrong_root {
                     assert_eq!(block, blocks[n], "case {n}");
                 }
@@ -638,7 +642,7 @@ fn apply_counts_every_check_the_memo_did_not_answer() {
         3,
         "two signature pairs and one program run, each computed by Apply"
     );
-    assert_eq!(inline.state_root(), without.state_root());
+    assert_eq!(inline.state_root().unwrap(), without.state_root().unwrap());
 
     let resolved = resolve(
         &PendingState::open(store).unwrap(),
@@ -649,7 +653,10 @@ fn apply_counts_every_check_the_memo_did_not_answer() {
     let mut memoised = PendingState::open(store).unwrap();
     memoised.apply_with(&params(), &tx, Some(&memo)).unwrap();
     assert_eq!(memo.inline(), 0, "Compute answered every check");
-    assert_eq!(memoised.state_root(), without.state_root());
+    assert_eq!(
+        memoised.state_root().unwrap(),
+        without.state_root().unwrap()
+    );
 }
 
 /// **G4-T5 — measured speedup, reported, and ≥ 1.0×.** A block at the weight limits: one-input,
@@ -759,9 +766,11 @@ fn g4_t5_parallel_validation_is_at_least_as_fast() {
         }));
     }
     let speedup = sequential.as_secs_f64() / parallel.as_secs_f64();
-    // Where the parallel run's time goes: resolve and apply run on one thread, compute on all.
-    // Apply's own work (each transaction's checks and its sparse Merkle set updates) bounds the
-    // speedup; it is reported so the bound is visible, not guessed.
+    // Where the parallel run's time goes: resolve, apply, trees and diff run on one thread,
+    // compute on all. Apply is each transaction's remaining checks and table updates; trees is
+    // the sparse Merkle sets catching up, one batch per set (S9a), when the state root is asked
+    // for; diff is the exact changes to commit. These one-thread phases bound the speedup, and
+    // are reported so the bound is visible, not guessed.
     let phase = |f: &mut dyn FnMut()| {
         let start = Instant::now();
         f();
@@ -782,11 +791,17 @@ fn g4_t5_parallel_validation_is_at_least_as_fast() {
             pending.apply_with(&params(), tx, Some(memo)).unwrap();
         }
     });
+    let mut root = [0; 32];
+    let trees = phase(&mut || root = pending.state_root().unwrap());
+    assert_eq!(root, block.header.state_root);
+    let mut pending = Some(pending);
+    let diff = phase(&mut || drop(pending.take().unwrap().into_changes().unwrap()));
     assert_eq!(memos.iter().map(|m| m.inline()).sum::<usize>(), 0);
     eprintln!(
         "G4-T5: {} transactions ({programs} program spends; scalar {} of {} limit{}), {workers} \
          workers on {}: sequential {sequential:.2?}, parallel {parallel:.2?}, speedup {speedup:.2}× \
-         (parallel phases: resolve {resolve:.2?}, compute {compute:.2?}, apply {apply:.2?})",
+         (parallel phases: resolve {resolve:.2?}, compute {compute:.2?}, apply {apply:.2?}, trees \
+         {trees:.2?}, diff {diff:.2?})",
         block.body.len(),
         coefficients.scalar(&totals),
         limits.scalar,

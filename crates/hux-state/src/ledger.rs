@@ -219,7 +219,7 @@ impl<S: StateStore> Ledger<S> {
                 height: 0,
                 shard_id: SHARD,
                 parent: BlockId([0; 32]),
-                state_root: pending.state_root(),
+                state_root: pending.state_root()?,
                 tx_root: [0; 32],
                 causal_stamp: config.causal_stamp.clone(),
                 proposer: ValidatorId([0; 32]),
@@ -281,7 +281,7 @@ impl<S: StateStore> Ledger<S> {
         check_header(&self.params, &tip, block)?;
         let mut pending = PendingState::open(&self.store)?;
         self.apply_body(&mut pending, &block.body, workers, validation)?;
-        let computed = pending.state_root();
+        let computed = pending.state_root()?;
         if block.header.state_root != computed {
             return Err(InvalidBlock::StateRootMismatch {
                 declared: block.header.state_root,
@@ -323,7 +323,7 @@ impl<S: StateStore> Ledger<S> {
                 height: tip.height + 1,
                 shard_id: SHARD,
                 parent: tip.id(),
-                state_root: pending.state_root(),
+                state_root: pending.state_root()?,
                 tx_root: [0; 32],
                 causal_stamp: proposal.causal_stamp,
                 proposer: proposal.proposer,

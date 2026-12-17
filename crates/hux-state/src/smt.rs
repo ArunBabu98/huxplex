@@ -25,6 +25,11 @@
 //! path, so each costs O(depth) node loads and hashes. Depth is about log₂ of the set size for
 //! uniformly distributed keys, and commitments and nullifiers are hash outputs.
 //!
+//! A block changes thousands of keys, and one-at-a-time updates redo the top of the tree for each.
+//! [`SparseMerkleSet::apply_batch`] applies a [`Batch`] in one walk down the union of its paths,
+//! each node on it loaded, checked and rehashed once (G4 · S9a). It reaches the same tree as the
+//! same changes made one at a time, because the tree is a function of the set alone.
+//!
 //! Two invariants keep the stored tree canonical (one set, one set of stored nodes):
 //!
 //! 1. **Every stored node has at least two keys beneath it.** Insertion splits a leaf into nodes
@@ -200,6 +205,33 @@ pub trait NodeSource {
 /// node, `None` deletes one.
 pub type NodeChanges = BTreeMap<NodeKey, Option<Node>>;
 
+/// What a [`Batch`] does to one key: whether the key must be in the set **before** the batch,
+/// and whether it is **after**. A change with `before == after` changes nothing and only checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// Whether the key is in the set before the batch.
+    pub before: bool,
+    /// Whether the key is in the set after it.
+    pub after: bool,
+}
+
+impl Change {
+    /// The key is added: absent before, present after.
+    pub const INSERT: Change = Change {
+        before: false,
+        after: true,
+    };
+    /// The key is removed: present before, absent after.
+    pub const REMOVE: Change = Change {
+        before: true,
+        after: false,
+    };
+}
+
+/// Changes to many keys of one set, applied together by [`SparseMerkleSet::apply_batch`]. Ordered
+/// by key, which is the order the tree splits them in.
+pub type Batch = BTreeMap<Key, Change>;
+
 /// A sparse Merkle set over a [`NodeSource`], with an uncommitted write overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SparseMerkleSet {
@@ -268,6 +300,109 @@ impl SparseMerkleSet {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Applies every change of `batch` at once (G4 · S9a): afterwards the set holds exactly the
+    /// keys it held that the batch does not name, and the keys whose [`Change::after`] is true.
+    ///
+    /// The tree is walked once, down the union of the batch's paths: each node on it is loaded
+    /// once, checked against its parent's digest once and rehashed once, and each subtree the
+    /// batch reaches is rebuilt from its resulting keys. One-at-a-time [`Self::insert`] and
+    /// [`Self::remove`] walk a whole root-to-leaf path per key instead, so the top of the tree is
+    /// loaded and rehashed once per key. The tree is a function of the set alone (invariant 1),
+    /// so the root, and the stored nodes after [`Self::take_diff`], are exactly those of the same
+    /// inserts and removes made one at a time in any order.
+    ///
+    /// A key whose presence before the batch is not its [`Change::before`] is
+    /// [`StoreError::Corrupt`]: the caller states what it knows from tables kept in step with
+    /// the tree, and a tree that disagrees is out of step with them. After an error the set may
+    /// be half-updated and must be dropped, as after a failed insert or remove.
+    pub fn apply_batch(
+        &mut self,
+        source: &dyn NodeSource,
+        batch: &Batch,
+    ) -> Result<(), StoreError> {
+        let changes: Vec<(Key, Change)> =
+            batch.iter().map(|(key, change)| (*key, *change)).collect();
+        self.root = self.update_at(source, self.root, 0, &changes)?;
+        Ok(())
+    }
+
+    /// The new subtree after applying `changes` to `child` at `depth`. `changes` are sorted by
+    /// key, and every key in them is on `child`'s path: they share its first `depth` bits.
+    fn update_at(
+        &mut self,
+        source: &dyn NodeSource,
+        child: Child,
+        depth: u16,
+        changes: &[(Key, Change)],
+    ) -> Result<Child, StoreError> {
+        if changes.is_empty() {
+            return Ok(child);
+        }
+        match child {
+            Child::Node(digest) => {
+                let at = NodeKey::on_path(&changes[0].0, depth);
+                let node = self.load(source, &at, &digest)?;
+                // Sorted keys sharing `depth` leading bits are split on the next one by a partition.
+                let split = changes.partition_point(|(key, _)| !bit(key, depth));
+                let left = self.update_at(source, node.left, depth + 1, &changes[..split])?;
+                let right = self.update_at(source, node.right, depth + 1, &changes[split..])?;
+                Ok(match (left, right) {
+                    _ if left == node.left && right == node.right => child,
+                    // Invariant 1: a subtree left with fewer than two keys is no node.
+                    (Child::Empty, Child::Empty) => {
+                        self.changes.insert(at, None);
+                        Child::Empty
+                    }
+                    (Child::Empty, Child::Leaf(only)) | (Child::Leaf(only), Child::Empty) => {
+                        self.changes.insert(at, None);
+                        Child::Leaf(only)
+                    }
+                    _ => self.put(at, Node { left, right }),
+                })
+            }
+            // A subtree of at most one key: work out the keys it holds after, and build them.
+            Child::Leaf(_) | Child::Empty => {
+                let existing = match child {
+                    Child::Leaf(key) => Some(key),
+                    _ => None,
+                };
+                let mut keys = Vec::with_capacity(changes.len() + 1);
+                for &(key, change) in changes {
+                    if change.before != (existing == Some(key)) {
+                        return Err(StoreError::Corrupt(format!(
+                            "a key's presence in the set, at depth {depth}, is not what the batch states"
+                        )));
+                    }
+                    if change.after {
+                        keys.push(key);
+                    }
+                }
+                // The existing key stays unless the batch names it, and keys stay sorted.
+                if let Some(key) = existing.filter(|key| !changes.iter().any(|(k, _)| k == key)) {
+                    let at = keys.partition_point(|k| *k < key);
+                    keys.insert(at, key);
+                }
+                Ok(self.build(depth, &keys))
+            }
+        }
+    }
+
+    /// The subtree at `depth` holding exactly `keys` (sorted, distinct, sharing their first
+    /// `depth` bits), its nodes written to the overlay: a chain of nodes down the bits they all
+    /// share, then a split, as the definition and [`Self::split`] shape it.
+    fn build(&mut self, depth: u16, keys: &[Key]) -> Child {
+        match keys {
+            [] => Child::Empty,
+            [only] => Child::Leaf(*only),
+            _ => {
+                let split = keys.partition_point(|key| !bit(key, depth));
+                let left = self.build(depth + 1, &keys[..split]);
+                let right = self.build(depth + 1, &keys[split..]);
+                self.put(NodeKey::on_path(&keys[0], depth), Node { left, right })
+            }
         }
     }
 

@@ -612,7 +612,7 @@ fn genesis_allocation_obeys_d8_and_is_all_or_nothing() {
         StfError::Invalid(InvalidTx::OutputEphemeral { output: 1 })
     );
     assert_eq!(
-        pending.roots(),
+        pending.roots().unwrap(),
         store.roots().unwrap(),
         "a refused allocation wrote something"
     );
@@ -623,7 +623,7 @@ fn genesis_allocation_obeys_d8_and_is_all_or_nothing() {
         StfError::Invalid(InvalidTx::DuplicateOutput { output: 1 })
     );
     pending.allocate(&params(), &[good]).unwrap();
-    assert_ne!(pending.roots(), store.roots().unwrap());
+    assert_ne!(pending.roots().unwrap(), store.roots().unwrap());
 }
 
 #[test]

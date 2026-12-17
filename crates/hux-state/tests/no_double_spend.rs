@@ -91,7 +91,7 @@ fn g3_t1_within_one_block() {
     // The refused transaction changed nothing: the overlay is exactly one spend.
     let mut only_one = PendingState::open(&w.store).unwrap();
     only_one.apply(&params(), &to_alice).unwrap();
-    assert_eq!(reversed.roots(), only_one.roots());
+    assert_eq!(reversed.roots().unwrap(), only_one.roots().unwrap());
 }
 
 #[test]

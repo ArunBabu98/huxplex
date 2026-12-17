@@ -163,8 +163,19 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
       (`examples_golden_v1.txt`);
     - a chain of four blocks after genesis, with deployments and program spends, replayed on a
       fresh node to a pinned root and tip.
+- **G4 · S9a, batched state updates**: a block's commitment and nullifier changes reach each
+  sparse Merkle set as one batch (`SparseMerkleSet::apply_batch`), in one walk down the union of
+  their paths, each node loaded, checked and rehashed once. The trees and roots are exactly those
+  of one-at-a-time updates: every pinned root is unchanged, and property tests compare the two on
+  random sets. On the reference machine the tree work in G4-T5's block falls from 39 ms to
+  5.5 ms, and the speedup rises from 1.4× to 1.56× (parallel 107 → 76 ms). Apply's own
+  validation, 45 ms on one thread, now bounds it.
 
 #### Changed
+- **`PendingState::roots` and `state_root` take `&mut self` and return a `Result`** (G4 · S9a):
+  the trees catch up with the block's recorded changes when a root is asked for, which reads the
+  store. A tree out of step with the live-resource or nullifier tables is reported as corrupt
+  there, rather than inside the transaction that exposed it; the block is refused either way.
 - **Three G3 refusals are replaced** (G4 · S7). Under program logic, every `logic_ref` other than
   the two builtins names a program:
   - `ProgramLogicUnavailable` becomes `ProofKindMismatch`;
