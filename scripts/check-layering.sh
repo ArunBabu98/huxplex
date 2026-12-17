@@ -4,7 +4,10 @@
 #   docs/10-development/repository-structure.md § Dependency rule (enforced)
 #   "Crates depend downward only (no cycles) … a cycle is a build failure."
 #
-# Today:  {hux-network, hux-state} → hux-types → hux-crypto → (nothing in-workspace)
+# Today:  {hux-network, hux-state → hux-vm} → hux-types → hux-crypto → (nothing in-workspace)
+#
+# hux-vm (G4) sits below hux-state: the ledger runs programs, and a program never sees the
+# ledger (ADR-0025 §4), so hux-vm must not depend on hux-state.
 #
 # hux-state (G3) and hux-network are peers in the design (repository-structure.md: {vm, scheduler,
 # state, network} → {types}). A linear order cannot say "peers", so hux-state sits just below
@@ -20,6 +23,7 @@ cd "$(dirname "$0")/.."
 LAYERS=(
   hux-crypto
   hux-types
+  hux-vm
   hux-state
   hux-network
 )

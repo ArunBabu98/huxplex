@@ -38,8 +38,16 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   the `logic_ref` of code resources, still refused as an output's logic until S6; `LogicProof`
   kind 3 named as reserved for proof-verified logic and refused in every shape. The hash-domain
   registry is pinned whole, so a domain can only be appended.
+- **G4 · S2, the `hux-vm` crate and `validate_program`**: the RV64IM decoder, an allowlist that
+  refuses everything else by class (compressed, atomic, floating point, vector, fence, CSR
+  including the clock, ebreak, privileged, custom, and other extensions' functions); the
+  `HXRV` v1 container with its fixed address map; and `validate_program`, one linear pass with
+  12 named refusal rules in a fixed order. `hux-vm` sits between `hux-types` and `hux-state` in
+  the layering.
 
 #### Changed
+- **ADR-0025, amendment of 2026-12-17**: an `ecall` whose id names no host function traps when
+  it runs. The loader cannot refuse it, because the id is a register value; §2 said otherwise.
 - **ADR-0025 §2 names the engine, A2**, and §3 is corrected. Under A2 a stack overflow into the
   guard is *stack exhausted*, and memory is declared by the program, not grown. The plan's A1
   halves of D6, D9 and D14–D16 are struck, and D15's reference must be independent of the fast

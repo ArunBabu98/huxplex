@@ -1493,6 +1493,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hux-vm"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hux-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

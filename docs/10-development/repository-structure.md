@@ -50,7 +50,7 @@ huxplex/
 │   │   └── hd/                     # BIP32→ML-DSA derivation
 │   ├── hux-types/                  # core domain types: Resource, Tx, Block, Hash, ids
 │   ├── hux-state/                  # HRM state, sparse Merkle sets, nullifiers, StateStore (redb; ADR-0024)
-│   ├── hux-vm/                     # HuxVM (Vm trait: wasmi→wasmtime), gas, host fns
+│   ├── hux-vm/                     # HuxVM: the RV64IM profile and interpreter, gas, host fns (ADR-0025)
 │   ├── hux-scheduler/              # TCHAO / Block-STM parallel execution
 │   ├── hux-consensus/              # Q-BFT, DAG mempool, leader election, slashing
 │   ├── hux-network/                # ← today's src/network, grown into real libp2p/QUIC
@@ -98,6 +98,8 @@ crypto/network crates exportable as standalone modules (v4 endgame).
 3. Add `hux-types`; then `hux-state`, `hux-vm`, `hux-consensus` per the Phase-1 plan. 🟦 **`hux-types`
    added at G2a** (2026-10-07) with the canonical `Codec` and the wire forms of the crypto types;
    the layering is now `hux-network → hux-types → hux-crypto`. The consensus types join it at G2b.
+   `hux-state` joined at G3; **`hux-vm` added at G4 · S2** (2026-12-17), between `hux-types` and
+   `hux-state`: `{hux-network, hux-state → hux-vm} → hux-types → hux-crypto`.
 4. Layer economy/identity/governance in Phases 2–3.
 
 No rewrite — the existing crypto/network code is the foundation, literally crate 0.

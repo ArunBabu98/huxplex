@@ -177,8 +177,9 @@ ratified in the unprivileged ISA (20191213), interpreted by code in `hux-vm`. It
 ADR-0008's `wasmi` for program logic.
 
 - **The instruction set.** RV64I and M only. The loader refuses every other encoding: C
-  (compressed), A (atomics), F and D (floats), `fence`, CSR access (so no `rdcycle` or `rdtime`),
-  `ebreak`, and any `ecall` id outside the host interface. Arithmetic is the ISA's: wrapping, shift
+  (compressed), A (atomics), F and D (floats), `fence`, CSR access (so no `rdcycle` or `rdtime`)
+  and `ebreak`. An `ecall` whose id is outside the host interface traps when it runs (see the
+  amendment of 2026-12-17). Arithmetic is the ISA's: wrapping, shift
   amounts masked, and division by zero and `MIN / −1` defined results, not traps.
 - **The program format** is our own minimal container: a header (entry point; code, data, bss and
   stack lengths), the code, then the data. ELF is not used. Code is not readable or writable as
@@ -366,6 +367,24 @@ that interface.
 - ➖ Programs cannot read height or time, so v1 has no time locks and no delegation expiry. That is
   deliberate (G4-T3), and the owner confirmed it for v1 on 2026-12-17. A block context is a later
   decision.
+
+## Amendment — 2026-12-17: an `ecall` id is checked when the call runs
+
+§2 as accepted said the loader refuses "any `ecall` id outside the host interface". That cannot
+be done at load. RISC-V's `ecall` has no operand: the function id is the value of register `a7`
+when the call executes, which the loader cannot know in general. The spike already checked ids
+at run time; the mismatch with the text was found while implementing G4 · S2.
+
+The rule is therefore: **an `ecall` whose `a7` names no host function traps, deterministically,
+before it has any effect**, and the reserved verifier ids `0x100`–`0x1FF` (§5) trap the same way
+until they are defined. G4-T3 is unchanged ("refused at deploy or trapped"). No decision moves.
+The deploy-time allowlist still refuses every instruction that could reach outside the profile:
+CSRs, so no clock or counter; floats; atomics; fences; privileged and custom encodings.
+
+A loader rule that required a constant `li a7, N` before each `ecall` was considered and
+rejected. Compilers do not guarantee that shape: the constant may be hoisted or shared between
+calls. It would also make validity depend on code layout, for no gain in safety, because the
+trap already makes an unknown id harmless.
 
 ## Links
 
