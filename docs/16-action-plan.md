@@ -303,6 +303,20 @@ works.
 
 **Unblocks:** G6. **Entry:** G3.
 
+> **Planned 2026-12-16, revised 2026-12-17:** [G4 plan](18-implementation-plan/07-g4-huxvm-execution.md),
+> on foundations proposed in [ADR-0025](adr/0025-g4-huxvm-foundations.md). The proposal changes
+> this section in three ways once it is accepted.
+>
+> - **The engine.** It is chosen by a spike (S0) between Wasm on wasmi and an RV64IM interpreter
+>   we own.
+> - **The split.** It is replaced. HRM transactions declare their inputs, and programs see only
+>   their own transaction, so blocks can be validated in parallel with sequential semantics and
+>   no scheduler. **G4-T4 and G4-T5 return to G4** in that form, and TCHAO is not needed for v1.
+> - **AI.** Inference never runs in consensus: the chain verifies evidence rather than
+>   recomputing it.
+>
+> The text below is the pre-plan baseline.
+
 ### Work
 
 Deterministic WASM ([ADR-0008](adr/0008-vm-engine.md)) with gas metering and typed host

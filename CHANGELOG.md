@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G4 — HuxVM execution (planned)
+Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implementation-plan/07-g4-huxvm-execution.md).
+
+#### Added
+- **ADR-0025** (proposed; the engine is pending spike S0):
+  - Program logic is in v1, with sequential semantics.
+  - Blocks are validated in parallel, exactly: inputs are resolved by commitment, then signatures
+    and programs are computed in parallel as a memo of pure functions, then applied in block
+    order. No Block-STM or TCHAO is needed for HRM v1.
+  - The engine is chosen by a spike between Wasm on `wasmi =2.0.6` and an RV64IM interpreter we
+    own. Either way, program validity is decided by our own allowlist.
+  - Gas and stack depth are defined by us, charged per basic block on entry, not by engine fuel.
+  - Programs are deployed as resources, named by their commitment, and run when a resource under
+    them is consumed, seeing only the transaction.
+  - Verify, don't recompute: no inference in consensus, and `LogicProof` kind 3 and a verifier
+    host namespace are reserved for proof-verified logic later.
+- **The G4 plan**: spike S0, decisions D6–D18, tasks S1–S11, gate tests G4-T1 to G4-T5.
+
 ### G3 — HRM state and the single-node ledger, closed in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; plan decisions D5–D13 accepted by the
 owner 2026-12-16.
