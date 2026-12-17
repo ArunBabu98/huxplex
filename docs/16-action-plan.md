@@ -304,8 +304,8 @@ works.
 **Unblocks:** G6. **Entry:** G3.
 
 > **Planned 2026-12-16, revised 2026-12-17:** [G4 plan](18-implementation-plan/07-g4-huxvm-execution.md),
-> on foundations proposed in [ADR-0025](adr/0025-g4-huxvm-foundations.md). The proposal changes
-> this section in three ways once it is accepted.
+> on [ADR-0025](adr/0025-g4-huxvm-foundations.md), accepted 2026-12-17. It changes this section in
+> three ways.
 >
 > - **The engine.** It is an RV64IM interpreter we own, chosen by spike S0 over Wasm on wasmi
 >   ([report](18-implementation-plan/07a-g4-vm-spike.md); the owner chose it 2026-12-17).

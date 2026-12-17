@@ -10,11 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G4 — HuxVM execution (planned)
+### G4 — HuxVM execution (in progress)
 Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implementation-plan/07-g4-huxvm-execution.md).
 
 #### Added
-- **ADR-0025** (proposed; the engine was chosen by spike S0 on 2026-12-17):
+- **ADR-0025** (accepted 2026-12-17; the engine was chosen by spike S0):
   - Program logic is in v1, with sequential semantics.
   - Blocks are validated in parallel, exactly: inputs are resolved by commitment, then signatures
     and programs are computed in parallel as a memo of pure functions, then applied in block

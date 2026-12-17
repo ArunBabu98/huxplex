@@ -1,6 +1,6 @@
 # ADR-0008: HuxVM — wasmi → wasmtime, behind a `Vm` trait
 
-- Status: Accepted
+- Status: Superseded by [ADR-0025](0025-g4-huxvm-foundations.md) (2026-12-17); accepted 2026-06-19
 - Date: 2026-06-19
 - Deciders: Founding architect, execution
 
@@ -37,6 +37,25 @@ matters. The `Vm` trait prevents lock-in.
 - ➖ Two integrations over time (wasmi then wasmtime); module-validation (opcode allowlist) is
   consensus-critical and must be identical across engines (differential-tested).
 - Follow-on: restricted predicate language vs full WASM for `logic` (R-B10).
+
+## Amendment — 2026-12-17: superseded by ADR-0025
+
+[ADR-0025](0025-g4-huxvm-foundations.md) §2 replaces this decision. HuxVM does not run Wasm: it
+runs **RV64IM**, the RISC-V base integer instructions with multiply and divide, in an interpreter
+we own in `hux-vm`. Neither `wasmi` nor `wasmtime` is a dependency.
+
+The reason is measured, not preferred. Spike S0 built both
+([report](../18-implementation-plan/07a-g4-vm-spike.md)). Wasm on `wasmi =2.0.6` passed every
+must-have, but its consensus path was about 95,700 lines with 504 `unsafe`, against 867 lines and
+none for the interpreter. Its worst deploy cost about 60× more per byte. Its default dispatch
+could overflow the host's native stack in an unoptimised build.
+
+What this ADR got right carries over. The engine sits behind a `Vm` trait. Floats, SIMD, threads
+and syscalls are absent. Validity is an allowlist that is consensus-critical and must be identical
+across implementations. What changes is that validity, gas and the stack bound are defined by
+us, not by an engine (ADR-0025 §2–§3). A second engine, if one is ever written, implements the
+HuxVM spec. The follow-on question this ADR left, a restricted predicate language against full
+Wasm (R-B10), is closed: the fallback predicate language (A6) was not needed.
 
 ## Links
 - [execution-engine](../02-architecture/execution-engine.md)

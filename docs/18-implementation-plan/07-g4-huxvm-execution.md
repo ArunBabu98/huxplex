@@ -8,7 +8,7 @@
 > G4-T4 and G4-T5, which the [action plan](../16-action-plan.md#g4--huxvm-execution) had deferred
 > as G4b, back into this gate in HRM form.
 >
-> The foundations are **[ADR-0025](../adr/0025-g4-huxvm-foundations.md)**, **proposed**:
+> The foundations are **[ADR-0025](../adr/0025-g4-huxvm-foundations.md)**, **accepted 2026-12-17**:
 > - parallel validation;
 > - an RV64IM engine we own, chosen by spike;
 > - gas and stack we own;
@@ -16,12 +16,12 @@
 > - verify rather than recompute.
 >
 > Its engine was decided by spike **S0** ([report](07a-g4-vm-spike.md)): the owner chose A2, an
-> RV64IM interpreter we own, on 2026-12-17. The ADR goes to the owner for acceptance. This file is
+> RV64IM interpreter we own, on 2026-12-17, and accepted the ADR the same day. This file is
 > the *how*: which file, in what order, proven by which test.
 >
-> **Status: 🟡 S0 done.** Plan written 2026-12-16, revised 2026-12-17 (spike, parallel
+> **Status: 🟡 in progress.** Plan written 2026-12-16, revised 2026-12-17 (spike, parallel
 > validation, verify rather than recompute). S0 done 2026-12-17: engine A2, code at tag
-> `spike/g4-s0`. S1 onwards after ADR-0025 is accepted.
+> `spike/g4-s0`. ADR-0025 accepted 2026-12-17; S1 started the same day.
 
 ## Why this gate is load-bearing
 
@@ -65,8 +65,8 @@ and `hux-state` decides what the outcome means and schedules the work across thr
 
 ## Decisions
 
-**D1–D5 are [ADR-0025](../adr/0025-g4-huxvm-foundations.md)'s**, proposed 2026-12-16 and revised
-2026-12-17:
+**D1–D5 are [ADR-0025](../adr/0025-g4-huxvm-foundations.md)'s**, proposed 2026-12-16, revised and
+accepted 2026-12-17:
 
 | # | Decision |
 |---|---|
@@ -101,7 +101,7 @@ what A1 would have needed.
 
 | ID | Task | Acceptance |
 |---|---|---|
-| **S0** ✅ | **Spike: A1 versus A2** (D2). **Done 2026-12-17.** About 5 days on branch `g4/spike-vm`. Code in `spikes/g4-vm/`, its own Cargo workspace, outside the main workspace and CI; the code stays on the branch, kept by a tag. Both prototypes: a minimal validator, gas per basic block with the boundary rule, read and hash host calls, a fake transaction view, and four programs (hash lock, infinite loop, deep recursion, memory abuse). Measured against ADR-0025 §2's weighted criteria. A2 also answers the toolchain question: a Rust program on stable for RV64IM, or the C extension, or `build-std` | `07a-g4-vm-spike.md` merged: scores per criterion with the measurements behind them; the must-haves (no fuzz crash in 1 h per target; identical results on `aarch64` and `x86_64`; worst-case time per gas ≤ 10× median); a recommendation; the commit and tag. ADR-0025 §2 rewritten to name the engine, and the loser's halves of D6, D9, D14–D16 struck. **The owner accepts ADR-0025**. ✅ [Report](07a-g4-vm-spike.md) merged (A2 4.70, A1 2.80; both passed the must-haves); code `9a0524f`, tag `spike/g4-s0`; the owner chose A2; §2 rewritten and the A1 halves struck. ADR-0025's acceptance is open |
+| **S0** ✅ | **Spike: A1 versus A2** (D2). **Done 2026-12-17.** About 5 days on branch `g4/spike-vm`. Code in `spikes/g4-vm/`, its own Cargo workspace, outside the main workspace and CI; the code stays on the branch, kept by a tag. Both prototypes: a minimal validator, gas per basic block with the boundary rule, read and hash host calls, a fake transaction view, and four programs (hash lock, infinite loop, deep recursion, memory abuse). Measured against ADR-0025 §2's weighted criteria. A2 also answers the toolchain question: a Rust program on stable for RV64IM, or the C extension, or `build-std` | `07a-g4-vm-spike.md` merged: scores per criterion with the measurements behind them; the must-haves (no fuzz crash in 1 h per target; identical results on `aarch64` and `x86_64`; worst-case time per gas ≤ 10× median); a recommendation; the commit and tag. ADR-0025 §2 rewritten to name the engine, and the loser's halves of D6, D9, D14–D16 struck. **The owner accepts ADR-0025**. ✅ [Report](07a-g4-vm-spike.md) merged (A2 4.70, A1 2.80; both passed the must-haves); code `9a0524f`, tag `spike/g4-s0`; the owner chose A2; §2 rewritten and the A1 halves struck. The owner accepted ADR-0025 on 2026-12-17 |
 | **S1** ⬜ | **Domains and reservations**: `huxplex:program-hash:v1` appended to `HashDomain::ALL`; `CODE_LOGIC_V1`; `LogicProof` kind 3 documented as reserved and still refused; the crypto spec registry | Domain sweep: every pair of domains gives different outputs on the same input. A kind-3 proof is refused by the codec, with a test naming the reservation |
 | **S2** ⬜ | **`hux-vm` and the profile** (D2, D6): the crate, `profile.rs`, `validate_program` with one named refusal per rule, linear in size | One test per refusal, each on an otherwise valid program. The hand-written corpus is accepted. Properties on generated programs: every one inside the profile is accepted; with forbidden features enabled, a program is refused **iff** it uses one, decided by a plain scan in the test. Every refusal names its rule, and a C, A, F or D word is refused by its extension's name. Worst-case validation time per byte measured on adversarial inputs. **G4-T3**, validation half |
 | **S3** ⬜ | **Gas, stack and the oracle** (D3, D7, D15): the loader's block-suffix costs; `reference.rs`, independent of the fast path; the `GasSchedule::V1` shape with provisional numbers | The fast path equals the reference on outcome and gas over the random corpus. Assembler cases at every boundary, ±1 gas: out of gas exactly when the block's charge exceeds what remains; a trap in a paid block is a trap. A store into the stack guard is `StackExhausted`; one byte above it is not. The RV64IM subset of the conformance suites passes |
@@ -112,7 +112,7 @@ what A1 would have needed.
 | **S8** ⬜ | **Parallel validation** (D1, D18): `parallel.rs`; `check_block` and `propose` on it; `check_block_sequential` kept as the oracle; a throughput benchmark | **G4-T4** and **G4-T5** green locally, G4-T4 repeated ≥ 15 times at every worker count (timing-dependent code is weakly tested by one local pass) and mutation-checked: a memo keyed without the witness index, and one written by completion order, are each caught |
 | **S9** ⬜ | **Determinism** (D14): the golden corpus, the random-corpus digest, the replay with programs to a pinned root; the example programs | **G4-T1** green locally. The examples work as intended: a hash lock; 2-of-3 over witnesses; a covenant on outputs; always-reject; a **capped delegate** (D5: a delegate key may move at most N of label L per spend; the owner key is unrestricted) |
 | **S10** ⬜ | **Gate suite, fuzz and CI**: `scripts/g4-gate.sh`, a CI step on the matrix, fuzz targets for `validate_program`, the gas path (fast against reference) and `parallel.rs` (parallel against sequential), `scripts/fuzz.sh` rows | G4-T1…T5 by name, with counts checked as in `g3-gate.sh`. Fuzzing finds no crash and no divergence from either oracle. G4-T5's speedup printed per architecture. **Green on the three-architecture matrix** |
-| **S11** ⬜ | **Specs**: the new HuxVM spec (`08-huxvm.md`: the profile, host interface and reservations, gas schedule V1 and the boundary rule, limits, build flags); HRM §3.2 to 🟢 and parallel validation; data-model §3.4 (`wasm_gas`); v1 scope (program logic in v1; criterion 3 met by G4-T5); `execution-engine.md` banner; ADR-0008 and ADR-0009 amendment notes; completion docs | Each document says what is built, what is stubbed, and where. **The gas schedule is documented** (the gate's exit) |
+| **S11** ⬜ | **Specs**: the new HuxVM spec (`08-huxvm.md`: the profile, host interface and reservations, gas schedule V1 and the boundary rule, limits, build flags); HRM §3.2 to 🟢 and parallel validation; data-model §3.4 (`wasm_gas`); v1 scope (program logic in v1; criterion 3 met by G4-T5); `execution-engine.md` banner (ADR-0008 and ADR-0009 were amended at acceptance); completion docs | Each document says what is built, what is stubbed, and where. **The gas schedule is documented** (the gate's exit) |
 
 ### Sequencing
 
@@ -158,8 +158,8 @@ rule #1).
 
 1. ~~**Start S0**~~: started 2026-12-17 on the owner's word. It is the only G4 code before
    ADR-0025 is accepted, and it stays off `master` except for its report.
-2. **Accept ADR-0025** (D1–D5). S0 has reported and the owner chose A2 on 2026-12-17; §2 names
-   it. S1 starts after acceptance.
+2. ~~**Accept ADR-0025**~~: **accepted by the owner 2026-12-17**, with A2 as the engine. S1
+   started the same day.
 3. ~~**No block context for programs**~~: **decided by the owner 2026-12-17**. There are no time
    locks or delegation expiry in v1, and programs see no block context (D9). If any later finding
    makes time locks necessary for v1, it goes back to the owner as a decision of its own. That

@@ -14,8 +14,8 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0005](0005-build-strategy.md) | Custom Rust workspace, not Substrate | Accepted |
 | [0006](0006-sharding-strategy.md) | Single chain first, S-EUTXO shard-ready | Accepted |
 | [0007](0007-sentience-framing.md) | "Sentience" as a bounded, off-consensus proxy metric | Accepted |
-| [0008](0008-vm-engine.md) | HuxVM: wasmi → wasmtime, behind a `Vm` trait | Accepted |
-| [0009](0009-parallel-execution.md) | Block-STM optimistic parallelism, HAOT as hint | Accepted |
+| [0008](0008-vm-engine.md) | HuxVM: wasmi → wasmtime, behind a `Vm` trait | Superseded by ADR-0025 |
+| [0009](0009-parallel-execution.md) | Block-STM optimistic parallelism, HAOT as hint | Accepted; amended by ADR-0025 (not needed for HRM v1) |
 | [0010](0010-hash-function-domains.md) | Hash function per domain (SHAKE-256 default, BLAKE3 for bulk state) | Accepted |
 | [0011](0011-canonical-serialization.md) | Canonical deterministic serialization (postcard + `Codec` trait) | Accepted |
 | [0012](0012-network-transport.md) | Network transport: rust-libp2p/QUIC + PQ-hybrid handshake | Accepted |
@@ -31,7 +31,7 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0022](0022-g2-split-wire-and-consensus-encoding.md) | Split G2 into wire (G2a) and consensus (G2b) encoding; Layer 0 = G0+G1+G2a+G5 | Accepted |
 | [0023](0023-toolchain-1-88-and-libp2p-0-57.md) | rustc 1.88 and libp2p 0.57, for the GossipSub PRUNE DoS fix; bip32 0.6; no deny ignores | Accepted |
 | [0024](0024-g3-ledger-foundations.md) | G3 foundations: transaction output disclosure, redb behind `StateStore`, an owned sparse Merkle tree, transparent v1 semantics | Accepted |
-| [0025](0025-g4-huxvm-foundations.md) | G4 foundations: parallel validation with sequential semantics, an RV64IM interpreter we own (chosen by spike S0 over Wasm/wasmi), our own allowlist, gas and stack we own, programs as resources, verify rather than recompute | Proposed (engine A2 chosen 2026-12-17; acceptance pending) |
+| [0025](0025-g4-huxvm-foundations.md) | G4 foundations: parallel validation with sequential semantics, an RV64IM interpreter we own (chosen by spike S0 over Wasm/wasmi), our own allowlist, gas and stack we own, programs as resources, verify rather than recompute | Accepted (2026-12-17) |
 
 ## Process
 

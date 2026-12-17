@@ -1,10 +1,10 @@
 # ADR-0025: HuxVM foundations for G4 — parallel validation, an RV64IM engine we own, gas we own, programs as resources, verify rather than recompute
 
-- Status: **Proposed** (2026-12-16, revised 2026-12-17). §2, the engine, was decided by spike
-  **S0** of the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): its
+- Status: **Accepted** by the owner, 2026-12-17 (proposed 2026-12-16, revised 2026-12-17). §2,
+  the engine, was decided by spike **S0** of the
+  [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): its
   [report](../18-implementation-plan/07a-g4-vm-spike.md) recommended A2, and the owner chose A2 on
-  2026-12-17. The ADR goes to the owner for acceptance as a whole. No G4 code outside the spike is
-  written before then.
+  2026-12-17. Supersedes [ADR-0008](0008-vm-engine.md); amends [ADR-0009](0009-parallel-execution.md).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -127,7 +127,7 @@ is then a resource whose controlling logic bounds what the agent may do.
 
 ## Decision
 
-**Option A on all six**, subject to the owner's acceptance.
+**Option A on all six**, accepted by the owner on 2026-12-17.
 
 ### 1. Sequential semantics, parallel validation, in G4
 
@@ -166,7 +166,7 @@ it.
 
 **Consequences for the gate.** G4-T4 and G4-T5 return to G4 in HRM form (plan § Gate tests). v1
 scope exit criterion 3 ("parallel speedup") is met by G4-T5's measurement, so no RFC is needed.
-TCHAO and Block-STM are not needed for HRM v1. On acceptance, ADR-0009 gets an amendment note. It
+TCHAO and Block-STM are not needed for HRM v1, and ADR-0009 carries an amendment saying so. It
 stays the plan for a future model in which execution reads shared mutable state, for instance if
 programs gain state reads. Nothing in v1 does.
 
@@ -361,8 +361,8 @@ that interface.
   format. One can be added later as a front end that compiles to RV64IM, outside consensus.
 - ➖ Rust's RISC-V targets need flags: no C, no A, fat LTO, and our own memory functions. The HuxVM
   spec gives them, and the loader refuses a build that gets them wrong.
-- ➖ ADR-0008's engine choice is superseded for program logic. On acceptance, ADR-0008 gets a note
-  saying so.
+- ➖ ADR-0008's engine choice (wasmi, then wasmtime) is superseded; ADR-0008 is marked so, with an
+  amendment saying what replaced it.
 - ➖ Programs cannot read height or time, so v1 has no time locks and no delegation expiry. That is
   deliberate (G4-T3), and the owner confirmed it for v1 on 2026-12-17. A block context is a later
   decision.
@@ -373,9 +373,8 @@ that interface.
   gate tests
 - [Spike S0 report](../18-implementation-plan/07a-g4-vm-spike.md): the measurements behind §2;
   code at tag `spike/g4-s0`
-- [ADR-0008](0008-vm-engine.md) (engine; superseded for program logic by §2, noted on acceptance),
-  [ADR-0009](0009-parallel-execution.md) (parallelism; Block-STM not needed for HRM v1, amended on
-  acceptance), [ADR-0024](0024-g3-ledger-foundations.md) (signature logic; D8 and D9 of the G3 plan)
+- [ADR-0008](0008-vm-engine.md) (engine; superseded by §2),
+  [ADR-0009](0009-parallel-execution.md) (parallelism; amended: Block-STM not needed for HRM v1), [ADR-0024](0024-g3-ledger-foundations.md) (signature logic; D8 and D9 of the G3 plan)
 - [HRM spec §3.2](../15-specifications/03-hrm-state-transition.md),
   [execution engine](../02-architecture/execution-engine.md),
   [v1 scope](../15-specifications/06-v1-scope.md) §4
