@@ -138,6 +138,31 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
     them without one.
   - Mutation-checked: 11 mutants, all caught, among them the two the plan names, a memo keyed
     without the witness index and one written in completion order.
+- **G4 · S9, determinism and the example programs** (D14; ADR-0025 D5):
+  - **Five example programs**, written in the tests' assembler on the host interface v1 and
+    shared by `hux-vm` and `hux-state`:
+    - a hash lock;
+    - two of three keys;
+    - a covenant on outputs (value under it may move and grow, never leave);
+    - always-reject (a burn);
+    - a capped delegate: the owner is unrestricted, and a delegate key may move at most N of
+      one label per transaction, however the spend is split across inputs.
+
+    Keys are stored as hashes and supplied in the arguments. Every refusal has its own exit
+    code, and each example's cases go through the ledger, accepted and refused for the
+    intended reason, quantities past 64 bits included.
+  - **A Rust-built hash lock on the interface v1** (`hux-vm/tests/vectors/rust/`), built on
+    the pinned stable toolchain by `build.sh`. The build is reproducible, CI never runs it
+    (D16), and the 516-byte result is a test vector in the corpus.
+  - **G4-T1**, pinned four ways, all of them identical on `aarch64` and `x86_64` locally (S10
+    compares them in CI on the three-architecture matrix):
+    - the hand-written corpus × two views × two budgets (`golden_v1.txt`);
+    - a digest over 1,000 random programs that call the host functions with random arguments,
+      a quarter of them corrupted, which reach every outcome, every trap and refusals;
+    - every example case's verdict, gas, `state_root` and per-input run
+      (`examples_golden_v1.txt`);
+    - a chain of four blocks after genesis, with deployments and program spends, replayed on a
+      fresh node to a pinned root and tip.
 
 #### Changed
 - **Three G3 refusals are replaced** (G4 · S7). Under program logic, every `logic_ref` other than

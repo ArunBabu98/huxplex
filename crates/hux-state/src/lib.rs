@@ -25,6 +25,7 @@
 //! | G4 · S6 · code resources: deploying a program, finding it, never consuming it | [`logic`], [`stf`] |
 //! | G4 · S7 · program logic: resources under a program, program proofs run on a shared gas budget, witnesses a program verifies, the gas limits, the builder's dry run | [`stf::run_programs`], [`params`], [`builder::build`] |
 //! | G4 · S8 · parallel validation: resolve, compute in parallel, apply in order | [`parallel`], [`ledger::Ledger::check_block_sequential`] |
+//! | G4 · S9 · the example programs through the ledger; G4-T1's pinned cases and replay (tests only) | `tests/examples.rs`, `tests/vectors/examples_golden_v1.txt` |
 //!
 //! # Layering
 //!

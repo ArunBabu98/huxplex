@@ -1,0 +1,33 @@
+# Example HuxVM programs written in ordinary Rust, against the host interface v1 (G4 · S9).
+#
+# Built by build.sh on the pinned stable toolchain for `riscv64imac-unknown-none-elf`, with the
+# C and A extensions turned off, and converted to HXRV containers kept as test vectors
+# (../hashlock-rust-v1.hxrv.hex). CI never builds this crate (G4 plan D16): a cross-compiler in
+# CI would put a moving toolchain on the determinism path. It is its own workspace (the
+# `[workspace]` table below), never part of the repository's.
+[package]
+name = "huxvm-rust-examples"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "hashlock"
+path = "src/hashlock.rs"
+test = false
+bench = false
+
+[dependencies]
+# The memory functions, compiled with the guest's flags (see rv-mem/Cargo.toml).
+rv-mem = { path = "rv-mem" }
+
+[profile.release]
+opt-level = "s"
+# Fat LTO recompiles `core` from its embedded bitcode with this crate's target features, which
+# is what lets `-C target-feature=-c,-a` reach `core` on a stable, prebuilt target.
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[workspace]

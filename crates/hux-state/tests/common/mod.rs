@@ -1,13 +1,18 @@
 //! Shared fixtures for the `hux-state` integration tests: keys, a genesis, helpers that build
 //! and commit transactions and blocks, a fixture chain any store can hold, programs and the
-//! resources they control (G4), and temporary directories. Each test file uses a subset, hence
-//! the `allow`.
+//! resources they control (G4), the example programs (G4 · S9), and temporary directories.
+//! Each test file uses a subset, hence the `allow`.
 #![allow(dead_code)]
 
 /// `hux-vm`'s test assembler (G4 plan D16), shared rather than copied: one assembler, checked
 /// against the conformance suites' encodings by `hux-vm`'s own tests.
 #[path = "../../../hux-vm/tests/common/asm.rs"]
 pub mod asm;
+
+/// `hux-vm`'s example programs (G4 · S9), shared the same way: one copy, which `hux-vm`'s tests
+/// pin and `tests/examples.rs` spends through the ledger.
+#[path = "../../../hux-vm/tests/common/examples.rs"]
+pub mod examples;
 
 use std::{
     collections::BTreeMap,

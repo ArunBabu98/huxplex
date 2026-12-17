@@ -25,6 +25,7 @@
 //! | S4 · the interpreter, the fast path | [`engine`] |
 //! | S5 · the host interface v1: the transaction view, seven functions, their traps | [`host`] |
 //! | S5 · what a run produced: its [`Outcome`] and the witnesses it verified | [`Execution`] |
+//! | S9 · the example programs, and G4-T1's golden corpus and random-corpus digest (tests only) | `tests/common/examples.rs`, `tests/determinism.rs`, `tests/vectors/` |
 //!
 //! # Validity is ours
 //!

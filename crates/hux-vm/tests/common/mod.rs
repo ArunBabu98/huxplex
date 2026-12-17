@@ -1,9 +1,10 @@
 //! Shared fixtures for the `hux-vm` integration tests: the assembler, a reproducible RNG, a
-//! transaction to run against, and the hand-written program corpus. Each test file uses a
-//! subset, hence the `allow`.
+//! transaction to run against, the example programs, and the hand-written program corpus. Each
+//! test file uses a subset, hence the `allow`.
 #![allow(dead_code)]
 
 pub mod asm;
+pub mod examples;
 pub mod tx;
 
 use asm::{Asm, reg::*};
@@ -78,57 +79,9 @@ impl Rng {
     }
 }
 
-/// A hash lock: accept iff the program-hash of the arguments equals this input's data (32
-/// bytes); reject otherwise, including when the stored hash is not 32 bytes or the preimage is
-/// over 256 bytes. The same predicate as the Rust-built fixture, on the frozen interface.
-pub fn hash_lock() -> Vec<u8> {
-    let mut a = Asm::new();
-    // Frame: [sp, sp+32) expected hash, [sp+32, sp+64) digest, [sp+64, sp+320) preimage.
-    a.addi(SP, SP, -320);
-    a.host(host::INPUT_INDEX).mv(S1, A0);
-    // The expected hash: this input's data, which must be 32 bytes.
-    a.li(A0, host::INPUTS)
-        .mv(A1, S1)
-        .li(A2, host::DATA)
-        .host(host::LEN);
-    a.li(T0, 32).bne(A0, T0, "reject");
-    a.li(A0, host::INPUTS)
-        .mv(A1, S1)
-        .li(A2, host::DATA)
-        .li(A3, 0)
-        .mv(A4, SP)
-        .li(A5, 32)
-        .host(host::READ);
-    // The preimage: the arguments, at most 256 bytes.
-    a.li(A0, host::ARGS)
-        .li(A1, 0)
-        .li(A2, host::BYTES)
-        .host(host::LEN)
-        .mv(S0, A0);
-    a.li(T0, 256).bltu(T0, S0, "reject");
-    a.li(A0, host::ARGS)
-        .li(A1, 0)
-        .li(A2, host::BYTES)
-        .li(A3, 0)
-        .addi(A4, SP, 64)
-        .mv(A5, S0)
-        .host(host::READ);
-    a.addi(A0, SP, 64)
-        .mv(A1, S0)
-        .addi(A2, SP, 32)
-        .host(host::HASH);
-    a.li(T2, 0).label("compare");
-    a.add(T3, SP, T2)
-        .ld(T4, T3, 0)
-        .ld(T5, T3, 32)
-        .bne(T4, T5, "reject")
-        .addi(T2, T2, 8)
-        .li(T0, 32)
-        .blt(T2, T0, "compare");
-    a.li(A0, 1).host(host::EXIT);
-    a.label("reject").li(A0, 0).host(host::EXIT);
-    a.build()
-}
+/// The hash lock: one of the example programs ([`examples::hash_lock`]), and the corpus's first.
+#[allow(unused_imports)] // not every test binary runs it by this name
+pub use examples::hash_lock;
 
 /// `loop {}`: one instruction jumping to itself.
 pub fn infinite_loop() -> Vec<u8> {
@@ -188,17 +141,20 @@ pub fn maximal_memory() -> Vec<u8> {
     a.build_entered_at(last)
 }
 
-/// The hand-written corpus, by name. Every program in it is valid.
+/// The hand-written corpus, by name: the abusive programs, the two Rust-built hash locks, and every
+/// example program ([`examples::examples`], the hash lock first). Every program in it is valid.
 pub fn corpus() -> Vec<(&'static str, Vec<u8>)> {
-    vec![
-        ("hash_lock", hash_lock()),
+    let mut corpus = vec![
         ("infinite_loop", infinite_loop()),
         ("deep_recursion", deep_recursion()),
         ("memory_abuse", memory_abuse()),
         ("host_loop", host_loop()),
         ("maximal_memory", maximal_memory()),
         ("rust_hash_lock", fixture("hashlock-rust.hxrv.hex")),
-    ]
+        ("rust_hash_lock_v1", fixture("hashlock-rust-v1.hxrv.hex")),
+    ];
+    corpus.splice(0..0, examples::examples());
+    corpus
 }
 
 /// A binary fixture from `tests/vectors`, stored as hex lines.
@@ -254,6 +210,23 @@ pub fn interesting(rng: &mut Rng) -> i64 {
 /// Built so that, over a few thousand seeds, every [`hux_vm::Outcome`] and every
 /// [`hux_vm::Trap`] occurs; `tests/gas.rs` checks that it does.
 pub fn random_program(rng: &mut Rng) -> Vec<u8> {
+    generate(rng, false)
+}
+
+/// [`random_program`], with every host function also called **with random arguments**: random
+/// objects, indices and fields (real ones and others), offsets, lengths, and pointers into the
+/// data, the stack or anywhere. Its programs read the view, hash and verify, and reach the host
+/// functions' own traps. G4-T1's random corpus (`tests/determinism.rs`) is drawn from it.
+///
+/// A separate generator rather than a change to [`random_program`]: that one's corpora, and the
+/// properties `tests/gas.rs` and `tests/engine.rs` check on them, stay exactly as they were.
+pub fn random_program_with_host(rng: &mut Rng) -> Vec<u8> {
+    generate(rng, true)
+}
+
+/// The generator behind both: `host` adds [`random_host_call`] to the instruction mix and, now
+/// and then, leaves the ending out; it draws nothing more from `rng` when it is off.
+fn generate(rng: &mut Rng, host: bool) -> Vec<u8> {
     let mut a = Asm::new();
     let data: Vec<u8> = (0..RANDOM_DATA_LEN).map(|_| rng.next_u32() as u8).collect();
     a.data(&data);
@@ -270,9 +243,15 @@ pub fn random_program(rng: &mut Rng) -> Vec<u8> {
     let body = 1 + rng.below(48) as usize;
     for i in 0..body {
         a.label(&format!("b{i}"));
-        random_instruction(rng, &mut a, body);
+        random_instruction(rng, &mut a, body, host);
     }
     a.label(&format!("b{body}"));
+    // With host calls, one program in sixteen has no ending, so a run that gets here falls off
+    // the code (an `addi` keeps the label on an instruction).
+    if host && rng.below(16) == 0 {
+        a.addi(T0, T0, 1);
+        return a.build();
+    }
     // Accept half the time, so a run that gets here is as often accepted as rejected.
     if rng.below(2) == 0 {
         a.li(A0, 1);
@@ -282,8 +261,9 @@ pub fn random_program(rng: &mut Rng) -> Vec<u8> {
 }
 
 /// Appends one random instruction, or a short sequence that sets one up, to `a`. Branch and
-/// jump targets are among the labels `b0`..=`b{body}`.
-fn random_instruction(rng: &mut Rng, a: &mut Asm, body: usize) {
+/// jump targets are among the labels `b0`..=`b{body}`. With `host`, one draw in eight is a
+/// [`random_host_call`] instead.
+fn random_instruction(rng: &mut Rng, a: &mut Asm, body: usize, host: bool) {
     use hux_vm::isa::{Alu, Alu32};
     const ALU: [Alu; 18] = [
         Alu::Add,
@@ -322,6 +302,7 @@ fn random_instruction(rng: &mut Rng, a: &mut Asm, body: usize) {
     let rs2 = rng.pick(&SOURCES);
     let label = |rng: &mut Rng| format!("b{}", rng.below(body as u64 + 1));
     match rng.below(24) {
+        21..=23 if host => random_host_call(rng, a),
         0..=4 => {
             a.op(rng.pick(&ALU), rd, rs1, rs2);
         }
@@ -413,6 +394,86 @@ fn random_instruction(rng: &mut Rng, a: &mut Asm, body: usize) {
         }
         _ => {
             a.li(rd, interesting(rng));
+        }
+    }
+}
+
+/// Appends a call to a host function chosen at random, every argument register set at random:
+/// mostly values that name something real (an input, a field, a pointer into the data or the
+/// stack), sometimes values that do not. The call may return, exit or trap; all deterministic.
+fn random_host_call(rng: &mut Rng, a: &mut Asm) {
+    use hux_vm::host as h;
+    let wild = |rng: &mut Rng| rng.next_u64() as i64;
+    let object = match rng.below(6) {
+        0..=3 => rng.below(4) as i64,
+        4 => 4,
+        _ => wild(rng),
+    };
+    let index = match rng.below(5) {
+        0..=3 => rng.below(3) as i64,
+        _ => wild(rng),
+    };
+    let field = match rng.below(5) {
+        0..=3 => rng.below(6) as i64,
+        _ => rng.pick(&[6, -1, 0x100]),
+    };
+    let small = |rng: &mut Rng| match rng.below(6) {
+        0 => 0,
+        1 => 32,
+        2..=4 => rng.below(64) as i64,
+        _ => wild(rng),
+    };
+    // A pointer: into the data (s0), into the stack below sp, or anywhere.
+    let pointer = |rng: &mut Rng, a: &mut Asm, rd: Reg| match rng.below(4) {
+        0 | 1 => {
+            a.addi(rd, S0, rng.below(RANDOM_DATA_LEN as u64) as i64);
+        }
+        2 => {
+            a.addi(rd, SP, -(rng.below(2048) as i64));
+        }
+        _ => {
+            a.li(rd, wild(rng));
+        }
+    };
+    match rng.below(9) {
+        0 => {
+            a.host(h::INPUT_INDEX as i64);
+        }
+        8 => {
+            // `exit(a0)` with whatever a0 holds, a reserved verifier id, or one naming nothing.
+            let reserved = *h::RESERVED.start() + rng.below(0x100);
+            let other = wild(rng);
+            let id = rng.pick(&[h::EXIT as i64, reserved as i64, 7, other]);
+            a.li(A7, id).ecall();
+        }
+        1 => {
+            a.li(A0, object).host(h::COUNT as i64);
+        }
+        2 => {
+            a.li(A0, object)
+                .li(A1, index)
+                .li(A2, field)
+                .host(h::LEN as i64);
+        }
+        3 | 4 => {
+            let (offset, len) = (small(rng), small(rng));
+            a.li(A0, object).li(A1, index).li(A2, field).li(A3, offset);
+            pointer(rng, a, A4);
+            a.li(A5, len).host(h::READ as i64);
+        }
+        5 => {
+            pointer(rng, a, A0);
+            let len = small(rng);
+            a.li(A1, len);
+            pointer(rng, a, A2);
+            a.host(h::HASH as i64);
+        }
+        _ => {
+            let witness = rng.pick(&[0, 1, 2, -1]);
+            a.li(A0, witness);
+            pointer(rng, a, A1);
+            let len = small(rng);
+            a.li(A2, len).host(h::VERIFY_WITNESS as i64);
         }
     }
 }
