@@ -36,6 +36,21 @@ pub fn signature_logic() -> Hash32 {
     *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"signature"))
 }
 
+/// `CODE_LOGIC_V1 = H(builtin-logic, "code")`: the `logic_ref` of every **code resource**, the
+/// resource that holds a deployed HuxVM program ([ADR-0025 §4]).
+///
+/// A program's id is its code resource's commitment, and a resource under that program names
+/// the id as its `logic_ref`. A code resource itself is never consumable, so a deployed program
+/// stays deployed. Until G4 · S6 teaches the state transition about code resources, nothing may
+/// be created under this logic: plan decision D8 refuses any output whose logic the ledger
+/// cannot evaluate, and this value is reserved, not yet evaluable.
+///
+/// [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
+pub fn code_logic() -> Hash32 {
+    static REF: OnceLock<Hash32> = OnceLock::new();
+    *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"code"))
+}
+
 /// The v1 transparent `spender_binding`, `H(spender-binding, network)`: the same for every
 /// resource on a network (ADR-0024 §4). A shielded suite replaces it with a secret nullifier key,
 /// at the same position in the nullifier's input.

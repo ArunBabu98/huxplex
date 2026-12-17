@@ -40,7 +40,16 @@ impl HashDomain {
     /// any future program-hash domain, so no program can be mistaken for a builtin.
     pub const BUILTIN_LOGIC: HashDomain = HashDomain("huxplex:builtin-logic:v1");
 
-    /// Every registered domain. The tests sweep it, as G1-T2 sweeps the signing contexts.
+    // ── G4: HuxVM (ADR-0025; plan docs/18-implementation-plan/07-g4-huxvm-execution.md) ──────
+
+    /// The HuxVM host function `hash(src, len, dst)`: what a program hashes (ADR-0025 §4, plan
+    /// D9). A program chooses its input freely, so this domain is its own. No digest a program
+    /// computes can equal a commitment, a `TxId`, a root or a builtin `logic_ref`, which keeps a
+    /// program from forging any value the ledger trusts.
+    pub const PROGRAM_HASH: HashDomain = HashDomain("huxplex:program-hash:v1");
+
+    /// Every registered domain, in registration order. The tests sweep it, as G1-T2 sweeps the
+    /// signing contexts, and pin its order, so a domain is only ever appended.
     pub const ALL: &'static [HashDomain] = &[
         HashDomain::COMMITMENT,
         HashDomain::NULLIFIER,
@@ -53,6 +62,7 @@ impl HashDomain {
         HashDomain::STATE_ROOT,
         HashDomain::SPENDER_BINDING,
         HashDomain::BUILTIN_LOGIC,
+        HashDomain::PROGRAM_HASH,
     ];
 
     pub const fn as_str(self) -> &'static str {

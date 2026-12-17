@@ -24,7 +24,7 @@ use hux_crypto::{
 };
 use hux_state::{
     builder,
-    logic::spender_binding,
+    logic::{code_logic, spender_binding},
     params::LedgerParams,
     smt::reference_root,
     state::PendingState,
@@ -335,6 +335,12 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         ),
         (
             &|r: &mut Resource| r.logic_ref = [0x77; 32],
+            InvalidTx::OutputLogicUnavailable { output: 1 },
+        ),
+        // G4 · S1: code logic is reserved, not yet evaluable, so D8 still refuses it. G4 · S6
+        // changes this case, when the state transition learns code resources.
+        (
+            &|r: &mut Resource| r.logic_ref = code_logic(),
             InvalidTx::OutputLogicUnavailable { output: 1 },
         ),
         (

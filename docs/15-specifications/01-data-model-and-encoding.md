@@ -86,6 +86,7 @@ TxBody      = suite: (role = Transaction, version)
             ‖ created: len ‖ [u8; 32]…  ‖ proofs: len ‖ LogicProof… ‖ weight: TxWeight
 LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
               kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
+              kind 3 reserved for proof-verified logic, refused (ADR-0025 §5)
 Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
             ‖ outputs: len ‖ Resource…                                   // G3, ADR-0024 §1
 TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses and outputs excluded

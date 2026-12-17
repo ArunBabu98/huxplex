@@ -33,6 +33,12 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   A1 2.80, mostly on security: 867 lines and no `unsafe` against ~95,700 and 504. The code is on
   `g4/spike-vm` at tag `spike/g4-s0`.
 
+- **G4 · S1, domains and reservations**: the hash domain `huxplex:program-hash:v1`, for what a
+  program hashes, kept apart from every ledger value; `CODE_LOGIC_V1 = H(builtin-logic, "code")`,
+  the `logic_ref` of code resources, still refused as an output's logic until S6; `LogicProof`
+  kind 3 named as reserved for proof-verified logic and refused in every shape. The hash-domain
+  registry is pinned whole, so a domain can only be appended.
+
 #### Changed
 - **ADR-0025 §2 names the engine, A2**, and §3 is corrected. Under A2 a stack overflow into the
   guard is *stack exhausted*, and memory is declared by the program, not grown. The plan's A1

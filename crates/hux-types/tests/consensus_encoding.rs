@@ -10,6 +10,7 @@
 //! | **G2-T4** | 10⁶ random byte strings per decoder and 2×10⁴ mutations per type: no panic, no two inputs to one value |
 //! | votes | a vote verifies only under its own phase and network; a QC over the same votes has one encoding |
 //! | freeze | committed golden encodings decode, verify and re-encode byte for byte |
+//! | reservation | `LogicProof` kind 3 is reserved for proof-verified logic and refused in every shape (G4 · S1, ADR-0025 §5) |
 
 use std::collections::BTreeMap;
 
@@ -291,21 +292,8 @@ fn g2_t2_tags_are_explicit_codes_and_zero_is_never_one() {
     }
 
     // LogicProof: kind 1 with a program, kind 2 with a witness index, and kind 0/3, all refused.
-    let with = |proof: Vec<u8>| {
-        let mut t = transaction();
-        t.body.proofs.clear();
-        let mut bytes = t.encode();
-        // The proofs list is empty: its length byte (0) sits just before the weight. Splice one
-        // hand-made proof in and bump the count.
-        let weight = hux_types::codec::to_canonical(&t.body.weight);
-        let tail = bytes.len() - weight.len() - wit_len(&t);
-        assert_eq!(bytes[tail - 1], 0);
-        bytes[tail - 1] = 1;
-        bytes.splice(tail..tail, proof);
-        bytes
-    };
     assert!(
-        Transaction::decode(&with(vec![1, 0, 0])).is_ok(),
+        Transaction::decode(&with_proof(vec![1, 0, 0])).is_ok(),
         "the control case"
     );
     for bad in [
@@ -315,8 +303,51 @@ fn g2_t2_tags_are_explicit_codes_and_zero_is_never_one() {
         vec![3, 0, 0],
     ] {
         assert!(
-            Transaction::decode(&with(bad.clone())).is_err(),
+            Transaction::decode(&with_proof(bad.clone())).is_err(),
             "logic proof {bad:?} accepted"
+        );
+    }
+}
+
+/// A valid transaction's encoding with its proofs replaced by exactly one, given as raw bytes
+/// (`kind ‖ witness ‖ program`), so a test can put any proof on the wire, valid or not.
+fn with_proof(proof: Vec<u8>) -> Vec<u8> {
+    let mut t = transaction();
+    t.body.proofs.clear();
+    let mut bytes = t.encode();
+    // The proofs list is empty: its length byte (0) sits just before the weight. Splice one
+    // hand-made proof in and bump the count.
+    let weight = hux_types::codec::to_canonical(&t.body.weight);
+    let tail = bytes.len() - weight.len() - wit_len(&t);
+    assert_eq!(bytes[tail - 1], 0);
+    bytes[tail - 1] = 1;
+    bytes.splice(tail..tail, proof);
+    bytes
+}
+
+#[test]
+fn logic_proof_kind_3_is_reserved_and_refused_in_every_shape() {
+    // ADR-0025 §5 reserves kind 3 for proof-verified logic. Until a later ADR defines it, no
+    // encoding of it decodes: not the shape of a signature proof, not the shape of a program
+    // proof, not both fields at once. The control cases show the splice itself is sound.
+    let kind = LogicProof::KIND_RESERVED_PROOF_VERIFIED;
+    assert!(
+        Transaction::decode(&with_proof(vec![LogicProof::KIND_SIGNATURE, 0, 0])).is_ok(),
+        "control: a signature proof"
+    );
+    assert!(
+        Transaction::decode(&with_proof(vec![LogicProof::KIND_PROGRAM, 0, 1, 0xAA])).is_ok(),
+        "control: a program proof"
+    );
+    for shape in [
+        vec![kind, 0, 0],
+        vec![kind, 1, 0],
+        vec![kind, 0, 2, 0xAA, 0xBB],
+        vec![kind, 5, 1, 0xAA],
+    ] {
+        assert!(
+            Transaction::decode(&with_proof(shape.clone())).is_err(),
+            "reserved logic proof {shape:?} decoded"
         );
     }
 }

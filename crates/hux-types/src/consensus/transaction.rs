@@ -20,7 +20,8 @@
 //! TxWeight    = bytes: u32 ‖ inputs: u32 ‖ outputs: u32 ‖ wasm_gas: u64 ‖ causal_complexity: u32
 //!               (all varints)
 //! LogicProof  = kind: u8 ‖ witness: varint u16 ‖ program: len ‖ bytes
-//!               kind 1 = Signature (program empty), kind 2 = Program (witness 0); 0 never
+//!               kind 1 = Signature (program empty), kind 2 = Program (witness 0); 0 never;
+//!               kind 3 reserved for proof-verified logic and refused (ADR-0025 §5)
 //! Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
 //!             ‖ outputs: len ‖ Resource…                       (G3 · S1, ADR-0024 §1)
 //! ```
@@ -76,6 +77,20 @@ pub enum LogicProof {
     Program { bytes: Vec<u8> },
 }
 
+impl LogicProof {
+    /// The wire kind of [`LogicProof::Signature`].
+    pub const KIND_SIGNATURE: u8 = 1;
+    /// The wire kind of [`LogicProof::Program`].
+    pub const KIND_PROGRAM: u8 = 2;
+    /// **Reserved** for proof-verified logic ([ADR-0025 §5]): a resource whose logic accepts a
+    /// succinct proof that a given program, run off-chain, accepted. The codec refuses this kind,
+    /// in v1 and until a later ADR defines it. The reservation only ensures that nothing else
+    /// takes the number, so the chain can later verify computation instead of recomputing it.
+    ///
+    /// [ADR-0025 §5]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
+    pub const KIND_RESERVED_PROOF_VERIFIED: u8 = 3;
+}
+
 /// The explicit-tag form: kind codes are part of the layout, so reordering the enum cannot
 /// change a byte (data-model §1 rules 6 and 8).
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,12 +104,12 @@ impl From<LogicProof> for LogicProofWire {
     fn from(proof: LogicProof) -> Self {
         match proof {
             LogicProof::Signature { witness } => LogicProofWire {
-                kind: 1,
+                kind: LogicProof::KIND_SIGNATURE,
                 witness,
                 program: Vec::new(),
             },
             LogicProof::Program { bytes } => LogicProofWire {
-                kind: 2,
+                kind: LogicProof::KIND_PROGRAM,
                 witness: 0,
                 program: bytes,
             },
@@ -108,9 +123,15 @@ impl TryFrom<LogicProofWire> for LogicProof {
     fn try_from(w: LogicProofWire) -> Result<Self, String> {
         // The unused field must be empty, or one proof would have many encodings.
         match (w.kind, w.witness, w.program.is_empty()) {
-            (1, witness, true) => Ok(LogicProof::Signature { witness }),
-            (2, 0, _) => Ok(LogicProof::Program { bytes: w.program }),
-            (1 | 2, ..) => Err("logic proof carries a field its kind does not use".into()),
+            (LogicProof::KIND_SIGNATURE, witness, true) => Ok(LogicProof::Signature { witness }),
+            (LogicProof::KIND_PROGRAM, 0, _) => Ok(LogicProof::Program { bytes: w.program }),
+            (LogicProof::KIND_SIGNATURE | LogicProof::KIND_PROGRAM, ..) => {
+                Err("logic proof carries a field its kind does not use".into())
+            }
+            // Refused whatever its fields hold: no encoding of kind 3 means anything yet.
+            (LogicProof::KIND_RESERVED_PROOF_VERIFIED, ..) => {
+                Err("logic proof kind 3 is reserved for proof-verified logic (ADR-0025 §5)".into())
+            }
             (kind, ..) => Err(format!("unknown logic proof kind {kind}")),
         }
     }
@@ -285,5 +306,37 @@ impl Codec for Transaction {
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         from_canonical(bytes, MAX_TRANSACTION_LEN)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal of kind 3 names the reservation. Through `Transaction::decode` the reason is
+    /// lost (the codec reports a malformed encoding), so it is checked here, on the wire form.
+    /// `tests/consensus_encoding.rs` checks that every kind-3 encoding fails to decode.
+    #[test]
+    fn kind_3_is_refused_as_reserved_whatever_its_fields() {
+        for (witness, program) in [(0, vec![]), (0, vec![0xAA]), (7, vec![])] {
+            let wire = LogicProofWire {
+                kind: LogicProof::KIND_RESERVED_PROOF_VERIFIED,
+                witness,
+                program,
+            };
+            let error = LogicProof::try_from(wire).expect_err("kind 3 decoded");
+            assert!(
+                error.contains("reserved for proof-verified logic"),
+                "the refusal does not name the reservation: {error}"
+            );
+        }
+    }
+
+    /// The named kinds are the frozen layout's numbers.
+    #[test]
+    fn the_kind_codes_are_the_frozen_ones() {
+        assert_eq!(LogicProof::KIND_SIGNATURE, 1);
+        assert_eq!(LogicProof::KIND_PROGRAM, 2);
+        assert_eq!(LogicProof::KIND_RESERVED_PROOF_VERIFIED, 3);
     }
 }

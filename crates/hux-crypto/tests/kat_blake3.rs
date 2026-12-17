@@ -4,6 +4,7 @@
 //! |---|---|
 //! | KAT | the primitive reproduces the BLAKE3 team's own vectors, in both modes Huxplex uses |
 //! | domains | every registered hash domain is distinct, and gives unrelated digests of one input |
+//! | registry | the registry is append-only: every string, in order, pinned |
 //! | Hasher | `Blake3_256` *is* BLAKE3's `derive_key` mode keyed by the domain — not a lookalike |
 //!
 //! The vectors are external: `tests/kat/blake3_256.kat` is transcribed from the reference
@@ -111,6 +112,31 @@ fn e1_domains_are_distinct_and_separate_every_hasher() {
             "{id:?}: a domain is a no-op"
         );
     }
+}
+
+#[test]
+fn the_registry_is_append_only() {
+    // Every domain string, in registration order, with the gate that added it. Changing a string
+    // re-hashes all state that used it, a hard fork. Removing or reordering one is a sign that
+    // a domain was edited rather than appended. So the list is pinned whole: a new domain is a
+    // new last line here, and nothing above it moves.
+    const REGISTERED: &[&str] = &[
+        "huxplex:commitment:v1",      // G2b
+        "huxplex:nullifier:v1",       // G2b
+        "huxplex:txid:v1",            // G2b
+        "huxplex:blockid:v1",         // G2b
+        "huxplex:smt:leaf:v1",        // G3
+        "huxplex:smt:node:v1",        // G3
+        "huxplex:txroot:leaf:v1",     // G3
+        "huxplex:txroot:node:v1",     // G3
+        "huxplex:state-root:v1",      // G3
+        "huxplex:spender-binding:v1", // G3
+        "huxplex:builtin-logic:v1",   // G3
+        "huxplex:program-hash:v1",    // G4 · S1 (ADR-0025 §4)
+    ];
+    let registry: Vec<&str> = HashDomain::ALL.iter().map(|d| d.as_str()).collect();
+    assert_eq!(registry, REGISTERED);
+    assert_eq!(HashDomain::PROGRAM_HASH.as_str(), "huxplex:program-hash:v1");
 }
 
 #[test]

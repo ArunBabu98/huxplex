@@ -140,7 +140,8 @@ state that used it.
 | `huxplex:txroot:node:v1` | `left (32) ‖ right (32)` | a `tx_root` node; an odd last node is promoted, not duplicated | G3 |
 | `huxplex:state-root:v1` | `commitment_root (32) ‖ nullifier_root (32)` | `BlockHeader.state_root` | G3 |
 | `huxplex:spender-binding:v1` | the network name (`"mainnet"`, `"testnet"`) | the v1 transparent `spender_binding` | G3 |
-| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`) | a builtin logic's `logic_ref` | G3 |
+| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, and `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4) | G3 |
+| `huxplex:program-hash:v1` | anything a program passes to the HuxVM host's `hash` | a program's own digests; never equal to a ledger value | G4 |
 
 The tree shapes the G3 rows hash are defined in [ADR-0024](../adr/0024-g3-ledger-foundations.md)
 §3 (the sparse Merkle set) and the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md),
