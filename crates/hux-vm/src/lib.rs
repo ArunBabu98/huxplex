@@ -16,6 +16,11 @@
 //! | S2 · RV64IM decoding, and what is refused by name | [`isa`] |
 //! | S2 · the program container | [`container`] |
 //! | S2 · `validate_program`, the consensus validity rule | [`validate`] |
+//! | S3 · the gas schedule's shape, with provisional numbers | [`schedule`] |
+//! | S3 · the boundary rule's block-suffix costs | [`meter`] |
+//! | S3 · the per-instruction oracle, checked against riscv-tests | [`mod@reference`] |
+//! | S3 · how a run ends: [`Outcome`] and [`Trap`] | [`vm`] |
+//! | S3 · `exit`, the first host function (the rest are S5's) | [`host`] |
 //!
 //! # Validity is ours
 //!
@@ -31,8 +36,15 @@
 //! `hux-state` decides what an outcome means.
 
 pub mod container;
+pub mod host;
 pub mod isa;
+pub mod meter;
 pub mod profile;
+pub mod reference;
+pub mod schedule;
 pub mod validate;
+pub mod vm;
 
+pub use schedule::GasSchedule;
 pub use validate::{Program, Refusal, validate_program};
+pub use vm::{Outcome, Trap};

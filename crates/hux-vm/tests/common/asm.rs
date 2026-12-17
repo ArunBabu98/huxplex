@@ -222,6 +222,16 @@ impl Asm {
         self
     }
 
+    /// The number of instructions emitted so far: the index the next one will have.
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Whether no instruction has been emitted yet.
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
     /// Defines `name` at the next instruction.
     pub fn label(&mut self, name: &str) -> &mut Self {
         let previous = self.labels.insert(name.to_owned(), self.words.len());

@@ -5,6 +5,8 @@
   [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): its
   [report](../18-implementation-plan/07a-g4-vm-spike.md) recommended A2, and the owner chose A2 on
   2026-12-17. Supersedes [ADR-0008](0008-vm-engine.md); amends [ADR-0009](0009-parallel-execution.md).
+  Amended twice on 2026-12-17, without moving a decision: `ecall` ids are checked when the call
+  runs, and riscv-tests is the conformance suite (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -190,7 +192,8 @@ ADR-0008's `wasmi` for program logic.
   end of the code traps. Host calls are `ecall` with the function id in `a7` and arguments in
   `a0`–`a5`.
 - **Conformance** is checked three ways: against the official RISC-V suites (riscv-tests,
-  riscv-arch-test) for the RV64IM subset; against a per-instruction reference interpreter (§3); and
+  riscv-arch-test; only riscv-tests can be run, see the second amendment of 2026-12-17) for the
+  RV64IM subset; against a per-instruction reference interpreter (§3); and
   by differential corpora on every CI architecture. The spike did not run the official suites,
   which is A2's main open risk (report §6.7). The suites run in G4 · S3, before anything depends on
   the semantics.
@@ -385,6 +388,33 @@ A loader rule that required a constant `li a7, N` before each `ecall` was consid
 rejected. Compilers do not guarantee that shape: the constant may be hoisted or shared between
 calls. It would also make validity depend on code layout, for no gain in safety, because the
 trap already makes an unknown id harmless.
+
+## Amendment — 2026-12-17: riscv-tests is the conformance suite; riscv-arch-test is not run
+
+§2 said conformance is checked "against the official RISC-V suites (riscv-tests,
+riscv-arch-test)". G4 · S3 found that only riscv-tests can be run here:
+
+- **riscv-tests** (rv64ui and rv64um) check themselves: each case compares its result with an
+  expected value written in the source. With a HuxVM environment in place of the stock one,
+  66 rv64ui and rv64um tests run on the reference interpreter (all but `fence` and `fence_i`,
+  whose instructions the profile refuses). All of them pass.
+- **riscv-arch-test**, at commit `5207ef91` (2026-12-16), compares each run against expected
+  signatures that its framework produces by running the Sail reference model. Those signatures
+  are not in the repository, and Sail is not a dependency we take on for a test. Its harness
+  also needs machine-mode CSRs and trap handlers, which HuxVM refuses. Run without Sail, it would
+  only show that the reference agrees with itself.
+
+The rule is therefore: **riscv-tests' RV64IM suites are the official conformance check**. Three
+existing checks cover what riscv-arch-test would have added:
+
+- the reference's own decoder and semantics, written from the ISA manual (plan D15);
+- the interpreter's equality with the reference, on random programs that cover every
+  instruction on edge-value operands (G4 · S4);
+- the test assembler, checked word for word against LLVM's encodings of the suites.
+
+If a Sail build becomes practical, generating riscv-arch-test's RV64IM signatures once and
+committing them as vectors would add the suite without a run-time dependency. That is a test
+addition and needs no new decision. No decision moves.
 
 ## Links
 

@@ -44,8 +44,20 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   `HXRV` v1 container with its fixed address map; and `validate_program`, one linear pass with
   12 named refusal rules in a fixed order. `hux-vm` sits between `hux-types` and `hux-state` in
   the layering.
+- **G4 · S3, gas, stack and the oracle**: `GasSchedule::V1`, the shape with provisional prices
+  that S5 calibrates; the loader's block-suffix costs, so a block is charged whole on entry (the
+  boundary rule); `Outcome` and `Trap`; `exit`, the first host function; and the reference
+  interpreter. It has its own decoder and semantics written from the ISA manual, and passes all
+  66 riscv-tests rv64ui and rv64um tests that the profile admits. The vectors are built
+  reproducibly by `crates/hux-vm/tests/conformance/build.sh` and committed; CI does not build
+  them. Each also checks the test assembler, word for word, against LLVM's encodings.
 
 #### Changed
+- **ADR-0025, second amendment of 2026-12-17**: riscv-tests is the conformance suite.
+  riscv-arch-test checks results against signatures from the Sail model, which its repository
+  does not hold, and needs machine-mode CSRs, so it is not run. The plan's S3 and S4 split
+  accordingly: the interpreter's equality with the reference is checked in S4, where the
+  interpreter is built.
 - **ADR-0025, amendment of 2026-12-17**: an `ecall` whose id names no host function traps when
   it runs. The loader cannot refuse it, because the id is a register value; §2 said otherwise.
 - **ADR-0025 §2 names the engine, A2**, and §3 is corrected. Under A2 a stack overflow into the
