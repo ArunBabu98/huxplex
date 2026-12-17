@@ -1,9 +1,10 @@
-# ADR-0025: HuxVM foundations for G4 — parallel validation, an engine chosen by spike, gas we own, programs as resources, verify rather than recompute
+# ADR-0025: HuxVM foundations for G4 — parallel validation, an RV64IM engine we own, gas we own, programs as resources, verify rather than recompute
 
-- Status: **Proposed** (2026-12-16, revised 2026-12-17). §1 and §3–§5 are complete. §2, the
-  engine, is decided by spike **S0** of the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md).
-  The ADR goes to the owner for acceptance as a whole once the spike reports. No G4 code outside
-  the spike is written before then.
+- Status: **Proposed** (2026-12-16, revised 2026-12-17). §2, the engine, was decided by spike
+  **S0** of the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): its
+  [report](../18-implementation-plan/07a-g4-vm-spike.md) recommended A2, and the owner chose A2 on
+  2026-12-17. The ADR goes to the owner for acceptance as a whole. No G4 code outside the spike is
+  written before then.
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -70,7 +71,7 @@ that bear on the choice:
 Two candidates survive the research: **A1**, Wasm on wasmi behind our own validator and
 metering, and **A2**, an RV64IM interpreter we own. A1 is mature, with a large ecosystem. A2 has
 a far smaller trusted base, a determinism surface fixed by the ISA, and a direct path to
-post-quantum proofs. Which matters more is measurable, so it is measured (§2 below).
+post-quantum proofs. Which matters more is measurable, so spike S0 measured it (§2 below).
 
 ### 3. Engine fuel is not a gas definition
 
@@ -118,15 +119,15 @@ is then a resource whose controlling logic bounds what the agent may do.
 | Question | A (decided) | B | C |
 |---|---|---|---|
 | 1 scope, parallelism | **Sequential semantics, parallel validation** in G4, by two phases over content-addressed inputs | G4a only; G4b (TCHAO / Block-STM) in v1.x | Block-STM in v1 |
-| 2 engine | **Spike S0** between A1 (Wasm + wasmi) and A2 (owned RV64IM interpreter); fallback A6 | A1 without a spike, as ADR-0008 | A2 without a spike |
-| 3 validity | **Our own allowlist validator**; an engine validates as a second line, never as the rule | The engine's validator with features switched off | — |
-| 4 gas, stack | **Ours**: gas = Σ cost of executed instructions, charged per basic block on entry; the stack bounded by a rule we write | The engine's fuel and stack limits | `wasm-instrument` |
+| 2 engine | **A2: an RV64IM interpreter we own**, chosen by spike S0 | A1: Wasm on `wasmi`, behind our validator and metering (ADR-0008) | A6: a restricted predicate language we define |
+| 3 validity | **Our own allowlist**: the loader's decoder is the rule | An engine's validator with features switched off (A1) | — |
+| 4 gas, stack | **Ours**: gas = Σ cost of executed instructions, charged per basic block on entry; the stack bounded by a rule we write | An engine's fuel and stack limits (A1: wasmi's) | `wasm-instrument` (A1) |
 | 5 code | **Code is a resource**, named by its commitment; deployed by creating it | The program inside every `Program` proof | A third authenticated set for code, in `state_root` |
 | 6 AI-native | **Verify, don't recompute**: no inference in consensus; reserve a proof-verified logic kind for later | A model-execution host function | Defer the question |
 
 ## Decision
 
-**Option A on all six**, subject to the owner's acceptance after the spike.
+**Option A on all six**, subject to the owner's acceptance.
 
 ### 1. Sequential semantics, parallel validation, in G4
 
@@ -169,54 +170,69 @@ TCHAO and Block-STM are not needed for HRM v1. On acceptance, ADR-0009 gets an a
 stays the plan for a future model in which execution reads shared mutable state, for instance if
 programs gain state reads. Nothing in v1 does.
 
-### 2. The engine: decided by spike S0
+### 2. The engine is A2, an RV64IM interpreter we own
 
-Before any G4 code, **spike S0** builds the same thing twice, about 5 days in all:
+**HuxVM executes RV64IM**: the RISC-V base integer instructions and M (multiply/divide), as
+ratified in the unprivileged ISA (20191213), interpreted by code in `hux-vm`. It replaces
+ADR-0008's `wasmi` for program logic.
 
-- **A1:** Wasm on `wasmi =2.0.6`, behind our allowlist validator (`wasmparser` 0.228, wasmi's own
-  line) and our metering pass (§3).
-- **A2:** an RV64IM interpreter we own: base integer instructions and M (multiply/divide). The C
-  extension is optional, pending the toolchain finding. Programs are carried in our own minimal
-  container: code, data, entry point, memory size. ELF is not used. Code is not writable or
-  readable as data (Harvard). Host calls are `ecall` with the function id in `a7`. Every memory
-  access is bounds-checked. Conformance is checked against the official RISC-V test suites
-  (riscv-tests, riscv-arch-test) and a per-instruction reference interpreter.
+- **The instruction set.** RV64I and M only. The loader refuses every other encoding: C
+  (compressed), A (atomics), F and D (floats), `fence`, CSR access (so no `rdcycle` or `rdtime`),
+  `ebreak`, and any `ecall` id outside the host interface. Arithmetic is the ISA's: wrapping, shift
+  amounts masked, and division by zero and `MIN / −1` defined results, not traps.
+- **The program format** is our own minimal container: a header (entry point; code, data, bss and
+  stack lengths), the code, then the data. ELF is not used. Code is not readable or writable as
+  data (Harvard). Data, bss and stack share one memory of at most 1 MiB.
+- **Execution.** Every memory access is bounds-checked. Misaligned accesses are allowed. The ISA
+  lets an implementation choose, so we choose, and the spec says so. A `jalr` target, after
+  clearing bit 0, must be 4-aligned and inside the code, else the program traps. Running past the
+  end of the code traps. Host calls are `ecall` with the function id in `a7` and arguments in
+  `a0`–`a5`.
+- **Conformance** is checked three ways: against the official RISC-V suites (riscv-tests,
+  riscv-arch-test) for the RV64IM subset; against a per-instruction reference interpreter (§3); and
+  by differential corpora on every CI architecture. The spike did not run the official suites,
+  which is A2's main open risk (report §6.7). The suites run in G4 · S3, before anything depends on
+  the semantics.
 
-Both run the same programs: a hash-lock predicate, an infinite loop, deep recursion and a
-memory-abuse program, metered, with read and hash host calls, against a fake transaction view.
-They are judged by criteria weighted **security first**:
+**Why A2.** Spike S0 built both candidates: A1, Wasm on `wasmi =2.0.6` behind our validator and
+metering, and A2. It measured them against criteria weighted security 50%, future-proofing 25%,
+toolchain 15% and performance 10% ([report](../18-implementation-plan/07a-g4-vm-spike.md)). Both
+passed the must-haves:
 
-| Weight | Criterion | Measured as |
-|---|---|---|
-| 50% | **Security** | Lines of code in the consensus path (ours plus dependencies); the determinism surface, listed (every place two nodes could differ); hostile-input fuzzing of loader and executor (crashes; worst-case time per deployed byte and per gas unit) |
-| 25% | **Future-proofing** | Provability by a post-quantum prover without translation; stability of the specification; cost of a second, independent implementation |
-| 15% | **Toolchain** | A Rust program built on stable Rust for the target; whether A2 needs the C extension or `build-std`; how test programs are authored |
-| 10% | **Performance** | Time per gas unit; the hash-lock program end to end, against one ML-DSA-44 verification |
+- no crash in an hour of fuzzing per target;
+- identical corpus digests on `aarch64` and `x86_64`;
+- worst time per gas within 10× of the median.
 
-**Must-haves**, any failure of which disqualifies a candidate:
+A2 scored 4.70 of 5 and A1 2.80:
 
-- no crash under fuzzing;
-- identical results on `aarch64` and `x86_64` (natively and under Rosetta locally; CI is not
-  used for the spike);
-- worst-case time per gas unit within 10× of the median.
+- **Security.** A2's consensus path is 867 lines with no `unsafe` and no dependency. A1's is about
+  95,700 lines with 504 `unsafe`, most of it the engine that runs hostile code. The worst A1 deploy
+  costs about 60× more per byte, about 8 ms at 64 KiB, which is the path that paused Arbitrum
+  Stylus. A1's time per gas also varies 2.4× more between instructions. The spike also found that wasmi's default
+  dispatch can overflow the host's native stack in an unoptimised build. That would make a node's
+  survival depend on how the node was compiled. A2's interpreter is a loop over decoded
+  instructions, so its native stack is constant by construction.
+- **Future-proofing.** RV64IM is what post-quantum provers prove, unchanged. The ISA is frozen. A
+  second, independent implementation is days of work from the spec.
+- **Toolchain.** This is A1's only win, and A2's cost is small. A Rust program builds for A2 on
+  stable Rust, with no `build-std`. It targets `riscv64imac-unknown-none-elf` with
+  `-C target-feature=-c,-a`, fat LTO, and a small `#![no_builtins]` crate for the memory
+  functions. A build that leaks a compressed instruction is refused at deploy, by name.
 
-If neither candidate passes, the fallback is **A6**, a restricted predicate language we define.
-It needs its own ADR.
+A1 is rejected for the trusted base and for the deploy and dispatch hazards. A6 was the fallback
+if neither passed, and is not needed.
 
-The spike's report is merged as `07a-g4-vm-spike.md` beside the plan. It records the code's
-commit and a tag. This section is then rewritten to name the engine. Whichever engine wins:
+These rules hold for the engine and outlive this choice:
 
 - **Validity is ours.** `validate_program` in `hux-vm` decides it with an **allowlist**: the
-  instructions, features, imports, exports and limits the plan gives as D6. A program is valid
-  iff it passes `validate_program`. An engine's own validation must accept every such program,
-  and a test holds it to that. It never adds a rule.
-- **Floats are absent, not tamed.** Under A1, no `f32` or `f64` type or instruction is valid,
-  saturating truncations included. Under A2, F and D are not in the ISA. NaN-payload
-  non-determinism then cannot arise.
-- **The engine is pinned.** A1 pins `wasmi` exactly, and only `crates/hux-vm/src/engine/wasmi.rs`
-  may name it, enforced by `scripts/check-primitive-encapsulation.sh` as for `postcard` and
-  `blake3`. A2 is our own code in `hux-vm`. Either way, a change to the engine is a decision of its
-  own, re-run against the pinned determinism corpus.
+  instructions, container rules and limits the plan gives as D6. It is the loader's single
+  linear pass, so no second validator can disagree with it.
+- **Floats are absent, not tamed.** F and D are not in the ISA, so NaN-payload non-determinism
+  cannot arise.
+- **The engine is ours and fixed.** It is code in `hux-vm` with no external engine crate. A change
+  to what an instruction does or costs is a protocol change, re-run against the pinned
+  determinism corpus. A second implementation, if one is written, implements the HuxVM spec, not
+  this code.
 
 ### 3. Gas and stack depth are ours
 
@@ -228,27 +244,24 @@ commit and a tag. This section is then rewritten to name the engine. Whichever e
   instruction of the block runs. A trap inside a block whose charge was paid is a trap, not out of
   gas. This boundary rule is the definition. The reference implementation (plan D15) implements it
   literally, and differential tests probe it at ±1 gas, where JAM's implementations disagreed.
-  - Under **A1**, a metering pass rewrites the module before execution (`wasmparser` +
-    `wasm-encoder`, wasmi's line). A block ends at every label, and after `br`, `br_if`,
-    `br_table`, `return` and `unreachable`. A call returns to the next operator, so it needs no
-    boundary.
-  - Under **A2**, the interpreter charges at every control transfer. RISC-V can jump to any
-    instruction, so the loader precomputes, for every instruction, the cost from it to the end of
-    its block: the next branch, jump or `ecall`, inclusive. Entry at any point is then charged
-    exactly.
-- **Stack.** Under A1, every call charges a static frame cost before the callee runs: 1 + its
-  locals + its maximum operand-stack depth, computed by the pass. The charge is released on
-  return. Above the profile's limit, execution stops as **stack exhausted**. wasmi's own limits
-  are configured above anything reachable under ours, and a test at the limit shows they are
-  never hit. Under A2, the stack is ordinary memory addressed by `sp`. Overflow is an
-  out-of-bounds access, a trap. There is no hidden engine stack to bound.
-- **Memory is capped hard** (plan D6), and growth is charged per page. No program can make a
-  validator allocate more than the cap.
+  A basic block ends at, and includes, every branch, `jal`, `jalr` and `ecall`. The interpreter
+  charges at every control transfer. RISC-V can jump to any instruction, so the loader
+  precomputes, for every instruction, the cost from it to the end of its block. Entry at any point
+  is then charged exactly. (The spike found that a Wasm metering pass would also have to end a
+  block at every call and at `memory.grow`, `memory.copy` and `memory.fill`, contrary to this
+  ADR's earlier text: report §6.3. That matters only if Wasm is ever executed directly.)
+- **Stack.** The stack is ordinary memory addressed by `sp`, with a guard region of 64 KiB below
+  it. An access in the guard stops execution as **stack exhausted**. Any other access outside
+  memory is an out-of-bounds trap, including a frame larger than the guard that skips it. Both
+  are deterministic. There is no hidden engine stack to bound.
+- **Memory is capped hard** (plan D6) and declared by the program. The container's data, bss and
+  stack lengths fix its memory at load, and instantiation charges per KiB. Nothing grows at run
+  time, so no program can make a validator allocate more than the cap.
 - **The schedule** is a versioned table (`GasSchedule::V1`) in code and in the HuxVM spec. Its
   numbers are fixed by calibration during G4. Changing it is a protocol version change. The gas
   limits per transaction and per block are governance parameters in `LedgerParams`, like G3's
-  weight limits. The frozen field `TxWeight.wasm_gas` keeps its name under either engine. The
-  spec defines it as program gas.
+  weight limits. The frozen field `TxWeight.wasm_gas` keeps its name; the spec defines it as
+  program gas.
 
 Option B was rejected for the reason in context §3: its gas would be defined by an engine's
 translator. Option C was rejected for its unmaintained dependency.
@@ -279,9 +292,8 @@ translator. Option C was rejected for its unmaintained dependency.
 - **Creating** a resource under a program requires that program to be live (D8, extended). Every
   live resource stays evaluable.
 - **Consuming** a resource under a program requires a `LogicProof::Program { bytes }`. The program
-  runs once per such input, and must return 1 to accept. Under A1 that is
-  `hux_validate() -> i32`; under A2 it is the container's entry point, returning in `a0`. Any
-  other value is a rejection. A trap, out of gas or stack exhaustion is invalid with a named
+  runs once per such input from the container's entry point. It ends by calling the host's
+  `exit(code)`, and `code = 1` accepts. Any other code is a rejection. A trap, out of gas or stack exhaustion is invalid with a named
   error. `bytes` are the program's arguments. Like every proof they are inside `TxId`, so they
   cannot carry a signature over the body. Signatures stay in `witnesses`, outside `TxId` and
   prunable, and a program checks one through a host function.
@@ -292,8 +304,8 @@ translator. Option C was rejected for its unmaintained dependency.
   randomness, file, network or other import. A program naming anything else is invalid. A
   transaction's validity therefore depends only on itself and the content and liveness of its
   inputs, as under signature logic. That is what makes §1 exact, and G3-T2 (order independence)
-  is unaffected. The host interface is frozen at G4 · S5 in a new HuxVM spec. Its meaning is the
-  same under either engine; only the calling convention differs.
+  is unaffected. The host interface is frozen at G4 · S5 in a new HuxVM spec, which fixes each
+  function's `ecall` id.
 
 Option B was rejected because it re-sends the program, up to 64 KiB, inside every spend's `TxId`,
 and because D8 could no longer know that a program exists when a resource names it. Option C
@@ -310,9 +322,8 @@ resource already holds.
   The codec keeps refusing kind 3 until a later ADR defines it. The reservation only ensures
   nothing else takes the number. **A host namespace is reserved** for verifiers. A post-quantum
   STARK verifier is the first candidate. TEE attestation qualifies only once its signatures are
-  post-quantum. Under A2, `ecall` ids `0x100`–`0x1FF` are reserved; under A1, import names
-  `"hux"."verify_*"`. The reservations are frozen with the host interface at S5. Defining them is
-  post-v1.
+  post-quantum. `ecall` ids `0x100`–`0x1FF` are reserved for it, frozen with the host interface
+  at S5. Defining them is post-v1.
 - **Agent authority is a resource controlled by a predicate.** A delegation is a resource whose
   program bounds what a delegate key may do. Spending caps, allowed labels and required
   co-signers are all expressible in v1, because a program reads the outputs and verifies
@@ -337,24 +348,32 @@ that interface.
   G3 golden vector are unchanged.
 - ➕ Program logic keeps G3's invariants. Every live resource is spendable, and validity is
   independent of order and of the including block.
-- ➕ If A2 wins, programs are RV64IM, the target post-quantum provers already prove, so kind 3 can
-  later carry proofs of the same programs validators run today.
-- ➖ The engine choice waits about 5 days for the spike. That is accepted: the choice is the
-  largest consensus surface in the system, and it is not reversible after programs are deployed.
-- ➖ We own a metering pass (A1) or an interpreter (A2), and a bug in either is a consensus bug.
-  Mitigation: a per-instruction reference implementing the boundary rule literally, as the oracle;
-  conformance suites (A2); plain-versus-metered equivalence (A1); fuzz targets; golden gas.
+- ➕ Programs are RV64IM, the target post-quantum provers already prove, so kind 3 can later carry
+  proofs of the same programs validators run today.
+- ➕ The engine's consensus path is under a thousand lines of our own safe Rust, with no
+  dependency, a constant native stack and a deploy cost linear in the program's size. The node
+  loses about 95,000 lines of engine and validator dependencies that ADR-0008 would have brought.
+- ➖ We own the interpreter, and a bug in it is a consensus bug. Mitigation: a per-instruction
+  reference implementing the boundary rule literally, as the oracle; the official RISC-V
+  conformance suites; fuzz targets; golden gas; differential corpora across architectures.
+- ➖ The ecosystem is smaller than Wasm's. Programs come from languages LLVM targets to RISC-V,
+  Rust first. Debugging tools for our container are ours to write. There is no Wasm delivery
+  format. One can be added later as a front end that compiles to RV64IM, outside consensus.
+- ➖ Rust's RISC-V targets need flags: no C, no A, fat LTO, and our own memory functions. The HuxVM
+  spec gives them, and the loader refuses a build that gets them wrong.
+- ➖ ADR-0008's engine choice is superseded for program logic. On acceptance, ADR-0008 gets a note
+  saying so.
 - ➖ Programs cannot read height or time, so v1 has no time locks and no delegation expiry. That is
-  deliberate (G4-T3). A block context is a later decision.
-- ➖ Toolchains need flags. Rust's `wasm32` target enables reference types and emits custom
-  sections by default. Rust's RISC-V targets may need the C extension or `build-std`. The spike
-  finds which, and the HuxVM spec gives the flags.
+  deliberate (G4-T3), and the owner confirmed it for v1 on 2026-12-17. A block context is a later
+  decision.
 
 ## Links
 
 - [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): spike S0, tasks, decisions D6–D18,
   gate tests
-- [ADR-0008](0008-vm-engine.md) (engine; this ADR settles what it left open, and may replace wasmi),
+- [Spike S0 report](../18-implementation-plan/07a-g4-vm-spike.md): the measurements behind §2;
+  code at tag `spike/g4-s0`
+- [ADR-0008](0008-vm-engine.md) (engine; superseded for program logic by §2, noted on acceptance),
   [ADR-0009](0009-parallel-execution.md) (parallelism; Block-STM not needed for HRM v1, amended on
   acceptance), [ADR-0024](0024-g3-ledger-foundations.md) (signature logic; D8 and D9 of the G3 plan)
 - [HRM spec §3.2](../15-specifications/03-hrm-state-transition.md),

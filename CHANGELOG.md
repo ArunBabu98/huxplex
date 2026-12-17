@@ -14,19 +14,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implementation-plan/07-g4-huxvm-execution.md).
 
 #### Added
-- **ADR-0025** (proposed; the engine is pending spike S0):
+- **ADR-0025** (proposed; the engine was chosen by spike S0 on 2026-12-17):
   - Program logic is in v1, with sequential semantics.
   - Blocks are validated in parallel, exactly: inputs are resolved by commitment, then signatures
     and programs are computed in parallel as a memo of pure functions, then applied in block
     order. No Block-STM or TCHAO is needed for HRM v1.
-  - The engine is chosen by a spike between Wasm on `wasmi =2.0.6` and an RV64IM interpreter we
-    own. Either way, program validity is decided by our own allowlist.
+  - The engine is an RV64IM interpreter we own (A2), chosen by spike S0 over Wasm on
+    `wasmi =2.0.6` (A1). Program validity is decided by our own allowlist, the loader's decoder.
   - Gas and stack depth are defined by us, charged per basic block on entry, not by engine fuel.
   - Programs are deployed as resources, named by their commitment, and run when a resource under
     them is consumed, seeing only the transaction.
   - Verify, don't recompute: no inference in consensus, and `LogicProof` kind 3 and a verifier
     host namespace are reserved for proof-verified logic later.
 - **The G4 plan**: spike S0, decisions D6–D18, tasks S1–S11, gate tests G4-T1 to G4-T5.
+- **Spike S0's report** ([`07a-g4-vm-spike.md`](docs/18-implementation-plan/07a-g4-vm-spike.md)):
+  both candidates passed the must-haves (no fuzz crash in 1 h per target; identical digests on
+  `aarch64` and `x86_64`; worst time per gas within 10× of the median). A2 scored 4.70 of 5 and
+  A1 2.80, mostly on security: 867 lines and no `unsafe` against ~95,700 and 504. The code is on
+  `g4/spike-vm` at tag `spike/g4-s0`.
+
+#### Changed
+- **ADR-0025 §2 names the engine, A2**, and §3 is corrected. Under A2 a stack overflow into the
+  guard is *stack exhausted*, and memory is declared by the program, not grown. The plan's A1
+  halves of D6, D9 and D14–D16 are struck, and D15's reference must be independent of the fast
+  path.
 
 ### G3 — HRM state and the single-node ledger, closed in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; plan decisions D5–D13 accepted by the

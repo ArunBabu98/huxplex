@@ -307,8 +307,8 @@ works.
 > on foundations proposed in [ADR-0025](adr/0025-g4-huxvm-foundations.md). The proposal changes
 > this section in three ways once it is accepted.
 >
-> - **The engine.** It is chosen by a spike (S0) between Wasm on wasmi and an RV64IM interpreter
->   we own.
+> - **The engine.** It is an RV64IM interpreter we own, chosen by spike S0 over Wasm on wasmi
+>   ([report](18-implementation-plan/07a-g4-vm-spike.md); the owner chose it 2026-12-17).
 > - **The split.** It is replaced. HRM transactions declare their inputs, and programs see only
 >   their own transaction, so blocks can be validated in parallel with sequential semantics and
 >   no scheduler. **G4-T4 and G4-T5 return to G4** in that form, and TCHAO is not needed for v1.
