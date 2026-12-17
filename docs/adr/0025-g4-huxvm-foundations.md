@@ -453,6 +453,11 @@ M4, `aarch64`). It runs on the CI matrix at S10, and an architecture whose measu
 V1's raises them before the gate closes. Nothing is deployed until then, so no gas figure
 changes for anyone. No decision moves.
 
+The owner accepted this amendment on 2026-12-17, with the host interface's other S5 choices
+(the plan's S5 row): `verify_witness` returns 0 rather than trapping on a key or witness it cannot
+use; the numbering of function ids, objects and fields; one item and one field for the arguments
+and the transaction id; and `ephemeral` and `suite` left out of a resource's readable fields.
+
 ## Links
 
 - [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): spike S0, tasks, decisions D6–D18,
