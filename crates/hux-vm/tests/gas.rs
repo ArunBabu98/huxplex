@@ -26,17 +26,19 @@ use hux_vm::{
 
 const V1: GasSchedule = GasSchedule::V1;
 
-/// Runs `bytes` with `gas` on the reference and on the interpreter, asserts that they agree,
-/// gas included, and returns the outcome. So every case in this file is also a differential
+/// Runs `bytes` with `gas` on the reference and on the interpreter, against the fixture's view
+/// of input 0, asserts that they agree, gas and verified witnesses included, and returns the
+/// outcome. So every case in this file is also a differential
 /// test of the interpreter (G4 · S4).
 fn run(bytes: &[u8], gas: u64) -> Outcome {
-    let oracle = reference::run(bytes, gas, &V1);
+    let view = common::tx::view(0);
+    let oracle = reference::run(bytes, view, gas, &V1);
     let fast = Interpreter::new(V1)
         .load(bytes)
         .expect("a valid program")
-        .run(gas);
+        .run(view, gas);
     assert_eq!(fast, oracle, "the interpreter disagrees at budget {gas}");
-    oracle
+    oracle.outcome
 }
 
 /// What instantiating `bytes` costs under V1.
@@ -112,8 +114,10 @@ fn a_block_is_charged_whole_on_entry() {
 #[test]
 fn every_block_entry_is_a_boundary_in_a_loop() {
     // li t0, N | loop: addi t0, t0, -1; bne t0, zero, loop | li a0, 1; li a7, 0; ecall
-    // Blocks: [li, addi, bne] = 3 once; [addi, bne] = 2, N − 1 times; [li, li, ecall] = 3.
+    // Blocks: [li, addi, bne] = 2 + control once; [addi, bne] = 1 + control, N − 1 times;
+    // [li, li, ecall] = 3.
     const N: u64 = 40;
+    let (first, again) = (2 + V1.control, 1 + V1.control);
     let mut a = Asm::new();
     a.li(T0, N as i64)
         .label("loop")
@@ -123,9 +127,9 @@ fn every_block_entry_is_a_boundary_in_a_loop() {
         .li(A7, host::EXIT)
         .ecall();
     let bytes = a.build();
-    let gas = instantiation(&bytes) + 3 + 2 * (N - 1) + 3 + EXIT_COST;
+    let gas = instantiation(&bytes) + first + again * (N - 1) + 3 + EXIT_COST;
     // Every budget below the total is out of gas, wherever in the loop it runs out.
-    let window = 3 + 2 * (N - 1) + 3 + EXIT_COST;
+    let window = first + again * (N - 1) + 3 + EXIT_COST;
     for budget in gas - window..gas {
         assert_eq!(run(&bytes, budget), Outcome::OutOfGas, "budget {budget}");
     }
@@ -452,8 +456,8 @@ fn the_corpus_ends_as_designed() {
         run(&common::deep_recursion(), budget),
         Outcome::StackExhausted
     );
-    // The memory-abuse loop fills its 512 KiB of bss, 4 gas per double-word (sd 2, addi 1,
-    // j 1), so about 262,000 gas, then writes past it: out of bounds if the gas lasts.
+    // The memory-abuse loop fills its 512 KiB of bss, 6 gas per double-word (sd 2, addi 1,
+    // j 3), so about 393,000 gas, then writes past it: out of bounds if the gas lasts.
     assert!(matches!(
         run(&common::memory_abuse(), budget),
         Outcome::Trapped {
@@ -461,16 +465,15 @@ fn the_corpus_ends_as_designed() {
         }
     ));
     assert_eq!(run(&common::memory_abuse(), 200_000), Outcome::OutOfGas);
-    // The hash lock and the host loop need the host functions S5 adds: until then their first
-    // call is to an unknown function.
-    for program in [common::hash_lock(), common::host_loop()] {
-        assert!(matches!(
-            run(&program, budget),
-            Outcome::Trapped {
-                trap: Trap::UnknownHostFunction { .. }
-            }
-        ));
-    }
+    // The hash lock, run as input 0 of the fixture transaction, whose arguments are the
+    // preimage of the hash input 0 carries: it accepts. (Its reject path is in tests/host.rs.)
+    assert!(matches!(
+        run(&common::hash_lock(), budget),
+        Outcome::Accepted { .. }
+    ));
+    // The host loop calls `len` forever; each call is charged before it runs, so the budget
+    // stops it.
+    assert_eq!(run(&common::host_loop(), budget), Outcome::OutOfGas);
 }
 
 // ── the loader's costs against the reference's walk ─────────────────────────────────────────

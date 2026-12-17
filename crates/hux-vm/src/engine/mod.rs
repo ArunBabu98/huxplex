@@ -12,17 +12,20 @@
 //! saves time and changes nothing, because instantiation is charged on every run whether or not
 //! the program was cached (D13).
 //!
-//! The interpreter must produce the same [`Outcome`] as [`crate::reference`], gas included, on
-//! every program (D15). `tests/engine.rs` checks that over a random corpus, the hand-written
-//! corpus and the conformance vectors.
+//! The interpreter must produce the same [`Execution`] as [`crate::reference`] on every program
+//! and view: the same outcome, gas included, and the same verified witnesses (D15).
+//! `tests/engine.rs` checks that over a random corpus, the hand-written corpus and the
+//! conformance vectors, and `tests/host.rs` on every host call. Host calls go to
+//! [`crate::host`], one implementation that both engines share.
 
 mod exec;
 mod memory;
 
+use crate::host::TxView;
 use crate::meter;
 use crate::schedule::GasSchedule;
 use crate::validate::{Program, Refusal, validate_program};
-use crate::vm::{Outcome, Vm};
+use crate::vm::{Execution, Vm};
 
 /// A valid program, ready to run: decoded, with every block-suffix cost and its instantiation
 /// charge computed once, under one gas schedule.
@@ -61,12 +64,13 @@ impl Loaded {
         self.instantiation
     }
 
-    /// Runs the program with `gas` to spend, in fresh memory, and returns how it ended.
+    /// Runs the program against `view` with `gas` to spend, in fresh memory, and returns how it
+    /// ended and which witnesses it verified.
     ///
     /// It never panics and never recurses: the work is bounded by `gas`, and the native stack
     /// by a constant (see the loop's documentation in `engine/exec.rs`).
-    pub fn run(&self, gas: u64) -> Outcome {
-        exec::run(self, gas)
+    pub fn run(&self, view: &TxView<'_>, gas: u64) -> Execution {
+        exec::run(self, view, gas)
     }
 }
 
@@ -94,7 +98,7 @@ impl Interpreter {
 }
 
 impl Vm for Interpreter {
-    fn run(&self, program: &[u8], gas: u64) -> Result<Outcome, Refusal> {
-        Ok(self.load(program)?.run(gas))
+    fn run(&self, program: &[u8], view: &TxView<'_>, gas: u64) -> Result<Execution, Refusal> {
+        Ok(self.load(program)?.run(view, gas))
     }
 }

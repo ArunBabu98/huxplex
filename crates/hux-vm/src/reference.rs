@@ -31,13 +31,15 @@
 //!
 //! # Host calls
 //!
-//! Only `exit` exists until G4 · S5 ([`crate::host`]); any other id traps.
+//! The host functions ([`crate::host`]) are one implementation, shared with the interpreter: the
+//! reference reaches them through its own memory. They are tested directly (`tests/host.rs`).
 
 use crate::container;
 use crate::host;
+use crate::host::{GuestMemory, Host, HostStop, MemoryFault, TxView};
 use crate::profile::{CODE_BASE, DATA_BASE, STACK_GUARD, STACK_TOP};
 use crate::schedule::{CostClass, GasSchedule};
-use crate::vm::{Outcome, Trap, Vm};
+use crate::vm::{Execution, Outcome, Trap, Vm};
 
 // Major opcodes: the ISA manual's table 24.1 ("RISC-V base opcode map"), bits 6:0.
 const OPCODE_LOAD: u32 = 0b000_0011;
@@ -131,6 +133,7 @@ fn cost_class(word: u32) -> CostClass {
         // remainder (ISA manual chapter 7).
         OPCODE_OP | OPCODE_OP_32 if f.funct7 == 1 && f.funct3 < 4 => CostClass::Multiply,
         OPCODE_OP | OPCODE_OP_32 if f.funct7 == 1 => CostClass::Divide,
+        OPCODE_BRANCH | OPCODE_JAL | OPCODE_JALR => CostClass::Control,
         _ => CostClass::Base,
     }
 }
@@ -159,19 +162,91 @@ enum Flow {
     Jump(u64),
 }
 
+/// The word at `pc` in `code`, if `pc` is an instruction there.
+fn fetch(code: &[u8], pc: u64) -> Option<u32> {
+    let offset = pc.checked_sub(CODE_BASE)?;
+    if offset % 4 != 0 || offset >= code.len() as u64 {
+        return None;
+    }
+    let at = offset as usize;
+    let b = &code[at..at + 4];
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The charge for entering a block at `pc` in `code`: the prices of the instructions from `pc`
+/// up to and including the first that ends a block, or to the end of the code.
+fn walk_block(code: &[u8], schedule: &GasSchedule, mut pc: u64) -> u64 {
+    let mut sum = 0u64;
+    while let Some(word) = fetch(code, pc) {
+        sum = sum.saturating_add(schedule.cost(cost_class(word)));
+        if ends_block(word) {
+            break;
+        }
+        pc += 4;
+    }
+    sum
+}
+
+/// The program's memory: data then bss from `DATA_BASE`, and the stack ending at `STACK_TOP`.
+struct RefMemory {
+    data: Vec<u8>,
+    stack: Vec<u8>,
+}
+
+impl RefMemory {
+    /// Where `len` bytes at `addr` live: `true` for the stack, `false` for the data, and the
+    /// index of the first byte. An access must lie wholly in one region. If it does not, and
+    /// its lowest byte is in the guard below the stack, the stack is exhausted; anything else
+    /// is out of bounds.
+    fn place(&self, addr: u64, len: u64) -> Result<(bool, usize), MemoryFault> {
+        let stack_base = STACK_TOP - self.stack.len() as u64;
+        let data_end = DATA_BASE + self.data.len() as u64;
+        // An access that wraps past 2^64 is in no region.
+        if let Some(end) = addr.checked_add(len) {
+            if addr >= DATA_BASE && end <= data_end {
+                return Ok((false, (addr - DATA_BASE) as usize));
+            }
+            if addr >= stack_base && end <= STACK_TOP {
+                return Ok((true, (addr - stack_base) as usize));
+            }
+        }
+        if addr >= stack_base - STACK_GUARD && addr < stack_base {
+            return Err(MemoryFault::StackExhausted);
+        }
+        Err(MemoryFault::OutOfBounds)
+    }
+}
+
+impl GuestMemory for RefMemory {
+    fn bytes(&self, addr: u64, len: u64) -> Result<&[u8], MemoryFault> {
+        let (in_stack, at) = self.place(addr, len)?;
+        let region = if in_stack { &self.stack } else { &self.data };
+        Ok(&region[at..at + len as usize])
+    }
+
+    fn bytes_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], MemoryFault> {
+        let (in_stack, at) = self.place(addr, len)?;
+        let region = if in_stack {
+            &mut self.stack
+        } else {
+            &mut self.data
+        };
+        Ok(&mut region[at..at + len as usize])
+    }
+}
+
 /// The machine state.
 struct Machine<'a> {
     /// The code, as raw little-endian words. Never readable as data.
     code: &'a [u8],
     regs: [u64; 32],
     pc: u64,
-    /// Data then bss, from DATA_BASE.
-    data: Vec<u8>,
-    /// The stack, ending at STACK_TOP.
-    stack: Vec<u8>,
+    memory: RefMemory,
     gas_left: u64,
     gas_used: u64,
     schedule: &'a GasSchedule,
+    /// The host functions, shared with the interpreter (see `crate::host`).
+    host: Host<'a>,
 }
 
 impl Machine<'_> {
@@ -198,65 +273,47 @@ impl Machine<'_> {
 
     /// The word at `pc`, if `pc` is an instruction in the code.
     fn fetch(&self, pc: u64) -> Option<u32> {
-        let offset = pc.checked_sub(CODE_BASE)?;
-        if offset % 4 != 0 || offset >= self.code.len() as u64 {
-            return None;
-        }
-        let at = offset as usize;
-        let b = &self.code[at..at + 4];
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        fetch(self.code, pc)
     }
 
-    /// The charge for entering a block at `pc`: the prices of the instructions from `pc` up to
-    /// and including the first that ends a block, or to the end of the code.
-    fn block_charge(&self, mut pc: u64) -> u64 {
-        let mut sum = 0u64;
-        while let Some(word) = self.fetch(pc) {
-            sum = sum.saturating_add(self.schedule.cost(cost_class(word)));
-            if ends_block(word) {
-                break;
-            }
-            pc += 4;
-        }
-        sum
+    /// The charge for entering a block at `pc`.
+    fn block_charge(&self, pc: u64) -> u64 {
+        walk_block(self.code, self.schedule, pc)
     }
 
-    /// Where `len` bytes at `addr` live: the vector and the index of the first byte. An access
-    /// must lie wholly in one region. If it does not, and its lowest byte is in the guard below
-    /// the stack, the stack is exhausted; anything else is out of bounds.
-    fn locate(&mut self, addr: u64, len: u64) -> Result<(&mut Vec<u8>, usize), Stop> {
-        let stack_base = STACK_TOP - self.stack.len() as u64;
-        let data_end = DATA_BASE + self.data.len() as u64;
-        // An access that wraps past 2^64 is in no region.
-        if let Some(end) = addr.checked_add(len) {
-            if addr >= DATA_BASE && end <= data_end {
-                return Ok((&mut self.data, (addr - DATA_BASE) as usize));
-            }
-            if addr >= stack_base && end <= STACK_TOP {
-                return Ok((&mut self.stack, (addr - stack_base) as usize));
-            }
+    /// A memory fault at the current instruction, as a stop.
+    fn fault(&self, fault: MemoryFault, addr: u64) -> Stop {
+        match fault {
+            MemoryFault::StackExhausted => Stop::StackExhausted,
+            MemoryFault::OutOfBounds => Stop::Trap(Trap::OutOfBounds { pc: self.pc, addr }),
         }
-        if addr >= stack_base - STACK_GUARD && addr < stack_base {
-            return Err(Stop::StackExhausted);
-        }
-        Err(Stop::Trap(Trap::OutOfBounds { pc: self.pc, addr }))
     }
 
     /// Reads `len` bytes at `addr` as a little-endian number, zero-extended.
     fn load(&mut self, addr: u64, len: u64) -> Result<u64, Stop> {
-        let (bytes, at) = self.locate(addr, len)?;
+        let bytes = match self.memory.bytes(addr, len) {
+            Ok(bytes) => bytes,
+            Err(fault) => return Err(self.fault(fault, addr)),
+        };
         let mut value = 0u64;
         for k in (0..len as usize).rev() {
-            value = (value << 8) | u64::from(bytes[at + k]);
+            value = (value << 8) | u64::from(bytes[k]);
         }
         Ok(value)
     }
 
     /// Writes the low `len` bytes of `value` at `addr`, little-endian.
     fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Stop> {
-        let (bytes, at) = self.locate(addr, len)?;
-        for k in 0..len as usize {
-            bytes[at + k] = (value >> (8 * k)) as u8;
+        let pc = self.pc;
+        let bytes = match self.memory.bytes_mut(addr, len) {
+            Ok(bytes) => bytes,
+            Err(MemoryFault::StackExhausted) => return Err(Stop::StackExhausted),
+            Err(MemoryFault::OutOfBounds) => {
+                return Err(Stop::Trap(Trap::OutOfBounds { pc, addr }));
+            }
+        };
+        for (k, byte) in bytes.iter_mut().enumerate() {
+            *byte = (value >> (8 * k)) as u8;
         }
         Ok(())
     }
@@ -474,15 +531,22 @@ impl Machine<'_> {
         Ok(Flow::Next)
     }
 
-    /// A host call: the function id is in a7.
+    /// A host call: the shared host functions, charged from the same budget.
     fn ecall(&mut self) -> Result<Flow, Stop> {
-        let id = self.reg(usize::from(host::ID_REGISTER));
-        match id {
-            host::EXIT => {
-                self.charge(self.schedule.host_call(0))?;
-                Err(Stop::Exit(self.reg(usize::from(host::ARG0_REGISTER))))
-            }
-            _ => Err(Stop::Trap(Trap::UnknownHostFunction { pc: self.pc, id })),
+        let before = self.gas_left;
+        let result = self.host.call(
+            &mut self.regs,
+            &mut self.memory,
+            self.pc,
+            &mut self.gas_left,
+        );
+        self.gas_used += before - self.gas_left;
+        match result {
+            Ok(()) => Ok(Flow::Next),
+            Err(HostStop::Exit(code)) => Err(Stop::Exit(code)),
+            Err(HostStop::Trap(trap)) => Err(Stop::Trap(trap)),
+            Err(HostStop::OutOfGas) => Err(Stop::OutOfGas),
+            Err(HostStop::StackExhausted) => Err(Stop::StackExhausted),
         }
     }
 }
@@ -528,8 +592,9 @@ fn unknown(word: u32) -> ! {
     panic!("validate_program accepted {word:#010x}, which the reference does not decode")
 }
 
-/// Runs the valid program `bytes` with `gas` to spend, priced by `schedule`, and returns how it
-/// ended. The oracle the interpreter must match (see the [module documentation](self)).
+/// Runs the valid program `bytes` against `view` with `gas` to spend, priced by `schedule`, and
+/// returns how it ended and which witnesses it verified. The oracle the interpreter must match
+/// (see the [module documentation](self)).
 ///
 /// The instantiation charge comes first; if it exceeds `gas`, the run is out of gas before the
 /// first instruction.
@@ -539,7 +604,7 @@ fn unknown(word: u32) -> ! {
 /// If [`crate::validate_program`] refuses `bytes`: the reference runs only valid programs, as
 /// the interpreter does. Also if the reference cannot decode a word the validator accepted,
 /// which is a bug in one of them.
-pub fn run(bytes: &[u8], gas: u64, schedule: &GasSchedule) -> Outcome {
+pub fn run(bytes: &[u8], view: &TxView<'_>, gas: u64, schedule: &GasSchedule) -> Execution {
     if let Err(refusal) = crate::validate_program(bytes) {
         panic!("the reference runs valid programs only: {refusal}");
     }
@@ -550,11 +615,14 @@ pub fn run(bytes: &[u8], gas: u64, schedule: &GasSchedule) -> Outcome {
         code: c.code,
         regs: [0; 32],
         pc: CODE_BASE + u64::from(c.entry),
-        data,
-        stack: vec![0; c.stack_len as usize],
+        memory: RefMemory {
+            data,
+            stack: vec![0; c.stack_len as usize],
+        },
         gas_left: gas,
         gas_used: 0,
         schedule,
+        host: Host::new(view, schedule),
     };
     machine.regs[SP] = STACK_TOP;
 
@@ -562,7 +630,7 @@ pub fn run(bytes: &[u8], gas: u64, schedule: &GasSchedule) -> Outcome {
         Ok(()) => machine.run(),
         Err(stop) => stop,
     };
-    match stop {
+    let outcome = match stop {
         Stop::Exit(host::EXIT_ACCEPT) => Outcome::Accepted {
             gas: machine.gas_used,
         },
@@ -573,6 +641,10 @@ pub fn run(bytes: &[u8], gas: u64, schedule: &GasSchedule) -> Outcome {
         Stop::Trap(trap) => Outcome::Trapped { trap },
         Stop::OutOfGas => Outcome::OutOfGas,
         Stop::StackExhausted => Outcome::StackExhausted,
+    };
+    Execution {
+        outcome,
+        verified_witnesses: machine.host.into_verified(),
     }
 }
 
@@ -590,9 +662,14 @@ impl Reference {
 }
 
 impl Vm for Reference {
-    fn run(&self, program: &[u8], gas: u64) -> Result<Outcome, crate::Refusal> {
+    fn run(
+        &self,
+        program: &[u8],
+        view: &TxView<'_>,
+        gas: u64,
+    ) -> Result<Execution, crate::Refusal> {
         crate::validate_program(program)?;
-        Ok(run(program, gas, &self.schedule))
+        Ok(run(program, view, gas, &self.schedule))
     }
 }
 
@@ -608,17 +685,7 @@ pub fn block_charge(bytes: &[u8], index: usize, schedule: &GasSchedule) -> u64 {
         index < c.code.len() / 4,
         "instruction {index} is not in the code"
     );
-    let machine = Machine {
-        code: c.code,
-        regs: [0; 32],
-        pc: CODE_BASE,
-        data: Vec::new(),
-        stack: Vec::new(),
-        gas_left: 0,
-        gas_used: 0,
-        schedule,
-    };
-    machine.block_charge(CODE_BASE + 4 * index as u64)
+    walk_block(c.code, schedule, CODE_BASE + 4 * index as u64)
 }
 
 #[cfg(test)]

@@ -1497,6 +1497,7 @@ name = "hux-vm"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "hux-crypto",
  "hux-types",
  "thiserror 2.0.20",
 ]

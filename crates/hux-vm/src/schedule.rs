@@ -10,15 +10,44 @@
 //! where an instruction's cost depends only on its [`CostClass`]. The charge is taken per basic
 //! block, on entry, under the boundary rule ([`crate::meter`]); this module says only how much.
 //!
-//! # V1 is provisional
+//! # V1, calibrated
 //!
-//! [`GasSchedule::V1`] has the shape D7 fixes, with **provisional numbers**: 1 per instruction,
-//! 2 for a load, store or multiply, 4 for a divide or remainder. G4 · S5 replaces them with
-//! numbers calibrated against measured time on the reference machine, ML-DSA-44 verification
-//! included, and only then is V1 frozen. Until then, no gas figure is a protocol value.
+//! [`GasSchedule::V1`]'s numbers come from G4 · S5's calibration (`tests/calibrate.rs`; the
+//! report is in the G4 plan). One gas is the time of one base instruction in straight-line code
+//! in the interpreter, the **anchor**: 1.53–1.62 ns on the reference machine (Apple M4,
+//! `aarch64`). Every other price is its operation's measured time in anchors, over four runs,
+//! rounded **up**, so that no operation is cheaper per nanosecond than straight-line code:
 //!
-//! Once frozen, a schedule never changes: a different price is a new schedule and a protocol
-//! version change, because a program's gas is signed into its transaction (plan D8).
+//! | price | V1 | measured, in anchors | |
+//! |---|---:|---:|---|
+//! | base instruction | 1 | 1 | the anchor |
+//! | branch, `jal`, `jalr` | 3 | 1.5–3.0 | each enters a block, and the entry is the cost |
+//! | load or store | 2 | 1.0 | D7's starting price kept as a floor |
+//! | multiply | 2 | 1.2–1.3 | 〃 |
+//! | divide or remainder | 4 | 1.0 | 〃: hardware dividers elsewhere are far slower |
+//! | host call, fixed | 8 | 2.9–5.7 | |
+//! | per chunk copied | 1 | 0.27–0.29 | |
+//! | `hash`, fixed beyond the call | 70 | 64–67 | a digest's finalisation |
+//! | per chunk hashed | 16 | 15.1–16.0 | BLAKE3 |
+//! | `verify_witness`, fixed | 16,000 | 15,160–15,920 | one ML-DSA-44 verification |
+//! | per chunk of signed body | 30 | 28.0–29.4 | encoding and hashing the body |
+//! | instantiation, fixed | 70 | 60–66 | |
+//! | per deployed byte | 1 | 0.47–0.49 | validating and decoding it |
+//! | per KiB of memory | 8 | 4.8–5.8 | zeroing it, and first-touch page faults |
+//!
+//! Under V1, every measured workload costs at most the anchor per gas: the worst is
+//! straight-line code itself, then a chain of one-instruction blocks, `hash` and
+//! `verify_witness`, all within 1% of it; the median is 0.9 ns per gas.
+//!
+//! The instruction classes keep D7's starting prices although they measured no slower than a
+//! base instruction here: the interpreter's dispatch dominates on this machine, a lower price
+//! is only ever set on evidence from every architecture the chain runs on, and an overcharge
+//! costs a program some gas where an undercharge costs every validator time.
+//!
+//! **V1 is frozen when G4 closes**, after the calibration has run on the CI matrix (S10): an
+//! architecture whose measured prices exceed these raises them first. Once frozen, a schedule
+//! never changes: a different price is a new schedule and a protocol version change, because a
+//! program's gas is signed into its transaction (plan D8).
 
 use crate::profile::MAX_MEMORY;
 
@@ -29,9 +58,14 @@ use crate::profile::MAX_MEMORY;
 /// instruction's cost is known before it runs and a block's cost is known at load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CostClass {
-    /// Integer arithmetic, logic, shifts and comparisons; `lui`, `auipc`; every branch and jump;
-    /// and `ecall` itself (the host function it calls is charged on top: [`GasSchedule::host_call`]).
+    /// Integer arithmetic, logic, shifts and comparisons; `lui`, `auipc`; and `ecall` itself
+    /// (the host function it calls is charged on top: [`GasSchedule::host_call`], whose fixed
+    /// cost covers entering the block after a call that returns).
     Base,
+    /// A control transfer: every branch, taken or not, `jal` and `jalr`. Each ends its block, so
+    /// the next instruction is a block entry, which costs the interpreter as much as two or
+    /// three base instructions (G4 · S5's calibration).
+    Control,
     /// A load or a store, of any width.
     Memory,
     /// `mul`, `mulh`, `mulhsu`, `mulhu`, `mulw`.
@@ -42,12 +76,24 @@ pub enum CostClass {
 
 impl CostClass {
     /// Every class, in a fixed order.
-    pub const ALL: [CostClass; 4] = [
+    pub const ALL: [CostClass; 5] = [
         CostClass::Base,
+        CostClass::Control,
         CostClass::Memory,
         CostClass::Multiply,
         CostClass::Divide,
     ];
+}
+
+/// The unit host calls charge bytes in: a call that touches `n` bytes pays for
+/// `ceil(n / CHUNK)` chunks. Copying or hashing one byte takes far less time than one gas
+/// unit, so a per-byte integer price would overcharge by an order of magnitude; a chunk is
+/// small enough that rounding up costs a caller at most one chunk's price.
+pub const CHUNK: u64 = 32;
+
+/// The number of [`CHUNK`]s `bytes` bytes occupy, rounding up.
+pub const fn chunks(bytes: u64) -> u64 {
+    bytes.div_ceil(CHUNK)
 }
 
 /// A gas schedule: the price of every chargeable thing. Pure data; see [`GasSchedule::V1`].
@@ -55,44 +101,61 @@ impl CostClass {
 pub struct GasSchedule {
     /// The cost of a [`CostClass::Base`] instruction.
     pub base: u64,
+    /// The cost of a [`CostClass::Control`] instruction.
+    pub control: u64,
     /// The cost of a [`CostClass::Memory`] instruction.
     pub memory: u64,
     /// The cost of a [`CostClass::Multiply`] instruction.
     pub multiply: u64,
     /// The cost of a [`CostClass::Divide`] instruction.
     pub divide: u64,
-    /// Every host call's fixed cost, on top of its `ecall`. Per-function costs come with the
-    /// host interface (S5).
+    /// Every host call's fixed cost, on top of its `ecall` instruction.
     pub host_base: u64,
-    /// A host call's cost per byte it reads, writes or hashes.
-    pub host_per_byte: u64,
+    /// Per [`CHUNK`] a host call copies: `read`'s bytes, and `verify_witness`'s key.
+    pub copy_per_chunk: u64,
+    /// `hash`'s fixed cost: finalising a digest, which costs as much as hashing a few chunks
+    /// whatever the input's length.
+    pub hash_base: u64,
+    /// Per [`CHUNK`] `hash` hashes.
+    pub hash_per_chunk: u64,
+    /// `verify_witness`'s fixed cost: one ML-DSA verification.
+    pub verify_base: u64,
+    /// `verify_witness`'s cost per [`CHUNK`] of the signed body, which every verification
+    /// encodes and hashes.
+    pub verify_per_chunk: u64,
     /// Instantiation's fixed cost: starting a program at all.
     pub instantiate_base: u64,
-    /// Instantiation's cost per byte of the deployed container: what it costs to load it.
+    /// Instantiation's cost per byte of the deployed container: validating and loading it.
     pub instantiate_per_byte: u64,
-    /// Instantiation's cost per KiB of declared memory, rounded up: what it costs to zero it.
+    /// Instantiation's cost per KiB of declared memory, rounded up: allocating and zeroing it.
     pub instantiate_per_kib: u64,
 }
 
 impl GasSchedule {
-    /// The V1 schedule, with the shape D7 fixes and **provisional** numbers (see the
+    /// The V1 schedule: D7's shape, with the prices G4 · S5 calibrated (see the
     /// [module documentation](self)).
     pub const V1: GasSchedule = GasSchedule {
         base: 1,
+        control: 3,
         memory: 2,
         multiply: 2,
         divide: 4,
-        host_base: 20,
-        host_per_byte: 1,
-        instantiate_base: 1_000,
+        host_base: 8,
+        copy_per_chunk: 1,
+        hash_base: 70,
+        hash_per_chunk: 16,
+        verify_base: 16_000,
+        verify_per_chunk: 30,
+        instantiate_base: 70,
         instantiate_per_byte: 1,
-        instantiate_per_kib: 4,
+        instantiate_per_kib: 8,
     };
 
     /// The cost of one instruction of class `class`.
     pub const fn cost(&self, class: CostClass) -> u64 {
         match class {
             CostClass::Base => self.base,
+            CostClass::Control => self.control,
             CostClass::Memory => self.memory,
             CostClass::Multiply => self.multiply,
             CostClass::Divide => self.divide,
@@ -112,11 +175,33 @@ impl GasSchedule {
             .saturating_add(self.instantiate_per_kib.saturating_mul(kib))
     }
 
-    /// The cost of a host call that touches `bytes` bytes, on top of its `ecall`. Saturates, so
-    /// a hostile length cannot wrap a charge into a small one.
-    pub const fn host_call(&self, bytes: u64) -> u64 {
+    /// The cost of a host call that touches no bytes: `exit`, `input_index`, `count`, `len`.
+    pub const fn host_call(&self) -> u64 {
         self.host_base
-            .saturating_add(self.host_per_byte.saturating_mul(bytes))
+    }
+
+    /// The cost of `read`ing `len` bytes. Every byte-proportional charge saturates, so a
+    /// hostile length cannot wrap a charge into a small one: it is charged in full, and runs
+    /// out of gas.
+    pub const fn read_call(&self, len: u64) -> u64 {
+        self.host_base
+            .saturating_add(self.copy_per_chunk.saturating_mul(chunks(len)))
+    }
+
+    /// The cost of `hash`ing `len` bytes.
+    pub const fn hash_call(&self, len: u64) -> u64 {
+        self.host_base
+            .saturating_add(self.hash_base)
+            .saturating_add(self.hash_per_chunk.saturating_mul(chunks(len)))
+    }
+
+    /// The cost of `verify_witness` with a key of `key_len` bytes, in a transaction whose signed
+    /// body is `body_len` bytes.
+    pub const fn verify_call(&self, key_len: u64, body_len: u64) -> u64 {
+        self.host_base
+            .saturating_add(self.verify_base)
+            .saturating_add(self.copy_per_chunk.saturating_mul(chunks(key_len)))
+            .saturating_add(self.verify_per_chunk.saturating_mul(chunks(body_len)))
     }
 }
 
@@ -135,6 +220,7 @@ mod tests {
     fn v1_has_the_shape_d7_fixes() {
         let v1 = GasSchedule::V1;
         assert_eq!(v1.cost(CostClass::Base), 1);
+        assert_eq!(v1.cost(CostClass::Control), 3);
         assert_eq!(v1.cost(CostClass::Memory), 2);
         assert_eq!(v1.cost(CostClass::Multiply), 2);
         assert_eq!(v1.cost(CostClass::Divide), 4);
@@ -148,19 +234,48 @@ mod tests {
     #[test]
     fn instantiation_charges_per_byte_and_per_started_kib() {
         let v1 = GasSchedule::V1;
-        assert_eq!(v1.instantiate(0, 0), 1_000);
-        assert_eq!(v1.instantiate(100, 0), 1_100);
-        assert_eq!(v1.instantiate(0, 1), 1_004, "a started KiB is a whole KiB");
-        assert_eq!(v1.instantiate(0, 1024), 1_004);
-        assert_eq!(v1.instantiate(0, 1025), 1_008);
-        assert_eq!(v1.instantiate(28, MAX_MEMORY), 1_000 + 28 + 4 * 1024);
+        assert_eq!(v1.instantiate(0, 0), 70);
+        assert_eq!(v1.instantiate(100, 0), 170);
+        assert_eq!(v1.instantiate(0, 1), 78, "a started KiB is a whole KiB");
+        assert_eq!(v1.instantiate(0, 1024), 78);
+        assert_eq!(v1.instantiate(0, 1025), 86);
+        assert_eq!(v1.instantiate(28, MAX_MEMORY), 70 + 28 + 8 * 1024);
     }
 
     #[test]
-    fn host_calls_saturate_instead_of_wrapping() {
+    fn host_calls_charge_by_started_chunk_and_saturate() {
         let v1 = GasSchedule::V1;
-        assert_eq!(v1.host_call(0), 20);
-        assert_eq!(v1.host_call(32), 52);
-        assert_eq!(v1.host_call(u64::MAX), u64::MAX);
+        assert_eq!(chunks(0), 0);
+        assert_eq!(chunks(1), 1);
+        assert_eq!(chunks(CHUNK), 1);
+        assert_eq!(chunks(CHUNK + 1), 2);
+        assert_eq!(v1.read_call(0), v1.host_base);
+        assert_eq!(v1.read_call(33), v1.host_base + 2 * v1.copy_per_chunk);
+        assert_eq!(
+            v1.hash_call(64),
+            v1.host_base + v1.hash_base + 2 * v1.hash_per_chunk
+        );
+        assert_eq!(
+            v1.verify_call(32, 65),
+            v1.host_base + v1.verify_base + v1.copy_per_chunk + 3 * v1.verify_per_chunk
+        );
+        // A hostile length is charged in full, never wrapped into a small charge: at V1's
+        // prices it is about 2^59 gas, far past any budget …
+        assert_eq!(
+            v1.read_call(u64::MAX),
+            v1.host_base + chunks(u64::MAX) * v1.copy_per_chunk
+        );
+        assert!(v1.hash_call(u64::MAX) > u64::MAX / CHUNK);
+        // … and with prices large enough to overflow, every charge saturates.
+        let dear = GasSchedule {
+            copy_per_chunk: u64::MAX / 2,
+            hash_per_chunk: u64::MAX / 2,
+            verify_per_chunk: u64::MAX / 2,
+            ..v1
+        };
+        assert_eq!(dear.read_call(u64::MAX), u64::MAX);
+        assert_eq!(dear.hash_call(u64::MAX), u64::MAX);
+        assert_eq!(dear.verify_call(u64::MAX, 0), u64::MAX);
+        assert_eq!(dear.verify_call(0, u64::MAX), u64::MAX);
     }
 }

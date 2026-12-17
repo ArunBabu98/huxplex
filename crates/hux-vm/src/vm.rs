@@ -11,22 +11,34 @@
 
 use std::fmt;
 
+use crate::host::TxView;
 use crate::validate::Refusal;
 
-/// A HuxVM implementation: something that runs a deployed program with a gas budget.
+/// A HuxVM implementation: something that runs a deployed program, for one input of one
+/// transaction, with a gas budget.
 ///
 /// Two implement it: the interpreter ([`crate::engine::Interpreter`]), which nodes run, and the
 /// reference ([`crate::reference::Reference`]), the oracle the interpreter is held to. Generic
 /// code (the differential tests, and from S10 the fuzz targets) runs both through this trait.
-///
-/// G4 · S5 adds the transaction the program reads, when the host interface that reads it exists.
 pub trait Vm {
-    /// Validates the deployed program `program`, then runs it with `gas` to spend.
+    /// Validates the deployed program `program`, then runs it against `view` with `gas` to
+    /// spend.
     ///
     /// An invalid program is refused before anything runs, with the rule it broke. A valid one
-    /// always produces an [`Outcome`]: nothing a program does can make this panic, loop forever
-    /// or allocate more than [`crate::profile::MAX_MEMORY`] for its memory.
-    fn run(&self, program: &[u8], gas: u64) -> Result<Outcome, Refusal>;
+    /// always produces an [`Execution`]: nothing a program does can make this panic, loop
+    /// forever or allocate more than [`crate::profile::MAX_MEMORY`] for its memory.
+    fn run(&self, program: &[u8], view: &TxView<'_>, gas: u64) -> Result<Execution, Refusal>;
+}
+
+/// What a run produced: how it ended, and which witnesses it verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Execution {
+    /// How the run ended.
+    pub outcome: Outcome,
+    /// The indices, in the transaction's witnesses, of every witness the program verified
+    /// **successfully** with `verify_witness`: ascending, each once. These count as used (plan
+    /// D12), whether or not the program then accepted; what that means is the ledger's call.
+    pub verified_witnesses: Vec<u32>,
 }
 
 /// How a program run ended.
@@ -79,12 +91,44 @@ pub enum Trap {
     },
     /// Execution continued past the last instruction of the code.
     FellOffCode,
-    /// An `ecall` whose function id (in `a7`) is not a host function.
+    /// An `ecall` whose function id (in `a7`) is not a host function, including an id in the
+    /// reserved verifier range ([`crate::host::RESERVED`]).
     UnknownHostFunction {
         /// The `ecall`'s address.
         pc: u64,
         /// The id in `a7`.
         id: u64,
+    },
+    /// A host call named an object the interface does not have ([`crate::host::object`]).
+    UnknownObject {
+        /// The `ecall`'s address.
+        pc: u64,
+        /// The object id.
+        object: u64,
+    },
+    /// A host call named an item past the end of its object: an input or output index at or
+    /// beyond the count, or an index other than 0 for an object with one item.
+    NoSuchItem {
+        /// The `ecall`'s address.
+        pc: u64,
+        /// The index.
+        index: u64,
+    },
+    /// A host call named a field its object does not have ([`crate::host::field`]).
+    UnknownField {
+        /// The `ecall`'s address.
+        pc: u64,
+        /// The field id.
+        field: u64,
+    },
+    /// A `read` of bytes past the end of the field: `offset + len` exceeds its length.
+    ReadOutOfRange {
+        /// The `ecall`'s address.
+        pc: u64,
+        /// The offset into the field.
+        offset: u64,
+        /// The number of bytes asked for.
+        len: u64,
     },
 }
 
@@ -97,6 +141,10 @@ impl Trap {
             Trap::BadJump { .. } => "bad-jump",
             Trap::FellOffCode => "fell-off-code",
             Trap::UnknownHostFunction { .. } => "unknown-host-function",
+            Trap::UnknownObject { .. } => "unknown-object",
+            Trap::NoSuchItem { .. } => "no-such-item",
+            Trap::UnknownField { .. } => "unknown-field",
+            Trap::ReadOutOfRange { .. } => "read-out-of-range",
         }
     }
 }
@@ -117,6 +165,17 @@ impl fmt::Display for Trap {
             Trap::UnknownHostFunction { pc, id } => {
                 write!(f, "{pc:#x}: host function {id} does not exist")
             }
+            Trap::UnknownObject { pc, object } => {
+                write!(f, "{pc:#x}: host object {object} does not exist")
+            }
+            Trap::NoSuchItem { pc, index } => write!(f, "{pc:#x}: there is no item {index}"),
+            Trap::UnknownField { pc, field } => {
+                write!(f, "{pc:#x}: field {field} does not exist on this object")
+            }
+            Trap::ReadOutOfRange { pc, offset, len } => write!(
+                f,
+                "{pc:#x}: reading {len} bytes at offset {offset} runs past the field's end"
+            ),
         }
     }
 }

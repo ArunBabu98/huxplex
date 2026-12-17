@@ -55,10 +55,8 @@ pub fn class(instr: &Instr) -> CostClass {
         | Instr::OpImm32 { .. }
         | Instr::Lui { .. }
         | Instr::Auipc { .. }
-        | Instr::Jal { .. }
-        | Instr::Jalr { .. }
-        | Instr::Branch { .. }
         | Instr::Ecall => CostClass::Base,
+        Instr::Jal { .. } | Instr::Jalr { .. } | Instr::Branch { .. } => CostClass::Control,
     }
 }
 
@@ -124,11 +122,11 @@ mod tests {
 
     #[test]
     fn a_block_ends_at_and_includes_its_control_transfer() {
-        // add (1), ld (2), div (4), bne (1) | add (1), ecall (1) | add (1) to the end.
+        // add (1), ld (2), div (4), bne (3) | add (1), ecall (1) | add (1) to the end.
         let code = [ADD, LOAD, DIV, BRANCH, ADD, Instr::Ecall, ADD];
         assert_eq!(
             block_costs(&code, &GasSchedule::V1),
-            [8, 7, 5, 1, 2, 1, 1],
+            [10, 9, 7, 3, 2, 1, 1],
             "each entry is charged from itself to its block's end, and no further"
         );
     }
@@ -151,5 +149,22 @@ mod tests {
         assert_eq!(class(&op32(Alu32::Remu)), CostClass::Divide);
         assert_eq!(class(&op32(Alu32::Sra)), CostClass::Base);
         assert_eq!(class(&DIV), CostClass::Divide);
+    }
+
+    #[test]
+    fn every_control_transfer_but_ecall_is_priced_as_control() {
+        let jal = Instr::Jal { rd: 1, offset: 8 };
+        let jalr = Instr::Jalr {
+            rd: 0,
+            rs1: 1,
+            imm: 0,
+        };
+        for instr in [BRANCH, jal, jalr] {
+            assert!(ends_block(&instr));
+            assert_eq!(class(&instr), CostClass::Control, "{instr:?}");
+        }
+        // ecall ends its block too, but the host call's own charge covers the entry after it.
+        assert!(ends_block(&Instr::Ecall));
+        assert_eq!(class(&Instr::Ecall), CostClass::Base);
     }
 }

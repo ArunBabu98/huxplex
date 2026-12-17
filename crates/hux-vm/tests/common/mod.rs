@@ -1,29 +1,45 @@
-//! Shared fixtures for the `hux-vm` integration tests: the assembler, a reproducible RNG, and
-//! the hand-written program corpus. Each test file uses a subset, hence the `allow`.
+//! Shared fixtures for the `hux-vm` integration tests: the assembler, a reproducible RNG, a
+//! transaction to run against, and the hand-written program corpus. Each test file uses a
+//! subset, hence the `allow`.
 #![allow(dead_code)]
 
 pub mod asm;
+pub mod tx;
 
 use asm::{Asm, reg::*};
 use hux_vm::isa::Reg;
 use hux_vm::profile::{CODE_BASE, DATA_BASE};
 
-/// Host function ids the corpus calls. **Provisional:** the host interface is frozen at G4 · S5
-/// (plan D9). Validity does not depend on them, because an `ecall`'s function id is a register
-/// value, checked when the call runs.
+/// The host interface's ids, as the assembler's `li` takes them: [`hux_vm::host`]'s.
 pub mod host {
-    /// `exit(code)`: ends the program; 1 accepts. The library's own id ([`hux_vm::host::EXIT`]).
-    pub const EXIT: i64 = hux_vm::host::EXIT as i64;
-    /// `len(object, index) -> u64`.
-    pub const LEN: i64 = 1;
-    /// `read(object, index, offset, dst, len)`.
-    pub const READ: i64 = 2;
+    use hux_vm::host as h;
+
+    /// `exit(code)`: ends the program; 1 accepts.
+    pub const EXIT: i64 = h::EXIT as i64;
+    /// `input_index() -> index`.
+    pub const INPUT_INDEX: i64 = h::INPUT_INDEX as i64;
+    /// `count(object) -> n`.
+    pub const COUNT: i64 = h::COUNT as i64;
+    /// `len(object, index, field) -> n`.
+    pub const LEN: i64 = h::LEN as i64;
+    /// `read(object, index, field, offset, dst, len)`.
+    pub const READ: i64 = h::READ as i64;
     /// `hash(src, len, dst)`.
-    pub const HASH: i64 = 3;
-    /// Object id: the proof's arguments.
-    pub const ARGS: i64 = 0;
-    /// Object id: an input resource's data.
-    pub const INPUT_DATA: i64 = 1;
+    pub const HASH: i64 = h::HASH as i64;
+    /// `verify_witness(witness, key, key_len) -> 0 | 1`.
+    pub const VERIFY_WITNESS: i64 = h::VERIFY_WITNESS as i64;
+    /// Object: the consumed resources.
+    pub const INPUTS: i64 = h::object::INPUTS as i64;
+    /// Object: the created resources.
+    pub const OUTPUTS: i64 = h::object::OUTPUTS as i64;
+    /// Object: this input's arguments.
+    pub const ARGS: i64 = h::object::ARGS as i64;
+    /// Object: the transaction id.
+    pub const TX_ID: i64 = h::object::TX_ID as i64;
+    /// Field: a resource's data.
+    pub const DATA: i64 = h::field::DATA as i64;
+    /// Field: the bytes of a one-item object.
+    pub const BYTES: i64 = h::field::BYTES as i64;
 }
 
 /// SplitMix64: a reproducible generator, so every generated corpus is a pure function of its
@@ -62,28 +78,40 @@ impl Rng {
     }
 }
 
-/// A hash lock: accept iff the program-hash of the arguments equals the first input's data
-/// (32 bytes); reject otherwise, including when the stored hash is not 32 bytes or the preimage
-/// is over 256 bytes. The same predicate as the Rust-built fixture.
+/// A hash lock: accept iff the program-hash of the arguments equals this input's data (32
+/// bytes); reject otherwise, including when the stored hash is not 32 bytes or the preimage is
+/// over 256 bytes. The same predicate as the Rust-built fixture, on the frozen interface.
 pub fn hash_lock() -> Vec<u8> {
     let mut a = Asm::new();
     // Frame: [sp, sp+32) expected hash, [sp+32, sp+64) digest, [sp+64, sp+320) preimage.
     a.addi(SP, SP, -320);
-    a.li(A0, host::INPUT_DATA).li(A1, 0).host(host::LEN);
+    a.host(host::INPUT_INDEX).mv(S1, A0);
+    // The expected hash: this input's data, which must be 32 bytes.
+    a.li(A0, host::INPUTS)
+        .mv(A1, S1)
+        .li(A2, host::DATA)
+        .host(host::LEN);
     a.li(T0, 32).bne(A0, T0, "reject");
-    a.li(A0, host::INPUT_DATA)
-        .li(A1, 0)
-        .li(A2, 0)
-        .mv(A3, SP)
-        .li(A4, 32)
+    a.li(A0, host::INPUTS)
+        .mv(A1, S1)
+        .li(A2, host::DATA)
+        .li(A3, 0)
+        .mv(A4, SP)
+        .li(A5, 32)
         .host(host::READ);
-    a.li(A0, host::ARGS).li(A1, 0).host(host::LEN).mv(S0, A0);
+    // The preimage: the arguments, at most 256 bytes.
+    a.li(A0, host::ARGS)
+        .li(A1, 0)
+        .li(A2, host::BYTES)
+        .host(host::LEN)
+        .mv(S0, A0);
     a.li(T0, 256).bltu(T0, S0, "reject");
     a.li(A0, host::ARGS)
         .li(A1, 0)
-        .li(A2, 0)
-        .addi(A3, SP, 64)
-        .mv(A4, S0)
+        .li(A2, host::BYTES)
+        .li(A3, 0)
+        .addi(A4, SP, 64)
+        .mv(A5, S0)
         .host(host::READ);
     a.addi(A0, SP, 64)
         .mv(A1, S0)
@@ -135,12 +163,13 @@ pub fn memory_abuse() -> Vec<u8> {
     a.build()
 }
 
-/// `len(ARGS, 0)` forever.
+/// `len(ARGS, 0, BYTES)` forever: a loop whose every iteration is a host call.
 pub fn host_loop() -> Vec<u8> {
     let mut a = Asm::new();
     a.label("again")
         .li(A0, host::ARGS)
         .li(A1, 0)
+        .li(A2, host::BYTES)
         .host(host::LEN)
         .j("again");
     a.build()

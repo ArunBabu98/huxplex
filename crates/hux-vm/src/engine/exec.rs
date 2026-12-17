@@ -19,12 +19,11 @@
 //! each, so `x0` reads as zero without a branch on every write.
 
 use super::Loaded;
-use super::memory::{Fault, Memory};
-use crate::host;
+use super::memory::Memory;
+use crate::host::{self, Host, HostStop, MemoryFault as Fault, TxView};
 use crate::isa::{Alu, Alu32, Cond, Instr, LoadWidth, Reg, StoreWidth};
 use crate::profile::{CODE_BASE, STACK_TOP};
-use crate::schedule::GasSchedule;
-use crate::vm::{Outcome, Trap};
+use crate::vm::{Execution, Outcome, Trap};
 
 /// How a run stopped.
 enum Stop {
@@ -133,17 +132,21 @@ fn taken(cond: Cond, a: u64, b: u64) -> bool {
     }
 }
 
-/// Runs `loaded` with `gas`. See the [module documentation](self).
-pub(super) fn run(loaded: &Loaded, gas: u64) -> Outcome {
+/// Runs `loaded` against `view` with `gas`. See the [module documentation](self).
+pub(super) fn run(loaded: &Loaded, view: &TxView<'_>, gas: u64) -> Execution {
     let Some(mut left) = gas.checked_sub(loaded.instantiation) else {
-        return Outcome::OutOfGas;
+        return Execution {
+            outcome: Outcome::OutOfGas,
+            verified_witnesses: Vec::new(),
+        };
     };
     let mut memory = Memory::new(&loaded.program);
     let mut regs = [0u64; 32];
     regs[2] = STACK_TOP; // sp
+    let mut host = Host::new(view, &loaded.schedule);
 
-    let stop = execute(loaded, &mut regs, &mut memory, &mut left);
-    match stop {
+    let stop = execute(loaded, &mut host, &mut regs, &mut memory, &mut left);
+    let outcome = match stop {
         Stop::Exit(host::EXIT_ACCEPT) => Outcome::Accepted { gas: gas - left },
         Stop::Exit(code) => Outcome::Rejected {
             code,
@@ -152,14 +155,23 @@ pub(super) fn run(loaded: &Loaded, gas: u64) -> Outcome {
         Stop::Trap(trap) => Outcome::Trapped { trap },
         Stop::OutOfGas => Outcome::OutOfGas,
         Stop::StackExhausted => Outcome::StackExhausted,
+    };
+    Execution {
+        outcome,
+        verified_witnesses: host.into_verified(),
     }
 }
 
 /// The loop. Returns how the run stopped; `left` is the gas remaining when it did.
-fn execute(loaded: &Loaded, regs: &mut [u64; 32], memory: &mut Memory, left: &mut u64) -> Stop {
+fn execute(
+    loaded: &Loaded,
+    host: &mut Host<'_>,
+    regs: &mut [u64; 32],
+    memory: &mut Memory,
+    left: &mut u64,
+) -> Stop {
     let code = loaded.program.instructions();
     let costs = &loaded.block_costs;
-    let schedule = &loaded.schedule;
     let mut index = loaded.program.entry();
 
     loop {
@@ -275,8 +287,15 @@ fn execute(loaded: &Loaded, regs: &mut [u64; 32], memory: &mut Memory, left: &mu
                     break;
                 }
                 Instr::Ecall => {
-                    if let Err(stop) = ecall(regs, schedule, index, left) {
-                        return stop;
+                    // The `ecall` was paid with its block; the function's own charge is the
+                    // host's to take, before it acts (see `crate::host`).
+                    if let Err(stop) = host.call(regs, memory, pc(index), left) {
+                        return match stop {
+                            HostStop::Exit(code) => Stop::Exit(code),
+                            HostStop::Trap(trap) => Stop::Trap(trap),
+                            HostStop::OutOfGas => Stop::OutOfGas,
+                            HostStop::StackExhausted => Stop::StackExhausted,
+                        };
                     }
                     index += 1;
                     break;
@@ -295,25 +314,4 @@ fn charge(left: &mut u64, cost: u64) -> Result<(), Stop> {
     }
     *left -= cost;
     Ok(())
-}
-
-/// A host call at instruction `index`: the function id is in `a7`. `Ok` if the program
-/// continues after it; otherwise how the run stops. The `ecall` itself was paid with its
-/// block; the function's own cost is charged here, before it acts (see [`crate::host`]).
-#[inline(never)]
-fn ecall(
-    regs: &mut [u64; 32],
-    schedule: &GasSchedule,
-    index: usize,
-    left: &mut u64,
-) -> Result<(), Stop> {
-    let id = regs[usize::from(host::ID_REGISTER)];
-    // The host interface's dispatch table. G4 · S5 adds the rest of D9's functions here.
-    match id {
-        host::EXIT => {
-            charge(left, schedule.host_call(0))?;
-            Err(Stop::Exit(regs[usize::from(host::ARG0_REGISTER)]))
-        }
-        _ => Err(Stop::Trap(Trap::UnknownHostFunction { pc: pc(index), id })),
-    }
 }

@@ -7,20 +7,13 @@
 //! lowest byte: in the guard below the stack it is [`Fault::StackExhausted`], anywhere else
 //! [`Fault::OutOfBounds`]. Code is never in either buffer, so it is never data.
 //!
-//! An access is a fixed-size little-endian array of 1, 2, 4 or 8 bytes. Misaligned accesses
-//! are served like aligned ones.
+//! A load or store is a fixed-size little-endian array of 1, 2, 4 or 8 bytes; a host call
+//! reaches a range of any length through [`GuestMemory`], under the same rule. Misaligned
+//! accesses are served like aligned ones.
 
+use crate::host::{GuestMemory, MemoryFault as Fault};
 use crate::profile::{DATA_BASE, STACK_GUARD, STACK_TOP};
 use crate::validate::Program;
-
-/// Why an access was not served.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fault {
-    /// The access's lowest byte is in the guard below the stack.
-    StackExhausted,
-    /// Anything else outside the program's memory.
-    OutOfBounds,
-}
 
 /// A program's memory for one run.
 pub(crate) struct Memory {
@@ -36,10 +29,17 @@ pub(crate) struct Memory {
 /// `off` is an address minus the buffer's base, wrapping, so an address below the base gives
 /// a huge offset, which does not fit.
 #[inline(always)]
-fn fit(off: u64, n: usize, len: usize) -> Option<usize> {
+fn fit(off: u64, n: u64, len: usize) -> Option<usize> {
     let len = len as u64;
     // off ≤ len first, so that len − off cannot underflow.
-    (off <= len && len - off >= n as u64).then_some(off as usize)
+    (off <= len && len - off >= n).then_some(off as usize)
+}
+
+/// Which buffer an access is in.
+#[derive(Clone, Copy)]
+enum Region {
+    Data,
+    Stack,
 }
 
 impl Memory {
@@ -70,31 +70,63 @@ impl Memory {
         }
     }
 
+    /// The buffer and index holding the `n` bytes at `addr`, or how the access faults.
+    #[inline(always)]
+    fn locate(&self, addr: u64, n: u64) -> Result<(Region, usize), Fault> {
+        if let Some(at) = fit(addr.wrapping_sub(DATA_BASE), n, self.data.len()) {
+            Ok((Region::Data, at))
+        } else if let Some(at) = fit(addr.wrapping_sub(self.stack_base), n, self.stack.len()) {
+            Ok((Region::Stack, at))
+        } else {
+            Err(self.fault(addr))
+        }
+    }
+
+    /// The buffer `region` names.
+    #[inline(always)]
+    fn buffer(&self, region: Region) -> &[u8] {
+        match region {
+            Region::Data => &self.data,
+            Region::Stack => &self.stack,
+        }
+    }
+
+    /// The buffer `region` names, for writing.
+    #[inline(always)]
+    fn buffer_mut(&mut self, region: Region) -> &mut [u8] {
+        match region {
+            Region::Data => &mut self.data,
+            Region::Stack => &mut self.stack,
+        }
+    }
+
     /// The `N` bytes at `addr`.
     #[inline(always)]
     pub(crate) fn read<const N: usize>(&self, addr: u64) -> Result<[u8; N], Fault> {
-        let bytes = if let Some(at) = fit(addr.wrapping_sub(DATA_BASE), N, self.data.len()) {
-            &self.data[at..at + N]
-        } else if let Some(at) = fit(addr.wrapping_sub(self.stack_base), N, self.stack.len()) {
-            &self.stack[at..at + N]
-        } else {
-            return Err(self.fault(addr));
-        };
+        let (region, at) = self.locate(addr, N as u64)?;
+        let bytes = &self.buffer(region)[at..at + N];
         Ok(bytes.try_into().expect("a slice of N bytes"))
     }
 
     /// Writes `value` at `addr`.
     #[inline(always)]
     pub(crate) fn write<const N: usize>(&mut self, addr: u64, value: [u8; N]) -> Result<(), Fault> {
-        let slot = if let Some(at) = fit(addr.wrapping_sub(DATA_BASE), N, self.data.len()) {
-            &mut self.data[at..at + N]
-        } else if let Some(at) = fit(addr.wrapping_sub(self.stack_base), N, self.stack.len()) {
-            &mut self.stack[at..at + N]
-        } else {
-            return Err(self.fault(addr));
-        };
-        slot.copy_from_slice(&value);
+        let (region, at) = self.locate(addr, N as u64)?;
+        self.buffer_mut(region)[at..at + N].copy_from_slice(&value);
         Ok(())
+    }
+}
+
+impl GuestMemory for Memory {
+    fn bytes(&self, addr: u64, len: u64) -> Result<&[u8], Fault> {
+        let (region, at) = self.locate(addr, len)?;
+        // `locate` checked that the range fits the buffer, so `len` fits a usize.
+        Ok(&self.buffer(region)[at..at + len as usize])
+    }
+
+    fn bytes_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Fault> {
+        let (region, at) = self.locate(addr, len)?;
+        Ok(&mut self.buffer_mut(region)[at..at + len as usize])
     }
 }
 

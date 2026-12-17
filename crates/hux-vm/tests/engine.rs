@@ -12,6 +12,7 @@ mod common;
 
 use common::asm::{Asm, reg::*};
 use common::{Rng, host, random_program};
+use hux_vm::host::TxView;
 use hux_vm::{GasSchedule, Interpreter, Outcome, Reference, Trap, Vm, reference};
 
 const V1: GasSchedule = GasSchedule::V1;
@@ -21,15 +22,23 @@ const REFERENCE: Reference = Reference::new(V1);
 /// The budget random programs run with: enough for long runs, small enough that loops end.
 const RANDOM_BUDGET: u64 = 20_000;
 
-/// Runs `bytes` with `gas` on both, asserts they agree, and returns the outcome.
+/// The fixture's view of input 0, which every run here reads.
+fn view() -> &'static TxView<'static> {
+    common::tx::view(0)
+}
+
+/// Runs `bytes` with `gas` on both, asserts they agree (outcome, gas and verified witnesses),
+/// and returns the outcome.
 fn both(bytes: &[u8], gas: u64, label: &str) -> Outcome {
-    let fast = INTERPRETER.run(bytes, gas).expect("a valid program");
-    let oracle = REFERENCE.run(bytes, gas).expect("a valid program");
+    let fast = INTERPRETER
+        .run(bytes, view(), gas)
+        .expect("a valid program");
+    let oracle = REFERENCE.run(bytes, view(), gas).expect("a valid program");
     assert_eq!(
         fast, oracle,
         "{label}: the interpreter disagrees at budget {gas}"
     );
-    fast
+    fast.outcome
 }
 
 /// The smallest budget at which `bytes` is not out of gas, if it is at most `max`. Outcomes are
@@ -37,13 +46,13 @@ fn both(bytes: &[u8], gas: u64, label: &str) -> Outcome {
 /// answer [`both`] then checks against the reference on either side.
 fn threshold(bytes: &[u8], max: u64) -> Option<u64> {
     let loaded = INTERPRETER.load(bytes).expect("a valid program");
-    if loaded.run(max) == Outcome::OutOfGas {
+    if loaded.run(view(), max).outcome == Outcome::OutOfGas {
         return None;
     }
     let (mut low, mut high) = (0, max); // out of gas at low − 1 … not at high
     while low < high {
         let mid = low + (high - low) / 2;
-        if loaded.run(mid) == Outcome::OutOfGas {
+        if loaded.run(view(), mid).outcome == Outcome::OutOfGas {
             low = mid + 1;
         } else {
             high = mid;
@@ -108,12 +117,12 @@ fn a_loaded_program_runs_in_fresh_memory_every_time() {
         .li(A7, host::EXIT)
         .ecall();
     let loaded = INTERPRETER.load(&a.build()).expect("valid");
-    let first = loaded.run(1_000_000);
+    let first = loaded.run(view(), 1_000_000).outcome;
     assert!(
         matches!(first, Outcome::Rejected { code: 42, .. }),
         "{first:?}"
     );
-    assert_eq!(loaded.run(1_000_000), first);
+    assert_eq!(loaded.run(view(), 1_000_000).outcome, first);
 }
 
 #[test]
@@ -123,8 +132,8 @@ fn instantiation_is_charged_on_every_run_of_a_loaded_program() {
     let loaded = INTERPRETER.load(&a.build()).expect("valid");
     let gas = loaded.instantiation() + 3 + V1.host_base;
     for _ in 0..3 {
-        assert_eq!(loaded.run(gas), Outcome::Accepted { gas });
-        assert_eq!(loaded.run(gas - 1), Outcome::OutOfGas);
+        assert_eq!(loaded.run(view(), gas).outcome, Outcome::Accepted { gas });
+        assert_eq!(loaded.run(view(), gas - 1).outcome, Outcome::OutOfGas);
     }
 }
 
@@ -133,8 +142,8 @@ fn an_invalid_program_is_refused_by_both_with_the_same_rule() {
     let mut a = Asm::new();
     a.word(0x0000_100F); // fence.i
     let bytes = a.build();
-    let fast = INTERPRETER.run(&bytes, 1_000).expect_err("refused");
-    let oracle = REFERENCE.run(&bytes, 1_000).expect_err("refused");
+    let fast = INTERPRETER.run(&bytes, view(), 1_000).expect_err("refused");
+    let oracle = REFERENCE.run(&bytes, view(), 1_000).expect_err("refused");
     assert_eq!(fast, oracle);
     assert_eq!(fast.rule(), "illegal-instruction");
 }
@@ -164,7 +173,7 @@ fn g4_t2_hostile_programs_end_deterministically_within_their_budget() {
         Outcome::StackExhausted
     );
     // A loop writing ever further through memory: out of bounds at the end of its 512 KiB of
-    // bss if the budget lasts (about 262,000 gas), out of gas if not. Memory never grows.
+    // bss if the budget lasts (about 393,000 gas), out of gas if not. Memory never grows.
     assert!(matches!(
         deterministic(&common::memory_abuse(), budget, "memory abuse"),
         Outcome::Trapped {
@@ -175,14 +184,12 @@ fn g4_t2_hostile_programs_end_deterministically_within_their_budget() {
         deterministic(&common::memory_abuse(), 200_000, "memory abuse"),
         Outcome::OutOfGas
     );
-    // A host-call loop. Until S5 defines `len`, its first call is to an unknown function, a
-    // deterministic trap; S5 re-runs it with `len` defined, where the budget must stop it.
-    assert!(matches!(
+    // A host-call loop: `len` of the input's argument bytes, forever. Each call is charged
+    // before it runs, so the budget stops it, at the same point every time.
+    assert_eq!(
         deterministic(&common::host_loop(), budget, "host loop"),
-        Outcome::Trapped {
-            trap: Trap::UnknownHostFunction { .. }
-        }
-    ));
+        Outcome::OutOfGas
+    );
 }
 
 #[test]
@@ -208,13 +215,18 @@ fn g4_t2_the_native_stack_does_not_grow_with_the_guest() {
     // guest, this thread would overflow its stack and abort the test process.
     let outcome = std::thread::Builder::new()
         .stack_size(64 * 1024)
-        .spawn(move || (loaded.run(u64::MAX), loaded.run(10_000)))
+        .spawn(move || {
+            (
+                loaded.run(view(), u64::MAX).outcome,
+                loaded.run(view(), 10_000).outcome,
+            )
+        })
         .expect("a thread")
         .join()
         .expect("no panic");
     assert_eq!(outcome, (Outcome::StackExhausted, Outcome::OutOfGas));
     assert_eq!(
-        reference::run(&bytes, u64::MAX, &V1),
+        reference::run(&bytes, view(), u64::MAX, &V1).outcome,
         Outcome::StackExhausted
     );
 }
@@ -233,14 +245,14 @@ fn time_per_gas() {
     let measure = |name: &str, bytes: &[u8], budget: u64| {
         let loaded = INTERPRETER.load(bytes).expect("valid");
         assert_eq!(
-            loaded.run(budget),
+            loaded.run(view(), budget).outcome,
             Outcome::OutOfGas,
             "{name}: pick a smaller budget"
         );
         let start = Instant::now();
         let mut runs = 0u64;
         while start.elapsed().as_millis() < 300 {
-            assert_eq!(loaded.run(budget), Outcome::OutOfGas);
+            assert_eq!(loaded.run(view(), budget).outcome, Outcome::OutOfGas);
             runs += 1;
         }
         let ns = start.elapsed().as_nanos() as f64;
@@ -250,14 +262,20 @@ fn time_per_gas() {
         );
     };
     measure("infinite loop", &common::infinite_loop(), 10_000_000);
-    // Stopped before its bss runs out (about 262,000 gas).
+    // Stopped before its bss runs out (about 393,000 gas).
     measure("memory abuse", &common::memory_abuse(), 200_000);
-    // Stopped before the guard (about 16,000 gas of frames).
+    // Stopped before the guard (about 24,600 gas of frames).
     measure("deep recursion", &common::deep_recursion(), 10_000);
     let mut rng = Rng::new(7);
     let looping: Vec<Vec<u8>> = (0..2_000)
         .map(|_| random_program(&mut rng))
-        .filter(|b| INTERPRETER.run(b, 10_000_000).expect("valid") == Outcome::OutOfGas)
+        .filter(|b| {
+            INTERPRETER
+                .run(b, view(), 10_000_000)
+                .expect("valid")
+                .outcome
+                == Outcome::OutOfGas
+        })
         .take(20)
         .collect();
     for (k, bytes) in looping.iter().enumerate() {

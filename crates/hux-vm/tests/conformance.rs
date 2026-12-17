@@ -88,7 +88,7 @@ fn riscv_tests_rv64ui_and_rv64um_pass_on_the_reference() {
         for path in vectors(suite) {
             let test = name(suite, &path);
             let bytes = common::hex_file(&path.to_string_lossy());
-            match reference::run(&bytes, BUDGET, &GasSchedule::V1) {
+            match reference::run(&bytes, common::tx::view(0), BUDGET, &GasSchedule::V1).outcome {
                 Outcome::Accepted { .. } => passed += 1,
                 // The environment exits with 2 + 2 * TESTNUM when a case fails.
                 Outcome::Rejected { code, .. } if code >= 2 && code % 2 == 0 => {
@@ -114,11 +114,17 @@ fn riscv_tests_pass_on_the_interpreter_with_the_references_gas() {
         for path in vectors(suite) {
             let test = name(suite, &path);
             let bytes = common::hex_file(&path.to_string_lossy());
-            let fast = interpreter.load(&bytes).expect("valid").run(BUDGET);
-            assert!(matches!(fast, Outcome::Accepted { .. }), "{test}: {fast:?}");
+            let fast = interpreter
+                .load(&bytes)
+                .expect("valid")
+                .run(common::tx::view(0), BUDGET);
+            assert!(
+                matches!(fast.outcome, Outcome::Accepted { .. }),
+                "{test}: {fast:?}"
+            );
             assert_eq!(
                 fast,
-                reference::run(&bytes, BUDGET, &GasSchedule::V1),
+                reference::run(&bytes, common::tx::view(0), BUDGET, &GasSchedule::V1),
                 "{test}"
             );
         }
@@ -130,8 +136,8 @@ fn every_vector_runs_the_same_twice() {
     for (suite, _) in SUITES {
         for path in vectors(suite) {
             let bytes = common::hex_file(&path.to_string_lossy());
-            let first = reference::run(&bytes, BUDGET, &GasSchedule::V1);
-            let second = reference::run(&bytes, BUDGET, &GasSchedule::V1);
+            let first = reference::run(&bytes, common::tx::view(0), BUDGET, &GasSchedule::V1);
+            let second = reference::run(&bytes, common::tx::view(0), BUDGET, &GasSchedule::V1);
             assert_eq!(first, second, "{}", name(suite, &path));
         }
     }

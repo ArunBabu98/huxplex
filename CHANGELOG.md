@@ -57,8 +57,32 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   at each run's exact gas threshold, and passes the 66 riscv-tests vectors. G4-T2's hostile
   programs end deterministically. A 61,000-deep guest recursion runs to `StackExhausted` on a
   64 KiB host thread. Measured at 0.9–2.7 ns per gas in release on `aarch64`.
+- **G4 · S5, the host interface v1 and the calibrated schedule**:
+  - The functions: `input_index`, `count`, `len`, `read`, `hash` and `verify_witness`, beside
+    `exit`. They give typed access to the transaction being validated: its inputs and outputs
+    field by field, this input's arguments, and the transaction id. Ids `0x100`–`0x1FF` stay
+    reserved, and every other id traps before any charge.
+  - Each call is charged first, then checked in a fixed order. Four new traps name what was
+    wrong: `unknown-object`, `no-such-item`, `unknown-field` and `read-out-of-range`.
+  - `verify_witness` checks an ML-DSA-44 witness under a key the program supplies. A key or
+    witness index that is not valid returns 0 and never traps. A successful verification is
+    reported in the new `Execution`, beside the outcome.
+  - `Vm::run` now takes the transaction view, `TxView`.
+  - Calibration: `GasSchedule::V1` now holds prices measured in release on `aarch64`
+    (`tests/calibrate.rs`). Branches and jumps cost 3: each enters a block, which a cost of 1
+    underpriced by 2.9×. Byte costs are charged per 32-byte chunk. `hash` has a fixed cost of its
+    own. An ML-DSA-44 verification costs 16,000. Under V1, every workload measured costs at most
+    1.53 ns per gas: the worst case is straight-line code itself, and the median is 0.89 ns.
+  - V1 is frozen when G4 closes, after the calibration has run on the CI matrix. ADR-0025 is
+    amended to record the schedule's shape.
 
 #### Changed
+- **ADR-0025, third amendment of 2026-12-17**: the gas schedule's shape follows its calibration.
+  Branches, `jal` and `jalr` form a cost class of their own. Byte costs are charged per started
+  32-byte chunk. `hash` has a fixed cost. D7's prices for loads, stores, multiplies and divides
+  are kept as floors. V1 is frozen when G4 closes, not at S5.
+- **`hux-vm` depends on `hux-crypto` directly**, for `hash` and `verify_witness`. The layering is
+  unchanged: both crates already sit below it.
 - **ADR-0025, second amendment of 2026-12-17**: riscv-tests is the conformance suite.
   riscv-arch-test checks results against signatures from the Sail model, which its repository
   does not hold, and needs machine-mode CSRs, so it is not run. The plan's S3 and S4 split

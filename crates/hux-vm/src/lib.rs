@@ -16,13 +16,15 @@
 //! | S2 · RV64IM decoding, and what is refused by name | [`isa`] |
 //! | S2 · the program container | [`container`] |
 //! | S2 · `validate_program`, the consensus validity rule | [`validate`] |
-//! | S3 · the gas schedule's shape, with provisional numbers | [`schedule`] |
+//! | S3 · the gas schedule's shape; S5 · its calibrated V1 prices | [`schedule`] |
 //! | S3 · the boundary rule's block-suffix costs | [`meter`] |
 //! | S3 · the per-instruction oracle, checked against riscv-tests | [`mod@reference`] |
 //! | S3 · how a run ends: [`Outcome`] and [`Trap`] | [`vm`] |
-//! | S3 · `exit`, the first host function (the rest are S5's) | [`host`] |
+//! | S3 · `exit`, the first host function | [`host`] |
 //! | S4 · the [`Vm`] trait | [`vm`] |
 //! | S4 · the interpreter, the fast path | [`engine`] |
+//! | S5 · the host interface v1: the transaction view, seven functions, their traps | [`host`] |
+//! | S5 · what a run produced: its [`Outcome`] and the witnesses it verified | [`Execution`] |
 //!
 //! # Validity is ours
 //!
@@ -33,9 +35,10 @@
 //!
 //! # Layering
 //!
-//! `hux-vm → hux-types → hux-crypto`. This crate knows nothing of stores or blocks: it validates,
-//! and (from S3 and S4) meters and runs one program against a read-only view of one transaction.
-//! `hux-state` decides what an outcome means.
+//! `hux-vm → hux-types → hux-crypto`, and `hux-vm → hux-crypto` directly for the two host
+//! functions that are cryptography: `hash` and `verify_witness`. This crate knows nothing of
+//! stores or blocks: it validates, meters and runs one program against a read-only view of one
+//! transaction. `hux-state` decides what an outcome means.
 
 pub mod container;
 pub mod engine;
@@ -52,4 +55,4 @@ pub use engine::{Interpreter, Loaded};
 pub use reference::Reference;
 pub use schedule::GasSchedule;
 pub use validate::{Program, Refusal, validate_program};
-pub use vm::{Outcome, Trap, Vm};
+pub use vm::{Execution, Outcome, Trap, Vm};

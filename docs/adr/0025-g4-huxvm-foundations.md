@@ -5,8 +5,9 @@
   [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md): its
   [report](../18-implementation-plan/07a-g4-vm-spike.md) recommended A2, and the owner chose A2 on
   2026-12-17. Supersedes [ADR-0008](0008-vm-engine.md); amends [ADR-0009](0009-parallel-execution.md).
-  Amended twice on 2026-12-17, without moving a decision: `ecall` ids are checked when the call
-  runs, and riscv-tests is the conformance suite (the amendments below).
+  Amended three times on 2026-12-17, without moving a decision: `ecall` ids are checked when the
+  call runs; riscv-tests is the conformance suite; and the gas schedule's shape follows its
+  calibration (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -415,6 +416,42 @@ existing checks cover what riscv-arch-test would have added:
 If a Sail build becomes practical, generating riscv-arch-test's RV64IM signatures once and
 committing them as vectors would add the suite without a run-time dependency. That is a test
 addition and needs no new decision. No decision moves.
+
+## Amendment — 2026-12-17: the gas schedule's shape, as calibrated
+
+§3 says a host call has "a fixed and a per-byte cost", and plan D7 gave the schedule a starting
+shape: 1 per instruction, 2 for a load, store or multiply, 4 for a divide. G4 · S5 calibrated the
+schedule against measured time (the report is in the plan's S5 row), and the measurements moved
+the shape in three places. §3's rule, that a run is charged exactly Σ cost(executed
+instruction) plus its host calls and instantiation from a versioned table, is unchanged.
+
+- **Control transfers are a class of their own, priced 3.** Every branch, `jal` and `jalr` ends
+  its block, so the instruction after it is a block entry. In the interpreter, a chain of
+  one-instruction blocks cost 2.8–3.0 times as much per instruction as straight-line code. At
+  the starting price of 1 it was the worst case of every workload measured, by that factor; at 3
+  it costs no more per gas than straight-line code. The ledger's gas limits bound a validator's
+  time only as tightly as the worst case allows, so this one price sets how tight they can be.
+  `ecall` stays a base instruction: the host call's own fixed cost covers the block entry after
+  a call that returns.
+- **Byte-proportional costs are charged per started 32-byte chunk**, not per byte. Copying a byte
+  takes about a hundredth of a base instruction. An integer price per byte would overcharge
+  copies about a hundredfold, and could not tell copying (0.27 anchors a chunk) from hashing (15)
+  or the signed body's encoding in `verify_witness` (28–29). Rounding up to a chunk costs a call
+  at most one chunk's price. A hostile length is charged in full, saturating, before the call
+  acts.
+- **`hash` has a second fixed cost**, 70, besides the host call's: finalising a digest costs as
+  much as hashing about four chunks, whatever the length. Pricing it through the fixed cost
+  every host call pays would have charged `len` and `count` fifteen times their time or more.
+
+The instruction classes otherwise keep D7's starting prices, although loads, stores, multiplies
+and divides measured no slower than base instructions on the reference machine: there the
+interpreter's dispatch dominates. A price is lowered only on evidence from every architecture
+the chain runs on; an overcharge costs a program gas, an undercharge costs every validator time.
+
+**V1 is frozen when G4 closes**, not at S5. The calibration was measured on one machine (Apple
+M4, `aarch64`). It runs on the CI matrix at S10, and an architecture whose measured prices exceed
+V1's raises them before the gate closes. Nothing is deployed until then, so no gas figure
+changes for anyone. No decision moves.
 
 ## Links
 
