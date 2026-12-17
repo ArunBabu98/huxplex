@@ -16,9 +16,10 @@
 //!    remaining the run is out of gas; otherwise it runs the block, charging each instruction as
 //!    it executes it.
 //!
-//! The interpreter (G4 · S4) must produce the same [`Outcome`] as [`run`], gas included, on
-//! every program; tests and a fuzz target compare them. `tests/conformance.rs` runs the official
-//! riscv-tests suites here, so the reference is itself checked against the ISA's authors.
+//! The interpreter ([`crate::engine`]) must produce the same [`Outcome`] as [`run`], gas
+//! included, on every program; `tests/engine.rs`, and from S10 a fuzz target, compare them.
+//! `tests/conformance.rs` runs the official riscv-tests suites here, so the reference is itself
+//! checked against the ISA's authors.
 //!
 //! # The machine
 //!
@@ -36,7 +37,7 @@ use crate::container;
 use crate::host;
 use crate::profile::{CODE_BASE, DATA_BASE, STACK_GUARD, STACK_TOP};
 use crate::schedule::{CostClass, GasSchedule};
-use crate::vm::{Outcome, Trap};
+use crate::vm::{Outcome, Trap, Vm};
 
 // Major opcodes: the ISA manual's table 24.1 ("RISC-V base opcode map"), bits 6:0.
 const OPCODE_LOAD: u32 = 0b000_0011;
@@ -572,6 +573,26 @@ pub fn run(bytes: &[u8], gas: u64, schedule: &GasSchedule) -> Outcome {
         Stop::Trap(trap) => Outcome::Trapped { trap },
         Stop::OutOfGas => Outcome::OutOfGas,
         Stop::StackExhausted => Outcome::StackExhausted,
+    }
+}
+
+/// The reference as a [`Vm`]: validates with [`crate::validate_program`], then [`run`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference {
+    schedule: GasSchedule,
+}
+
+impl Reference {
+    /// The reference, charging by `schedule`.
+    pub const fn new(schedule: GasSchedule) -> Reference {
+        Reference { schedule }
+    }
+}
+
+impl Vm for Reference {
+    fn run(&self, program: &[u8], gas: u64) -> Result<Outcome, crate::Refusal> {
+        crate::validate_program(program)?;
+        Ok(run(program, gas, &self.schedule))
     }
 }
 

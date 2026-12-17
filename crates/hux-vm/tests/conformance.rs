@@ -1,6 +1,9 @@
 //! The official RISC-V conformance tests, run on the reference interpreter (G4 plan D15,
 //! ADR-0025 §2: "the suites run in G4 · S3, before anything depends on the semantics").
 //!
+//! From G4 · S4 they also run on the interpreter, which must pass them with exactly the
+//! reference's gas.
+//!
 //! The vectors are riscv-tests' rv64ui and rv64um suites, every test but `fence` and `fence_i`
 //! (whose instructions the profile refuses), built into HuxVM containers by
 //! `tests/conformance/build.sh` and committed with their provenance
@@ -19,7 +22,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hux_vm::{GasSchedule, Outcome, reference, validate_program};
+use hux_vm::{GasSchedule, Interpreter, Outcome, reference, validate_program};
 
 /// Enough gas for the longest test several times over; the largest needs about 4,000.
 const BUDGET: u64 = 1_000_000;
@@ -102,6 +105,24 @@ fn riscv_tests_rv64ui_and_rv64um_pass_on_the_reference() {
         failures.join("\n")
     );
     assert_eq!(passed, 66);
+}
+
+#[test]
+fn riscv_tests_pass_on_the_interpreter_with_the_references_gas() {
+    let interpreter = Interpreter::new(GasSchedule::V1);
+    for (suite, _) in SUITES {
+        for path in vectors(suite) {
+            let test = name(suite, &path);
+            let bytes = common::hex_file(&path.to_string_lossy());
+            let fast = interpreter.load(&bytes).expect("valid").run(BUDGET);
+            assert!(matches!(fast, Outcome::Accepted { .. }), "{test}: {fast:?}");
+            assert_eq!(
+                fast,
+                reference::run(&bytes, BUDGET, &GasSchedule::V1),
+                "{test}"
+            );
+        }
+    }
 }
 
 #[test]

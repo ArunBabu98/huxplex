@@ -21,6 +21,8 @@
 //! | S3 · the per-instruction oracle, checked against riscv-tests | [`mod@reference`] |
 //! | S3 · how a run ends: [`Outcome`] and [`Trap`] | [`vm`] |
 //! | S3 · `exit`, the first host function (the rest are S5's) | [`host`] |
+//! | S4 · the [`Vm`] trait | [`vm`] |
+//! | S4 · the interpreter, the fast path | [`engine`] |
 //!
 //! # Validity is ours
 //!
@@ -36,6 +38,7 @@
 //! `hux-state` decides what an outcome means.
 
 pub mod container;
+pub mod engine;
 pub mod host;
 pub mod isa;
 pub mod meter;
@@ -45,6 +48,8 @@ pub mod schedule;
 pub mod validate;
 pub mod vm;
 
+pub use engine::{Interpreter, Loaded};
+pub use reference::Reference;
 pub use schedule::GasSchedule;
 pub use validate::{Program, Refusal, validate_program};
-pub use vm::{Outcome, Trap};
+pub use vm::{Outcome, Trap, Vm};

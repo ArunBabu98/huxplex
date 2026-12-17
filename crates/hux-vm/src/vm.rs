@@ -1,4 +1,5 @@
-//! What running a program can end in: [`Outcome`] and [`Trap`] (ADR-0025 §2–§3, plan D11).
+//! What runs a program, [`Vm`], and what a run can end in: [`Outcome`] and [`Trap`] (ADR-0025
+//! §2–§3, plan D11).
 //!
 //! Every run ends in exactly one outcome, and the outcome is a pure function of the program, its
 //! budget and the transaction it reads. Nothing about the machine that ran it, its speed, its
@@ -9,6 +10,24 @@
 //! program, gas included; that equality is how the interpreter is trusted (D15).
 
 use std::fmt;
+
+use crate::validate::Refusal;
+
+/// A HuxVM implementation: something that runs a deployed program with a gas budget.
+///
+/// Two implement it: the interpreter ([`crate::engine::Interpreter`]), which nodes run, and the
+/// reference ([`crate::reference::Reference`]), the oracle the interpreter is held to. Generic
+/// code (the differential tests, and from S10 the fuzz targets) runs both through this trait.
+///
+/// G4 · S5 adds the transaction the program reads, when the host interface that reads it exists.
+pub trait Vm {
+    /// Validates the deployed program `program`, then runs it with `gas` to spend.
+    ///
+    /// An invalid program is refused before anything runs, with the rule it broke. A valid one
+    /// always produces an [`Outcome`]: nothing a program does can make this panic, loop forever
+    /// or allocate more than [`crate::profile::MAX_MEMORY`] for its memory.
+    fn run(&self, program: &[u8], gas: u64) -> Result<Outcome, Refusal>;
+}
 
 /// How a program run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

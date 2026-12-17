@@ -51,6 +51,12 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   66 riscv-tests rv64ui and rv64um tests that the profile admits. The vectors are built
   reproducibly by `crates/hux-vm/tests/conformance/build.sh` and committed; CI does not build
   them. Each also checks the test assembler, word for word, against LLVM's encodings.
+- **G4 · S4, the interpreter and the `Vm` trait**: `engine::Interpreter` and `engine::Loaded`, a
+  flat loop over decoded instructions that charges one comparison per block and never recurses,
+  with its own memory module. It equals the reference on outcome and gas over a random corpus,
+  at each run's exact gas threshold, and passes the 66 riscv-tests vectors. G4-T2's hostile
+  programs end deterministically. A 61,000-deep guest recursion runs to `StackExhausted` on a
+  64 KiB host thread. Measured at 0.9–2.7 ns per gas in release on `aarch64`.
 
 #### Changed
 - **ADR-0025, second amendment of 2026-12-17**: riscv-tests is the conformance suite.

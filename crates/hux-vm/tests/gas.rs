@@ -12,20 +12,31 @@
 //! - A random corpus of runnable programs reaches every outcome, and each completed run's gas
 //!   is its exact threshold.
 //!
-//! The interpreter's equality with the reference on all of this is G4 · S4's.
+//! Every run goes through both the reference and the interpreter, which must agree, gas
+//! included ([`run`]): the S3 cases, written for the oracle, are S4's boundary tests too.
 
 mod common;
 
 use common::asm::{Asm, reg::*};
 use common::{Rng, host, random_program};
 use hux_vm::profile::{CODE_BASE, DATA_BASE, STACK_GUARD, STACK_TOP};
-use hux_vm::{GasSchedule, Outcome, Trap, container, meter, reference, validate_program};
+use hux_vm::{
+    GasSchedule, Interpreter, Outcome, Trap, container, meter, reference, validate_program,
+};
 
 const V1: GasSchedule = GasSchedule::V1;
 
-/// Runs `bytes` on the reference with `gas`.
+/// Runs `bytes` with `gas` on the reference and on the interpreter, asserts that they agree,
+/// gas included, and returns the outcome. So every case in this file is also a differential
+/// test of the interpreter (G4 · S4).
 fn run(bytes: &[u8], gas: u64) -> Outcome {
-    reference::run(bytes, gas, &V1)
+    let oracle = reference::run(bytes, gas, &V1);
+    let fast = Interpreter::new(V1)
+        .load(bytes)
+        .expect("a valid program")
+        .run(gas);
+    assert_eq!(fast, oracle, "the interpreter disagrees at budget {gas}");
+    oracle
 }
 
 /// What instantiating `bytes` costs under V1.
