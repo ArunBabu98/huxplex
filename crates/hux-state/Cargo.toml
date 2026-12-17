@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 hux-crypto.workspace = true
 hux-types.workspace = true
+hux-vm.workspace = true
 redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true

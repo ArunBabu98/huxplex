@@ -75,8 +75,25 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
     1.53 ns per gas: the worst case is straight-line code itself, and the median is 0.89 ns.
   - V1 is frozen when G4 closes, after the calibration has run on the CI matrix. ADR-0025 is
     amended to record the schedule's shape.
+- **G4 · S6, code resources**:
+  - A transaction deploys a HuxVM program by creating its code resource, in one canonical form.
+    The program's id is the resource's commitment, and `deployed_program` finds a program by that
+    id, through the same lookup as any live resource. Stores, snapshots and `state_root` are
+    unchanged, and a snapshot with programs restores and runs them, on both stores.
+  - New refusals: `NonCanonicalCode`; `InvalidProgram`, which carries the `validate_program`
+    refusal; and `CodeNotSpendable`, whatever the proof. Redeploying a live program is
+    `OutputNotFresh`.
+  - Deployment is charged per byte through the weight's `bytes` dimension.
+  - Every new resource must now encode within `MAX_RESOURCE_LEN` (`OutputTooLarge`). That is the
+    bound every store reads resources back under, and the largest programs would have exceeded it.
+  - Creating resources under a program comes with S7, together with spending them.
 
 #### Changed
+- **The STF reads each input's resource before its proof's kind** (G4 · S6). A code resource is
+  refused as `CodeNotSpendable` whatever its proof. A program proof on an input that fails an
+  earlier input check (not live, wrong nullifier, spent) now reports that fault rather than
+  `ProgramLogicUnavailable`. Valid transactions are unaffected, and the G3 replay root is
+  unchanged.
 - **ADR-0025, third amendment of 2026-12-17**: the gas schedule's shape follows its calibration.
   Branches, `jal` and `jalr` form a cost class of their own. Byte costs are charged per started
   32-byte chunk. `hash` has a fixed cost. D7's prices for loads, stores, multiplies and divides

@@ -1,6 +1,8 @@
-//! Huxplex — the HRM ledger, gate **G3**
-//! ([plan](../../../docs/18-implementation-plan/06-g3-hrm-state.md),
+//! Huxplex — the HRM ledger, gates **G3** and **G4**
+//! ([G3 plan](../../../docs/18-implementation-plan/06-g3-hrm-state.md),
+//! [G4 plan](../../../docs/18-implementation-plan/07-g4-huxvm-execution.md),
 //! [ADR-0024](../../../docs/adr/0024-g3-ledger-foundations.md),
+//! [ADR-0025](../../../docs/adr/0025-g4-huxvm-foundations.md),
 //! [HRM spec](../../../docs/15-specifications/03-hrm-state-transition.md)).
 //!
 //! The global state is the pair `(CommitmentSet, NullifierSet)` (HRM spec §1). Each set is
@@ -20,12 +22,14 @@
 //! | S6 · blocks, genesis, the ledger | [`ledger`] |
 //! | S7 · the ledger on disk, and a full consistency audit | [`store::redb`], [`store::audit()`] |
 //! | S8 · witness pruning and snapshots | [`ledger::Ledger::prune_witnesses`], [`snapshot`] |
+//! | G4 · S6 · code resources: deploying a program, finding it, never consuming it | [`logic`], [`stf`] |
 //!
 //! # Layering
 //!
-//! `hux-state → hux-types → hux-crypto`. Hashes come from `hux-crypto`'s `Hasher` in a registered
-//! domain, and encodings from `hux-types`' one `Codec`. This crate names neither `blake3` nor
-//! `postcard` (`scripts/check-primitive-encapsulation.sh`).
+//! `hux-state → hux-vm → hux-types → hux-crypto`, each also directly below. `hux-vm` validates a
+//! program at deploy and runs it (G4); it never sees the ledger. Hashes come from `hux-crypto`'s
+//! `Hasher` in a registered domain, and encodings from `hux-types`' one `Codec`. This crate names
+//! neither `blake3` nor `postcard` (`scripts/check-primitive-encapsulation.sh`).
 
 pub mod builder;
 pub mod error;

@@ -70,14 +70,18 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::InputNotLive { .. } => "InputNotLive",
         InvalidTx::WrongNullifier { .. } => "WrongNullifier",
         InvalidTx::AlreadySpent { .. } => "AlreadySpent",
+        InvalidTx::CodeNotSpendable { .. } => "CodeNotSpendable",
         InvalidTx::UnknownLogic { .. } => "UnknownLogic",
         InvalidTx::MalformedOwner { .. } => "MalformedOwner",
         InvalidTx::MissingWitness { .. } => "MissingWitness",
         InvalidTx::UnusedWitness { .. } => "UnusedWitness",
         InvalidTx::OutputEphemeral { .. } => "OutputEphemeral",
         InvalidTx::OutputSuiteMismatch { .. } => "OutputSuiteMismatch",
+        InvalidTx::OutputTooLarge { .. } => "OutputTooLarge",
         InvalidTx::OutputLogicUnavailable { .. } => "OutputLogicUnavailable",
         InvalidTx::OutputMalformedOwner { .. } => "OutputMalformedOwner",
+        InvalidTx::NonCanonicalCode { .. } => "NonCanonicalCode",
+        InvalidTx::InvalidProgram { .. } => "InvalidProgram",
         InvalidTx::OutputNotFresh { .. } => "OutputNotFresh",
         InvalidTx::OutputAlreadySpent { .. } => "OutputAlreadySpent",
         InvalidTx::Unbalanced { .. } => "Unbalanced",
@@ -262,6 +266,16 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         refused(&p, &spent, &build(&[a.clone()], &[alice], split(), none)),
         InvalidTx::AlreadySpent { input: 0 },
     );
+    // A code resource is never consumed, whatever the proof (G4 · S6).
+    let deployed = code(accepting_program());
+    let stub = Stub {
+        resource: deployed.clone(),
+        spent: false,
+    };
+    expect(
+        refused(&p, &stub, &build(&[deployed], &[alice], vec![], none)),
+        InvalidTx::CodeNotSpendable { input: 0 },
+    );
     let foreign = Resource {
         logic_ref: [0x77; 32],
         ..a.clone()
@@ -333,15 +347,28 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
             &|r: &mut Resource| r.suite = AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1),
             InvalidTx::OutputSuiteMismatch { output: 1 },
         ),
+        // A resource no store could read back: over MAX_RESOURCE_LEN encoded (G4 · S6).
+        (
+            &|r: &mut Resource| r.data = vec![0; 64 * 1024],
+            InvalidTx::OutputTooLarge { output: 1 },
+        ),
         (
             &|r: &mut Resource| r.logic_ref = [0x77; 32],
             InvalidTx::OutputLogicUnavailable { output: 1 },
         ),
-        // G4 · S1: code logic is reserved, not yet evaluable, so D8 still refuses it. G4 · S6
-        // changes this case, when the state transition learns code resources.
+        // Code logic is evaluable since G4 · S6, but only in the canonical form: this one keeps
+        // a transfer's label, quantity and nonce.
         (
             &|r: &mut Resource| r.logic_ref = code_logic(),
-            InvalidTx::OutputLogicUnavailable { output: 1 },
+            InvalidTx::NonCanonicalCode { output: 1 },
+        ),
+        // The canonical form, holding something that is not a program.
+        (
+            &|r: &mut Resource| *r = code(b"not a program".to_vec()),
+            InvalidTx::InvalidProgram {
+                output: 1,
+                reason: hux_vm::Refusal::TruncatedHeader { len: 13 },
+            },
         ),
         (
             &|r: &mut Resource| r.data = b"not a key".to_vec(),
@@ -429,7 +456,7 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         );
     }
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 26, "variants produced: {produced:?}");
+    assert_eq!(produced.len(), 30, "variants produced: {produced:?}");
 }
 
 #[test]

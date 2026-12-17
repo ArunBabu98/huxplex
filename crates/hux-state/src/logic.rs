@@ -14,9 +14,27 @@
 //! ML-DSA's security does not rest on hiding it, and a hidden key would need a transaction field
 //! the frozen layout does not have.
 //!
-//! Program logic (HuxVM) is G4's. Until then a program proof is refused (decision D9), and no
-//! resource may be created under a logic the ledger cannot evaluate (D8), so every live resource
-//! stays spendable.
+//! # Code resources (G4)
+//!
+//! A deployed HuxVM program is a **code resource** ([ADR-0025 §4]): a resource in one canonical
+//! form, under [`code_logic`], whose `data` is the program as deployed.
+//!
+//! ```text
+//! CodeResource(program) = Resource { suite, logic_ref: CODE_LOGIC_V1, label: 0³², quantity: 0,
+//!                                    data: program, nonce: 0, ephemeral: false }
+//! program id            = ResourceCommitment(CodeResource(program))
+//! ```
+//!
+//! Deploying is creating one ([`code_resource`]); the program's id is its commitment
+//! ([`program_id`]), and finding a program is looking up a live resource ([`deployed_program`]).
+//! A code resource is never consumable, so a deployed program stays deployed. Nothing about code
+//! needs a table, a set or a store format of its own (G4 plan D17).
+//!
+//! Running a program when a resource under it is consumed is G4 · S7's: until then a program
+//! proof is refused (G3 decision D9), and no resource may be created under a program, because
+//! D8 requires every live resource to stay spendable.
+//!
+//! [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
 
 use std::sync::OnceLock;
 
@@ -26,9 +44,11 @@ use hux_crypto::{
 };
 use hux_types::{
     codec::{from_canonical, to_canonical},
-    consensus::{Amount, Hash32, MAX_RESOURCE_LEN, Resource},
+    consensus::{Amount, Hash32, MAX_RESOURCE_LEN, Resource, ResourceCommitment},
     wire::WirePublicKey,
 };
+
+use crate::{error::StoreError, stf::StateView};
 
 /// `H(builtin-logic, "signature")`: the `logic_ref` of every signature-logic resource.
 pub fn signature_logic() -> Hash32 {
@@ -41,14 +61,61 @@ pub fn signature_logic() -> Hash32 {
 ///
 /// A program's id is its code resource's commitment, and a resource under that program names
 /// the id as its `logic_ref`. A code resource itself is never consumable, so a deployed program
-/// stays deployed. Until G4 · S6 teaches the state transition about code resources, nothing may
-/// be created under this logic: plan decision D8 refuses any output whose logic the ledger
-/// cannot evaluate, and this value is reserved, not yet evaluable.
+/// stays deployed. See the [module documentation](self).
 ///
 /// [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
 pub fn code_logic() -> Hash32 {
     static REF: OnceLock<Hash32> = OnceLock::new();
     *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"code"))
+}
+
+/// The code resource that deploys `program` in `suite`: the one canonical form (see the
+/// [module documentation](self)). Its commitment is the program's id.
+pub fn code_resource(suite: AlgoSuite, program: Vec<u8>) -> Resource {
+    Resource {
+        suite,
+        logic_ref: code_logic(),
+        label: [0; 32],
+        quantity: 0,
+        data: program,
+        nonce: 0,
+        ephemeral: false,
+    }
+}
+
+/// The id `program` has once deployed in `suite`: its code resource's commitment. A resource
+/// under the program names this as its `logic_ref`.
+pub fn program_id(suite: AlgoSuite, program: &[u8]) -> Hash32 {
+    code_resource(suite, program.to_vec()).commitment().0
+}
+
+/// Whether `resource` is a code resource: under [`code_logic`]. Such a resource is never
+/// consumable (`CodeNotSpendable`).
+pub fn is_code(resource: &Resource) -> bool {
+    resource.logic_ref == code_logic()
+}
+
+/// Whether a code resource is in the canonical form, [`code_resource`]`(resource.suite,
+/// resource.data)`: every field but the suite and the program fixed. A non-canonical code
+/// resource is refused at deploy (`NonCanonicalCode`), so a program has exactly one id per suite.
+pub fn is_canonical_code(resource: &Resource) -> bool {
+    is_code(resource)
+        && resource.label == [0; 32]
+        && resource.quantity == 0
+        && resource.nonce == 0
+        && !resource.ephemeral
+}
+
+/// The program deployed as `id`: the bytes of the live code resource whose commitment is `id`.
+/// `None` if no resource is live under that commitment, or if the one that is is not code, so
+/// a signature-logic resource's commitment never names a program.
+///
+/// This is the whole of program lookup (G4 plan D17): code needs no index of its own.
+pub fn deployed_program(view: &dyn StateView, id: &Hash32) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(view
+        .live_resource(&ResourceCommitment(*id))?
+        .filter(is_code)
+        .map(|resource| resource.data))
 }
 
 /// The v1 transparent `spender_binding`, `H(spender-binding, network)`: the same for every

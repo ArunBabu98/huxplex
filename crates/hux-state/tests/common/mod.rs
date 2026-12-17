@@ -19,7 +19,7 @@ use hux_crypto::{
 use hux_state::{
     builder,
     ledger::{GenesisConfig, Ledger, Proposal},
-    logic::owned_resource,
+    logic::{code_resource, owned_resource},
     params::LedgerParams,
     smt::reference_root,
     state::PendingState,
@@ -53,6 +53,40 @@ pub fn key(seed: u8) -> Keypair {
 /// A signature-logic resource owned by `owner`.
 pub fn owned(owner: &Keypair, label: Hash32, quantity: u128, nonce: u64) -> Resource {
     owned_resource(suite(), owner.public_key(), label, quantity, nonce)
+}
+
+// ─── Programs (G4 · S6) ──────────────────────────────────────────────────────────────────────
+
+/// `addi a0, zero, 1`.
+pub const LI_A0_1: u32 = 0x0010_0513;
+/// `addi a7, zero, 0`: the host function id of `exit`.
+pub const LI_A7_EXIT: u32 = 0x0000_0893;
+/// `ecall`.
+pub const ECALL: u32 = 0x0000_0073;
+/// `addi t0, t0, 1`: filler, to make programs of a given size.
+pub const NOP_ADD: u32 = 0x0012_8293;
+
+/// An `HXRV` container running `words` from the first, with `data` and a 16-byte stack.
+pub fn program_with(words: &[u32], data: &[u8]) -> Vec<u8> {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    hux_vm::container::encode(0, &code, data, 0, 16)
+}
+
+/// The smallest program that accepts: `exit(1)`.
+pub fn accepting_program() -> Vec<u8> {
+    program_with(&[LI_A0_1, LI_A7_EXIT, ECALL], &[])
+}
+
+/// A valid program of `words` instructions that accepts, `seed` making it distinct.
+pub fn program_of(words: usize, seed: u8) -> Vec<u8> {
+    let mut code = vec![NOP_ADD; words.saturating_sub(3)];
+    code.extend([LI_A0_1, LI_A7_EXIT, ECALL]);
+    program_with(&code, &[seed])
+}
+
+/// The canonical code resource deploying `program` in the fixtures' suite.
+pub fn code(program: Vec<u8>) -> Resource {
+    code_resource(suite(), program)
 }
 
 /// A sealed, signed transfer.

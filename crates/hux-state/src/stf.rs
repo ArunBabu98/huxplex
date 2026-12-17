@@ -20,14 +20,28 @@
 //! | 3 | one nullifier and one proof per input | `NullifierCount`, `ProofCount` | HRM §2.3 |
 //! | 4 | no repeated input, nullifier or output | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | HRM §2.5, D8 |
 //! | 5 | declared weight = computed weight, within limits | `WeightMismatch`, `OverLimit` | HRM §2.8, D10 |
-//! | 6 | each input: a signature proof, live, its nullifier, unspent, signature logic, a valid owner key, its witness present | `ProgramLogicUnavailable` … `MissingWitness` | HRM §2.4, §2.6, D9 |
+//! | 6 | each input: live, its nullifier, unspent, not code, a signature proof, signature logic, a valid owner key, its witness present | `InputNotLive` … `MissingWitness` | HRM §2.4, §2.6, D9; G4 D11 |
 //! | 7 | every witness is used by some input | `UnusedWitness` | D10 (every byte is accounted for) |
-//! | 8 | each output: not ephemeral, the transaction's suite, signature logic, a valid owner key, fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8 |
+//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program), fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8; G4 D4, D11 |
 //! | 9 | per label, Σ consumed = Σ created | `Unbalanced`, `BalanceOverflow` | HRM §2.7, ADR-0024 §4 |
 //! | 10 | each input's witness verifies under its owner key in `tx:v1` | `BadWitness` | HRM §2.6, §3 |
 //!
 //! HRM §2.9, causal validity, is a block property in v1: the frozen `TxBody` carries no causal
 //! stamp (D10, D11).
+//!
+//! # Code resources (G4 · S6)
+//!
+//! A transaction deploys a program by creating its code resource
+//! ([`crate::logic::code_resource`]). Check 8 accepts one only in the canonical form
+//! (`NonCanonicalCode`) and only if its program passes [`hux_vm::validate_program`]
+//! (`InvalidProgram`, with the rule it broke). Redeploying a live program is `OutputNotFresh`,
+//! like any live resource. Deployment is charged per byte by the weight's `bytes` dimension: the
+//! program is in the encoded transaction, every byte of it. A code resource is never an input
+//! (`CodeNotSpendable`), whatever its proof.
+//!
+//! Every new resource, code or not, must also fit [`MAX_RESOURCE_LEN`] encoded
+//! (`OutputTooLarge`): that is the bound every store and snapshot decodes a resource under, so a
+//! larger one could be created but never read back.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,13 +49,15 @@ use hux_crypto::{publickey::PublicKey, signaturescheme::SignatureSchemeId, suite
 use hux_types::{
     codec::Codec,
     consensus::{
-        Hash32, LogicProof, Nullifier, Resource, ResourceCommitment, Transaction, TxWeight,
+        Hash32, LogicProof, MAX_RESOURCE_LEN, Nullifier, Resource, ResourceCommitment, Transaction,
+        TxWeight,
     },
 };
+use hux_vm::{Refusal, validate_program};
 
 use crate::{
     error::StoreError,
-    logic::{owner_key, signature_logic, spender_binding},
+    logic::{is_canonical_code, is_code, owner_key, signature_logic, spender_binding},
     params::{LedgerParams, WeightLimits, WeightTotals},
 };
 
@@ -101,6 +117,8 @@ pub enum InvalidTx {
     WrongNullifier { input: usize },
     #[error("input {input} is already spent")]
     AlreadySpent { input: usize },
+    #[error("input {input} is a code resource: a deployed program is never consumed (G4 D4)")]
+    CodeNotSpendable { input: usize },
     #[error("input {input} is under a logic this ledger cannot evaluate")]
     UnknownLogic { input: usize },
     #[error("input {input} names no valid owner key of the transaction's scheme")]
@@ -113,10 +131,18 @@ pub enum InvalidTx {
     OutputEphemeral { output: usize },
     #[error("output {output}'s suite is not the transaction's")]
     OutputSuiteMismatch { output: usize },
+    #[error(
+        "output {output} encodes to more than {MAX_RESOURCE_LEN} bytes, so no store could read it back"
+    )]
+    OutputTooLarge { output: usize },
     #[error("output {output} is under a logic this ledger cannot evaluate (D8)")]
     OutputLogicUnavailable { output: usize },
     #[error("output {output} names no valid owner key of the transaction's scheme (D8)")]
     OutputMalformedOwner { output: usize },
+    #[error("output {output} is a code resource not in the canonical form (G4 D4)")]
+    NonCanonicalCode { output: usize },
+    #[error("output {output} deploys an invalid program: {reason} ({})", reason.rule())]
+    InvalidProgram { output: usize, reason: Refusal },
     #[error("output {output} is already live (D8)")]
     OutputNotFresh { output: usize },
     #[error("output {output}'s nullifier is already spent: it could never be spent again (D8)")]
@@ -252,13 +278,11 @@ pub fn validate(
     }
     check_limits(params, &params.tx_limits, &WeightTotals::from(weight))?;
 
-    // 6. Inputs.
+    // 6. Inputs. The resource first, then what may consume it: a code resource is refused
+    // whatever its proof, so that verdict never depends on the proof's kind (G4 D11).
     let mut consumed = Vec::with_capacity(inputs);
     let mut signers: Vec<(usize, PublicKey)> = Vec::with_capacity(inputs);
     for (input, (commitment, nullifier)) in body.consumed.iter().zip(&body.nullifiers).enumerate() {
-        let LogicProof::Signature { witness } = body.proofs[input] else {
-            return Err(InvalidTx::ProgramLogicUnavailable { input }.into());
-        };
         let resource = view
             .live_resource(commitment)?
             .ok_or(InvalidTx::InputNotLive { input })?;
@@ -268,6 +292,12 @@ pub fn validate(
         if view.is_spent(nullifier)? {
             return Err(InvalidTx::AlreadySpent { input }.into());
         }
+        if is_code(&resource) {
+            return Err(InvalidTx::CodeNotSpendable { input }.into());
+        }
+        let LogicProof::Signature { witness } = body.proofs[input] else {
+            return Err(InvalidTx::ProgramLogicUnavailable { input }.into());
+        };
         if resource.logic_ref != signature_logic() {
             return Err(InvalidTx::UnknownLogic { input }.into());
         }
@@ -317,12 +347,15 @@ pub fn validate(
 
 /// Why a new resource (a transaction output, or a genesis allocation) is refused, before it is
 /// given its position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NewResourceFault {
     Ephemeral,
     SuiteMismatch,
+    TooLarge,
     LogicUnavailable,
     MalformedOwner,
+    NonCanonicalCode,
+    InvalidProgram(Refusal),
     NotFresh,
     AlreadySpent,
 }
@@ -333,17 +366,24 @@ impl NewResourceFault {
         StfError::Invalid(match self {
             NewResourceFault::Ephemeral => InvalidTx::OutputEphemeral { output },
             NewResourceFault::SuiteMismatch => InvalidTx::OutputSuiteMismatch { output },
+            NewResourceFault::TooLarge => InvalidTx::OutputTooLarge { output },
             NewResourceFault::LogicUnavailable => InvalidTx::OutputLogicUnavailable { output },
             NewResourceFault::MalformedOwner => InvalidTx::OutputMalformedOwner { output },
+            NewResourceFault::NonCanonicalCode => InvalidTx::NonCanonicalCode { output },
+            NewResourceFault::InvalidProgram(reason) => {
+                InvalidTx::InvalidProgram { output, reason }
+            }
             NewResourceFault::NotFresh => InvalidTx::OutputNotFresh { output },
             NewResourceFault::AlreadySpent => InvalidTx::OutputAlreadySpent { output },
         })
     }
 }
 
-/// D8: a new resource is non-ephemeral, in `suite`, under signature logic with an owner key of
-/// `scheme`, and fresh: not live, and its nullifier never spent. A store failure is returned as
-/// itself, never as a fault.
+/// D8: a new resource is non-ephemeral, in `suite`, storable (its encoding fits
+/// [`MAX_RESOURCE_LEN`]), under a logic the ledger evaluates, and fresh: not live, and its
+/// nullifier never spent. The logics are signature logic, with an owner key of `scheme`, and code
+/// (G4 D4), canonical and holding a valid program; the cheap form check comes before the
+/// program's linear validation. A store failure is returned as itself, never as a fault.
 pub(crate) fn check_new_resource(
     params: &LedgerParams,
     view: &dyn StateView,
@@ -358,11 +398,20 @@ pub(crate) fn check_new_resource(
     if resource.suite != suite {
         return Err(F::SuiteMismatch.into());
     }
-    if resource.logic_ref != signature_logic() {
-        return Err(F::LogicUnavailable.into());
+    if resource.encode().len() > MAX_RESOURCE_LEN {
+        return Err(F::TooLarge.into());
     }
-    if !owner_key(resource).is_some_and(|key| key.scheme == scheme) {
-        return Err(F::MalformedOwner.into());
+    if resource.logic_ref == signature_logic() {
+        if !owner_key(resource).is_some_and(|key| key.scheme == scheme) {
+            return Err(F::MalformedOwner.into());
+        }
+    } else if is_code(resource) {
+        if !is_canonical_code(resource) {
+            return Err(F::NonCanonicalCode.into());
+        }
+        validate_program(&resource.data).map_err(F::InvalidProgram)?;
+    } else {
+        return Err(F::LogicUnavailable.into());
     }
     if view.live_resource(&resource.commitment())?.is_some() {
         return Err(F::NotFresh.into());
