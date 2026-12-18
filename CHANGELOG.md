@@ -222,6 +222,10 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   stack costs 512 gas to instantiate, not 9,152.
   - Every gas pin is re-blessed; state roots are unchanged.
   - The gas limits' rationale now uses 4.2 ns per gas: a CI `x86_64` runner measured 4.17.
+- **`hash`'s fixed price 76 → 121 and `verify_witness`'s per-chunk price 41 → 45** (ADR-0025,
+  sixth amendment; G4 · S10a). A faster CPU in CI's `x86_64` pool (1.83 ns per anchor) measured
+  109.4 and 40.1 anchors; the fourth amendment's rule raises both. Every gas pin is re-blessed;
+  no outcome and no state root moves. The calibration prints each runner's CPU model.
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
   now at least the worst measured on any machine plus 10 %, rounded up.
   - Control 3 → 4.

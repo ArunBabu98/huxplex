@@ -107,6 +107,29 @@ fn ns_per_cold_kib() -> f64 {
     samples[2]
 }
 
+/// The CPU this runs on, as the OS names it, or `"unknown"`. Printed with the report, because a
+/// CI architecture is not one machine: GitHub's `x86_64` runners mix CPU generations, and a price
+/// can be set by one of them (ADR-0025, sixth amendment).
+fn cpu_model() -> String {
+    let linux = || {
+        let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        info.lines()
+            .find(|line| line.starts_with("model name") || line.starts_with("Model"))
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, name)| name.trim().to_owned())
+    };
+    let macos = || {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    linux()
+        .or_else(macos)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 /// The gas `bytes` is charged on `view` under `schedule`, run to its exit.
 fn gas(schedule: &GasSchedule, bytes: &[u8], view: &TxView<'_>) -> u64 {
     let loaded = Interpreter::new(*schedule).load(bytes).expect("valid");
@@ -512,7 +535,8 @@ fn calibrate() {
     };
 
     // ── report ──
-    println!("\nanchor: {anchor:.3} ns per base instruction (straight-line)");
+    println!("\ncpu: {}", cpu_model());
+    println!("anchor: {anchor:.3} ns per base instruction (straight-line)");
     println!("\nper operation, ns:");
     for (name, ns) in [
         ("memory instruction", per_instruction(&memory)),

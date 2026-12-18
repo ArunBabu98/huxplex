@@ -141,7 +141,7 @@ const RANDOM_PROGRAMS: u64 = 1_000;
 
 /// The digest of the random corpus's records. A change is a change to validation, execution or
 /// gas, or to the generator.
-const RANDOM_DIGEST: &str = "13d658675c4301beed19a7e7454ec9a3786bcf261b51b795239cf79d81af354c";
+const RANDOM_DIGEST: &str = "7dd16c6d17f2c4702b404711fcf4a40b073eb32e126882c3944f72f4ad1c06c8";
 
 #[test]
 fn g4_t1_the_random_corpus_digest_is_pinned() {

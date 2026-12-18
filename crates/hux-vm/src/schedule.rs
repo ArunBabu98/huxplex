@@ -16,7 +16,7 @@
 //! reference machine (Apple M4, `aarch64`), then G4 · S10 on every runner of the CI matrix
 //! (`x86_64` and `aarch64` Linux, `aarch64` macOS), twice each. One gas is the time of one base
 //! instruction in straight-line code in the interpreter, the **anchor**: 1.6 ns on the reference
-//! machine, 2.1–4.2 ns on the runners. Every other price is its operation's time in anchors, and
+//! machine, 1.8–4.2 ns on the runners, whose `x86_64` pool mixes CPU generations. Every other price is its operation's time in anchors, and
 //! **V1 is at least the worst time measured on any of those machines, plus 10 %, rounded up**
 //! ([ADR-0025's fourth amendment](../../../docs/adr/0025-g4-huxvm-foundations.md)):
 //!
@@ -29,10 +29,10 @@
 //! | divide or remainder | 4 | 1.56 | | 〃: hardware dividers elsewhere are far slower |
 //! | host call, fixed | 8 | 6.08 | M4 | |
 //! | per chunk copied | 1 | 0.27 | | |
-//! | `hash`, fixed beyond the call | 76 | 68.5 | `aarch64` Linux | a digest's finalisation |
+//! | `hash`, fixed beyond the call | 121 | 109.4 | `x86_64` Linux | deriving the domain's key, and a digest's finalisation |
 //! | per chunk hashed | 18 | 16.1 | `aarch64` Linux | BLAKE3 |
 //! | `verify_witness`, fixed | 30,576 | 27,796 | `aarch64` Linux | one ML-DSA-44 verification |
-//! | per chunk of signed body | 41 | 36.9 | `x86_64` Linux | encoding and hashing the body |
+//! | per chunk of signed body | 45 | 40.1 | `x86_64` Linux | encoding and hashing the body |
 //! | instantiation, fixed | 106 | 95.5 | `aarch64` Linux | |
 //! | per deployed byte | 2 | 1.19 | `aarch64` Linux | validating and decoding it |
 //! | per KiB of memory | 8 | 6.77 | M4 | zeroing it on a reused, resident arena (S10a) |
@@ -152,10 +152,10 @@ impl GasSchedule {
         divide: 4,
         host_base: 8,
         copy_per_chunk: 1,
-        hash_base: 76,
+        hash_base: 121,
         hash_per_chunk: 18,
         verify_base: 30_576,
-        verify_per_chunk: 41,
+        verify_per_chunk: 45,
         instantiate_base: 106,
         instantiate_per_byte: 2,
         instantiate_per_kib: 8,

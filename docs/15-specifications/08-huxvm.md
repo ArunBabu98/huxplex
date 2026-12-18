@@ -270,11 +270,11 @@ gas; it can never wrap into a small charge.
 | instantiation | `base + per_byte · deployed_len + per_kib · ⌈memory_len / 1024⌉` | 106; 2 per container byte; 8 per KiB of `data_len + bss_len + stack_len` |
 | `exit`, `input_index`, `count`, `len` | `host_base` | 8 |
 | `read(…, len)` | `host_base + copy · chunks(len)` | 8 + 1 per chunk |
-| `hash(src, len, dst)` | `host_base + hash_base + hash_chunk · chunks(len)` | 8 + 76 + 18 per chunk |
-| `verify_witness(w, key, key_len)` | `host_base + verify_base + copy · chunks(key_len) + verify_chunk · chunks(len(Codec(TxBody)))` | 8 + 30,576 + 1 per key chunk + 41 per body chunk |
+| `hash(src, len, dst)` | `host_base + hash_base + hash_chunk · chunks(len)` | 8 + 121 + 18 per chunk |
+| `verify_witness(w, key, key_len)` | `host_base + verify_base + copy · chunks(key_len) + verify_chunk · chunks(len(Codec(TxBody)))` | 8 + 30,576 + 1 per key chunk + 45 per body chunk |
 
 **How V1 was set.** One gas is the time of one base instruction in straight-line code in the
-interpreter: the **anchor**, 1.6 ns on the reference machine (Apple M4) and 2.1–4.2 ns on the CI
+interpreter: the **anchor**, 1.6 ns on the reference machine (Apple M4) and 1.8–4.2 ns on the CI
 runners. Every other price is its operation's time in anchors. **Every V1 price is at least the
 worst time measured for its operation on any of the four machines (`x86_64` and `aarch64` Linux,
 `aarch64` macOS, the M4), in that machine's anchors, plus 10 %, rounded up**
@@ -289,16 +289,20 @@ every CI runner and fails if one exceeds V1.
 | memory, multiply, divide | 2, 2, 4 | 1.01, 1.31, 1.56 | (floors from D7's starting shape) |
 | host call, fixed | 8 | 6.08 | M4 |
 | per chunk copied | 1 | 0.27 | |
-| `hash`, fixed | 76 | 68.5 | `aarch64` Linux |
+| `hash`, fixed | 121 | 109.4 | `x86_64` Linux (a faster CPU of the pool) |
 | per chunk hashed | 18 | 16.1 | `aarch64` Linux |
 | `verify_witness`, fixed | 30,576 | 27,796 | `aarch64` Linux |
-| per chunk of signed body | 41 | 36.9 | `x86_64` Linux |
+| per chunk of signed body | 45 | 40.1 | `x86_64` Linux (the same) |
 | instantiation, fixed | 106 | 95.5 | `aarch64` Linux |
 | per deployed byte | 2 | 1.19 | `aarch64` Linux |
 | per KiB of memory | 8 | 6.77 (zeroing a reused arena) | M4 |
 
 ML-DSA-44 verification costs about twice as much, relative to the interpreter, on `aarch64`
-Linux as elsewhere, and its price covers that.
+Linux as elsewhere, and its price covers that. A CI architecture is not one machine: GitHub's
+`x86_64` runners mix CPU generations, from 1.8 to 4.2 ns per anchor. On the fastest, the
+interpreter gains more than BLAKE3 does, so `hash`'s fixed cost there is 109 anchors, and that
+runner sets two prices ([ADR-0025, sixth amendment](../adr/0025-g4-huxvm-foundations.md)). The
+calibration prints each runner's CPU model.
 
 **Memory is priced warm** (S10a, [ADR-0025, fifth amendment](../adr/0025-g4-huxvm-foundations.md)).
 Linux maps fresh memory lazily, and the first touch of a page costs 100–120 anchors a KiB on the

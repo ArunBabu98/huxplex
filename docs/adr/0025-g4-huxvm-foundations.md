@@ -9,8 +9,9 @@
   call runs; riscv-tests is the conformance suite; and the gas schedule's shape follows its
   calibration. Amended a fourth time on 2026-12-18: V1's prices are raised to cover every
   architecture of the CI matrix. Amended a fifth time on 2026-12-18: the interpreter reuses
-  program memory across runs, and memory is priced on that warm path, 8 a KiB rather than 143
-  (the amendments below).
+  program memory across runs, and memory is priced on that warm path, 8 a KiB rather than 143.
+  Amended a sixth time on 2026-12-18: two prices raised for a faster `x86_64` runner (the
+  amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -574,6 +575,39 @@ The alternatives rejected were:
 
 **V1 is still frozen when G4 closes.** This amendment changes one price before that, and nothing
 has been deployed, so no gas figure changes for anyone.
+
+## Amendment — 2026-12-18: two prices raised for a faster `x86_64` runner
+
+The fourth amendment's rule applies to every machine the CI matrix runs on. The `x86_64` leg is
+not one machine: GitHub's runners for it mix CPU generations. S10 saw 2.1–3.0 ns per anchor
+there, S10a's first run 4.17, and its second 1.83 (CI run
+[50262945837](https://github.com/ArunBabu98/huxplex/actions/runs/50262945837)). On that fastest
+CPU the interpreter gains more than BLAKE3 and the body's encoding do. So two operations cost
+more there, in its own anchors, than on any machine measured before, and the strict calibration
+failed:
+
+| price | V1 | measured there, in anchors | rule (+10 %, up) | now |
+|---|---:|---:|---:|---:|
+| `hash`, fixed beyond the call | 76 | 109.4 (200 ns) | 121 | **121** |
+| `verify_witness`, per chunk of signed body | 41 | 40.1 (73.5 ns) | 45 | **45** |
+
+The second did not exceed V1, but it was inside the rule's 10 % margin, so the rule raises it
+too. Every other price met the rule on that runner, memory included (4 a KiB against 8).
+
+`hash`'s fixed cost is about 200 ns on that runner, as on `aarch64` Linux: deriving the domain's
+key and finalising a digest. Only the anchor differs, at 1.8 ns rather than 2.6. Nothing about
+the measurement is noise, so the price follows it.
+
+Every gas pin is re-blessed. No outcome moves: the random corpus's tally is unchanged, and the
+golden and example corpora differ only in gas. The replay's tip moves; its state root does not.
+The calibration now prints each runner's CPU model, so the hardware behind each price is on
+record.
+
+**What this shows about V1's freeze.** A price is set by the worst machine measured, and the
+matrix can hand the next run a machine no run has measured. Before G4 closes, the rule raises
+V1. After it closes, V1 cannot change, and a new CPU that exceeds it would fail the strict
+calibration with no remedy inside V1. What the gate does then is a decision of its own, raised
+with the owner; it is not made here.
 
 ## Links
 

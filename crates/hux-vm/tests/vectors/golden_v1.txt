@@ -1,8 +1,8 @@
 # G4-T1's golden corpus (crates/hux-vm/tests/determinism.rs): every program of the
 # hand-written corpus against the fixture's two views at two budgets. A changed line
 # is a change to execution or gas: a fork. Rewritten only with HUX_BLESS=1.
-hash_lock view 0 gas 20000: Accepted { gas: 1368 } verified []
-hash_lock view 0 gas 1000000: Accepted { gas: 1368 } verified []
+hash_lock view 0 gas 20000: Accepted { gas: 1413 } verified []
+hash_lock view 0 gas 1000000: Accepted { gas: 1413 } verified []
 hash_lock view 1 gas 20000: Rejected { code: 0, gas: 1147 } verified []
 hash_lock view 1 gas 1000000: Rejected { code: 0, gas: 1147 } verified []
 two_of_three view 0 gas 20000: Rejected { code: 2, gas: 1683 } verified []
@@ -45,7 +45,7 @@ rust_hash_lock view 0 gas 20000: Rejected { code: 0, gas: 1620 } verified []
 rust_hash_lock view 0 gas 1000000: Rejected { code: 0, gas: 1620 } verified []
 rust_hash_lock view 1 gas 20000: Rejected { code: 0, gas: 1620 } verified []
 rust_hash_lock view 1 gas 1000000: Rejected { code: 0, gas: 1620 } verified []
-rust_hash_lock_v1 view 0 gas 20000: Accepted { gas: 3755 } verified []
-rust_hash_lock_v1 view 0 gas 1000000: Accepted { gas: 3755 } verified []
+rust_hash_lock_v1 view 0 gas 20000: Accepted { gas: 3800 } verified []
+rust_hash_lock_v1 view 0 gas 1000000: Accepted { gas: 3800 } verified []
 rust_hash_lock_v1 view 1 gas 20000: Rejected { code: 0, gas: 1262 } verified []
 rust_hash_lock_v1 view 1 gas 1000000: Rejected { code: 0, gas: 1262 } verified []
