@@ -113,21 +113,40 @@ fn ns_per_cold_kib() -> f64 {
 /// CI architecture is not one machine: GitHub's `x86_64` runners mix CPU generations, and a price
 /// can be set by one of them (ADR-0025, sixth amendment).
 fn cpu_model() -> String {
-    let linux = || {
-        let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-        info.lines()
-            .find(|line| line.starts_with("model name") || line.starts_with("Model"))
-            .and_then(|line| line.split_once(':'))
-            .map(|(_, name)| name.trim().to_owned())
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+    // The value of the first `/proc/cpuinfo` line whose key is `key`.
+    let field = |key: &str| {
+        cpuinfo.as_deref()?.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == key).then(|| v.trim().to_owned())
+        })
     };
-    let macos = || {
-        let out = std::process::Command::new("sysctl")
-            .args(["-n", "machdep.cpu.brand_string"])
+    // A command's trimmed standard output, if it ran and printed anything.
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
             .output()
             .ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
     };
+    // `x86_64` Linux names its CPU in `/proc/cpuinfo`; some `aarch64` kernels do too.
+    let linux = || field("model name").or_else(|| field("Model"));
+    // Other `aarch64` Linux kernels give only numeric ids there, and `lscpu` names the core.
+    let lscpu = || {
+        run("lscpu", &[])?.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == "Model name").then(|| v.trim().to_owned())
+        })
+    };
+    // Failing that, the ids themselves (implementer 0x41 is Arm Ltd; the part names the core).
+    let arm_ids = || {
+        let (implementer, part) = (field("CPU implementer")?, field("CPU part")?);
+        Some(format!("Arm implementer {implementer}, part {part}"))
+    };
+    let macos = || run("sysctl", &["-n", "machdep.cpu.brand_string"]);
     linux()
+        .or_else(lscpu)
+        .or_else(arm_ids)
         .or_else(macos)
         .unwrap_or_else(|| "unknown".to_owned())
 }
