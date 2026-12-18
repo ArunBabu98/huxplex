@@ -3,8 +3,8 @@
 //!
 //! Shared by path: `hux-vm`'s tests run them against a fixed view (the golden corpus, G4-T1), and
 //! `hux-state`'s tests deploy them and spend resources under them through the ledger, which is
-//! where "works as intended" is decided (`hux-state/tests/examples.rs`). The HuxVM spec (G4 ·
-//! S11) documents them from here.
+//! where "works as intended" is decided (`hux-state/tests/examples.rs`). The HuxVM spec
+//! (`docs/15-specifications/08-huxvm.md` §12) documents them from here.
 //!
 //! | program | a resource under it is spent when… | its `data` | the arguments |
 //! |---|---|---|---|

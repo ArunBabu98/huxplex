@@ -20,13 +20,20 @@ elaborates it into a checklist.
 
 A v1 release is "done" when **all** of these are true and tested:
 
-> **Progress against this list, re-audited 2026-12-16: 11 of 21 boxes**, each green in CI on the
+> **Progress against this list, re-audited 2026-12-18: 11 of 21 boxes**, each green in CI on the
 > three-architecture matrix: the cryptography and encoding section in full, the transport, and
-> the four ledger boxes (G3, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). Everything else, meaning execution, consensus, the
-> devnet, economy and operability, is unbuilt. (The 2026-09-23 audit counted 3, the three
-> primitives; the 2026-12-15 audit 7.) Evidence: [`../20-completion/`](../20-completion/).
+> the four ledger boxes (G3, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). Consensus, the devnet, economy and operability are
+> unbuilt. (The 2026-09-23 audit counted 3, the three primitives; the 2026-12-15 audit 7.)
+> Evidence: [`../20-completion/`](../20-completion/).
 >
-> The count is of boxes, not effort. The remaining boxes are G4, G6 and G7, among them
+> **G4 adds no box, and changes two.** The ledger section allowed program logic to be stubbed,
+> and G3 stubbed it closed. G4 builds it instead: HuxVM program logic, its gas in `TxWeight`,
+> and parallel validation, green on the matrix (run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR [#31](https://github.com/ArunBabu98/huxplex/pull/31);
+> [ADR-0025](../adr/0025-g4-huxvm-foundations.md), [08 — HuxVM](08-huxvm.md)). The two boxes
+> below say so. G4 also measures the parallel-execution speedup the metrics box and exit
+> criterion 3 need (G4-T5), but exporting metrics is G7's, so that box stays open.
+>
+> The count is of boxes, not effort. The remaining boxes are G6's and G7's, among them
 > consensus, the largest and riskiest gate, so 11 of 21 overstates how far through v1 the work
 > is.
 
@@ -47,14 +54,18 @@ A v1 release is "done" when **all** of these are true and tested:
       Jellyfish shape, owned code rather than the `jmt` crate
       ([ADR-0024](../adr/0024-g3-ledger-foundations.md) §3), on redb (§2). G3-T1, T2, T5
 - [x] Transaction STF with signature-logic (eUTXO subset); HuxVM program-logic MAY be stubbed:
-      G3, ten ordered checks ([03 §2](03-hrm-state-transition.md)); program logic is stubbed
-      **closed**, refused with a named error (plan D9). G3-T1, T3
+      G3, ten ordered checks ([03 §2](03-hrm-state-transition.md)), with program logic stubbed
+      **closed** (G3 plan D9). G3-T1, T3. **Program logic is built at G4**, not stubbed:
+      programs are code resources run by HuxVM, an RV64IM interpreter of our own
+      ([03 §3.2](03-hrm-state-transition.md), [08](08-huxvm.md)); the STF has thirteen ordered
+      checks. G4-T1, T2, T3
 - [x] Post-finality signature pruning (witnesses excluded from `TxId`): witness exclusion proven
       (G2-T3, G2b); pruning and snapshot restore built at G3 (plan D12–D13), the finalized height
       supplied by the caller until G6. G3-T4
 - [x] Multi-dimensional `TxWeight` accounting: G3, all five dimensions computed, declared weight
-      required to equal it, per-transaction and per-block limits (plan D10). `wasm_gas` is 0 until
-      HuxVM (G4), and `causal_complexity` is 0 because transactions carry no causal stamp
+      required to equal it, per-transaction and per-block limits (plan D10). `wasm_gas` is
+      program gas from G4, held equal to what the programs consume (G4 D8); `causal_complexity`
+      is 0 because transactions carry no causal stamp
 
 ### Consensus & networking
 - [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md))
@@ -72,7 +83,9 @@ A v1 release is "done" when **all** of these are true and tested:
 
 ### Operability & research output
 - [ ] Validator key custody per [ADR-0014](../adr/0014-validator-key-management.md)
-- [ ] Metrics export: PQ signature overhead, block time, parallel-execution speedup, state growth
+- [ ] Metrics export: PQ signature overhead, block time, parallel-execution speedup, state growth.
+      The speedup is measured by G4-T5 and printed in CI on every architecture; exporting it is
+      G7's
 - [ ] Basic governance parameter voting (param changes only)
 
 ## 3. Explicitly OUT of scope for v1
@@ -99,7 +112,9 @@ consensus-critical path:
 2. All §2 checkboxes are checked, each backed by tests in CI.
 3. A short **research report** is published from the exported metrics (PQ overhead, throughput,
    parallel speedup) — v1's actual deliverable is *data*, per the readme's "the chain is a dataset
-   generator."
+   generator." The parallel speedup is G4-T5's measurement (ADR-0025 §1): on a block at the
+   weight limits, 1.56× on the reference machine, and in CI 1.07× on `x86_64`, 1.57× on
+   `aarch64` Linux and 1.29× on macOS. Parallel validation is in v1, so no RFC was needed.
 4. A security self-review of the consensus + crypto path is complete (external audit is a
    *mainnet* gate, not a v1 gate).
 
@@ -113,6 +128,8 @@ additions are exactly the failure mode this document exists to prevent.
 ### Open Questions
 - Is even *basic staking + slashing* too much for a first devnet milestone, or the right minimum
   to study the economic questions? (Could split into v1a "chain" / v1b "economy".)
-- Should HuxVM program-logic be in v1 at all, or is signature-logic-only the honest MVP (with
-  HuxVM as v1.x)?
+- ~~Should HuxVM program-logic be in v1 at all, or is signature-logic-only the honest MVP (with
+  HuxVM as v1.x)?~~ **Answered by [ADR-0025](../adr/0025-g4-huxvm-foundations.md) §1
+  (2026-12-17): in v1**, with parallel validation, which exit criterion 3 needs. It was already
+  permitted by §2 ("MAY be stubbed"), so the scope did not change.
 - What exact metrics constitute a publishable v1 research report (defines "done" criterion #3)?

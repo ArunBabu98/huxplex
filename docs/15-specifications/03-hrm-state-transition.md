@@ -7,13 +7,17 @@
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 >
-> **Status (2026-12-16).** 🟢 **Built for a single shard with signature logic** at G3, in
-> `crates/hux-state`. All five gate tests are green in CI on the three-architecture matrix (run
-> [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). That covers
-> §1 state, §2 the transition function, §3.1 signature logic, §4 blocks, §5 genesis,
-> §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
-> 🟡 **Specified, unbuilt:** §3.2 program logic (G4; until then refused, never accepted), the
-> frontier half of §8 and its slashing (G6), and more than one shard (§9).
+> **Status (2026-12-18).** 🟢 **Built for a single shard** at G3 (signature logic) and G4
+> (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
+> tests are green in CI on the three-architecture matrix (run
+> [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)), and so are G4's
+> (run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
+> [#31](https://github.com/ArunBabu98/huxplex/pull/31)). That covers §1 state, §2 the transition
+> function, §3.1 signature logic, §3.2 program logic, §4 blocks and their parallel validation,
+> §5 genesis, §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
+> 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing (G6), and more than one
+> shard (§9). G4 closes once this spec task is green in CI and the owner has decided S10a, a
+> proposal that could lower one gas price ([HuxVM spec §6.3](08-huxvm.md)).
 >
 > The v1 choices come from two places. [ADR-0024](../adr/0024-g3-ledger-foundations.md) (D1–D4,
 > accepted) adds the transaction's `outputs`, specifies the sparse Merkle set, and fixes the
@@ -21,6 +25,12 @@
 > (D5–D13, accepted 2026-12-16) fixes `tx_root`, `state_root`, freshness, the program-logic stub,
 > weight accounting, the ledger/consensus split, pruning and snapshots. This spec cites them by
 > number. G3 closed 2026-12-16.
+>
+> G4 extends it. [ADR-0025](../adr/0025-g4-huxvm-foundations.md) (accepted 2026-12-17) makes
+> programs resources, fixes the engine and its gas, and makes validation parallel with sequential
+> semantics. The [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md#decisions)
+> (D6–D18) fixes the details; this spec cites them as *G4 D*n. The VM itself is specified in
+> [08 — HuxVM](08-huxvm.md).
 
 ### Where each part is built
 
@@ -30,12 +40,15 @@
 | 2 | The validity predicate, application | `stf.rs` (`validate`), `state.rs` (`PendingState::apply`) | `tests/stf.rs` (every `InvalidTx`), **G3-T1**, **G3-T3** |
 | 2.3 | Weight | `stf.rs` (`computed_weight`, `check_limits`), `params.rs` | `tests/stf.rs`, the builder's fixed-point test |
 | 3.1 | Signature logic | `logic.rs` | `tests/stf.rs` |
+| 3.2 | Code resources, program logic, program gas | `logic.rs`, `stf.rs` (`check_new_resource`, `run_programs`), `builder.rs`; the VM in `hux-vm` ([08](08-huxvm.md)) | `tests/code.rs`, `tests/programs.rs` (**G4-T2**), `tests/examples.rs` (**G4-T1**) |
 | 4, 5 | Blocks, genesis | `ledger.rs`; `hux-types/src/consensus/block.rs` (`tx_root`) | `tests/ledger.rs` (every `InvalidBlock`), **G3-T2**, replay to a pinned root |
+| 4.1 | Parallel validation | `parallel.rs`, `ledger.rs` (`check_block`, `propose`) | `tests/parallel.rs` (**G4-T4**, **G4-T5**), the `parallel_block` fuzz target |
 | 6 | Determinism | the above, `smt.rs` (`take_diff`) | **G3-T2** |
 | 7 | Pruning, snapshots | `store/{mod,memory,redb}.rs`, `snapshot.rs` | **G3-T4**, `tests/snapshot.rs` |
 | — | Durable, crash-consistent storage | `store/redb.rs`, `store/audit.rs` | **G3-T5**, `tests/redb.rs` |
 
-`scripts/g3-gate.sh` runs the gate tests by name; it is a step of the CI matrix job.
+`scripts/g3-gate.sh` and `scripts/g4-gate.sh` run the gate tests by name; each is a step of the
+CI matrix job.
 
 ## 1. State
 
@@ -77,14 +90,17 @@ A block applies an ordered list of transactions to state: `apply(state, [tx]) ->
 (ADR-0011), and the decoder MUST have checked that `outputs[i]` opens `body.created[i]` for
 every `i` ([01 §3.2](01-data-model-and-encoding.md)).
 
-### 2.1 Validity: ten ordered checks
+### 2.1 Validity: thirteen ordered checks
 
 `validate(params, state, tx)` is a pure function of the ledger parameters, read access to
-state, and the transaction. A transaction is valid iff all ten checks pass. The checks MUST be
+state, and the transaction. A transaction is valid iff every check passes. G3 had ten; G4
+dispatched check 6 on the proof's kind, extended check 8 to code and program resources, and
+added 11 and 12 for programs and their gas. Check 7 moved to 13, because a program may use any
+witness, so which are used is known only after the programs have run (G4 D11, D12). The checks MUST be
 evaluated **in this order**, and a transaction MUST be reported invalid with the error of the
 **first** check it fails: peers score each other on the verdict, so the verdict must be
 deterministic too. Cheap and structural checks come first and signature verification last, so a
-malformed or unbalanced transaction never costs an ML-DSA verification.
+malformed or unbalanced transaction never costs an ML-DSA verification or a program run.
 
 Indices below are positions in `body.consumed` (input `i`), `body.created` and `outputs`
 (output `j`), and `witnesses`.
@@ -95,12 +111,15 @@ Indices below are positions in `body.consumed` (input `i`), `body.created` and `
 | 2 | at least one input: `|consumed| ≥ 1` | `NoInputs` | D7 |
 | 3 | `|nullifiers| = |consumed|` and `|proofs| = |consumed|` | `NullifierCount`, `ProofCount` | one nullifier and one proof per input |
 | 4 | no repeat within `consumed`, within `nullifiers`, or within `created` | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | no in-transaction double spend; D8 |
-| 5 | `body.weight` **equals** the computed weight (§2.3), and that weight is within every per-transaction limit | `WeightMismatch`, `OverLimit(dimension)` | D10 |
-| 6 | for each input `i`, in order: (a) `proofs[i]` is a signature proof; (b) `consumed[i]` is live, giving resource `rᵢ`; (c) `nullifiers[i] = Nullifier(rᵢ, spender_binding)`; (d) `nullifiers[i]` ∉ NullifierSet; (e) `rᵢ.logic_ref = SIGNATURE_LOGIC_V1`; (f) `rᵢ.data` is one canonical public key of the suite's scheme; (g) the proof's witness index is `< |witnesses|` | (a) `ProgramLogicUnavailable` (D9), (b) `InputNotLive`, (c) `WrongNullifier`, (d) `AlreadySpent`, (e) `UnknownLogic`, (f) `MalformedOwner`, (g) `MissingWitness` | §3 |
-| 7 | every witness is referenced by some input's proof | `UnusedWitness` | every byte is accounted for (D10) |
-| 8 | for each output `j`, in order (D8): (a) not ephemeral; (b) its suite is `body.suite`; (c) its `logic_ref` is `SIGNATURE_LOGIC_V1`; (d) its `data` is one canonical public key of the suite's scheme; (e) its commitment is not live; (f) its nullifier is not spent | (a) `OutputEphemeral`, (b) `OutputSuiteMismatch`, (c) `OutputLogicUnavailable`, (d) `OutputMalformedOwner`, (e) `OutputNotFresh`, (f) `OutputAlreadySpent` | D8 |
+| 5 | `body.weight` **equals** the computed weight (§2.3), and that weight is within every per-transaction limit | `WeightMismatch`, `OverLimit(dimension)` | D10; G4 D8 |
+| 6 | for each input `i`, in order: (a) `consumed[i]` is live, giving resource `rᵢ`; (b) `nullifiers[i] = Nullifier(rᵢ, spender_binding)`; (c) `nullifiers[i]` ∉ NullifierSet; (d) `rᵢ` is not a code resource; (e) `proofs[i]`'s kind is `rᵢ`'s logic's: a signature proof under `SIGNATURE_LOGIC_V1`, a program proof under any other `logic_ref`; then, for a signature proof, (f) `rᵢ.data` is one canonical public key of the suite's scheme and (g) the proof's witness index is `< |witnesses|`; for a program proof, (h) `rᵢ.logic_ref` names a live code resource | (a) `InputNotLive`, (b) `WrongNullifier`, (c) `AlreadySpent`, (d) `CodeNotSpendable`, (e) `ProofKindMismatch`, (f) `MalformedOwner`, (g) `MissingWitness`, (h) `ProgramNotDeployed` | §3; G4 D11 |
+| 7 | *moved to 13 (G4 D11)* | | |
+| 8 | for each output `j`, in order: (a) not ephemeral; (b) its suite is `body.suite`; (c) its encoding fits `MAX_RESOURCE_LEN`; (d) by its logic: under `SIGNATURE_LOGIC_V1`, its `data` is one canonical public key of the suite's scheme; under `CODE_LOGIC_V1`, it is in the canonical code form (§3.2) and its program is valid ([08 §4](08-huxvm.md)); under any other `logic_ref`, that program is live; (e) its commitment is not live; (f) its nullifier is not spent | (a) `OutputEphemeral`, (b) `OutputSuiteMismatch`, (c) `OutputTooLarge`, (d) `OutputMalformedOwner`, `NonCanonicalCode`, `InvalidProgram { reason }`, `OutputProgramUnavailable`, (e) `OutputNotFresh`, (f) `OutputAlreadySpent` | D8; G4 D4, D11 |
 | 9 | for every label `L`: Σ `quantity` of inputs with `L` = Σ `quantity` of outputs with `L`, summed in `u128` | `BalanceOverflow` (a sum overflows), else `Unbalanced` for the smallest unbalanced label | ADR-0024 §4 |
-| 10 | each input's witness verifies, under `rᵢ`'s owner key, over `Codec(TxBody)` in context `huxplex-{network}:tx:v1` | `BadWitness` | §3.1 |
+| 10 | each signature input's witness verifies, under `rᵢ`'s owner key, over `Codec(TxBody)` in context `huxplex-{network}:tx:v1` | `BadWitness` | §3.1 |
+| 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share (§3.2) | `ProgramRejected { code }`, `ProgramTrapped { trap }`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
+| 12 | the gas the programs consumed equals the declared `wasm_gas` | `GasMismatch` | G4 D8 |
+| 13 | every witness is used: referenced by a signature proof, or verified successfully by a program's `verify_witness` | `UnusedWitness` | every byte is accounted for (D10); G4 D12 |
 
 Notes on the checks:
 
@@ -109,13 +128,28 @@ Notes on the checks:
 - **Check 6(b)** is what refuses a second spend of the same input in one block: the first
   transaction's application removed the commitment, so the second reports `InputNotLive`
   (G3-T1).
+- **Check 6(d)** refuses a code resource whatever its proof, so that verdict never depends on
+  the proof's kind. A deployed program stays deployed.
 - **Check 8** keeps every live resource spendable. A re-created spent resource, or a resource
-  under a logic v1 cannot evaluate, would be a live commitment no one can ever consume. Ephemeral
-  resources exist for intents, which [v1 scope](06-v1-scope.md) §3 excludes.
+  under a logic v1 cannot evaluate, would be a live commitment no one can ever consume. So a
+  resource under a program may be created only while that program is live; `state` is the state
+  before this transaction, so a program deployed by a transaction is not yet live for that
+  transaction's own outputs. A later transaction, in the same block or after, may use it.
+  Redeploying a live program is `OutputNotFresh`, like any live resource. (c) is the bound every
+  store and snapshot decodes a resource under, so a larger resource could be created but never
+  read back. Ephemeral resources exist for intents, which [v1 scope](06-v1-scope.md) §3
+  excludes.
 - **Check 9** admits no mint or burn in v1. Supply is created only at genesis (§5), so per-label
   supply is constant on every chain (G3-T3).
 - **Check 10**: several inputs owned by one key MAY share one witness. Each distinct
   `(witness, key)` pair is verified once.
+- **Checks 11–13** come last because they are the most expensive: a malformed, unbalanced or
+  badly signed transaction never runs a program.
+- **Replaced at G4 · S7.** G3 refused every program proof with `ProgramLogicUnavailable`, an
+  unknown input logic with `UnknownLogic`, and an output under a logic other than signature
+  logic with `OutputLogicUnavailable` (G3 D9). Those refusals are gone: a program proof under
+  signature logic is now `ProofKindMismatch`, a program proof naming no deployed program
+  `ProgramNotDeployed`, and an output under no live program `OutputProgramUnavailable`.
 
 `validate` MUST NOT read a clock, draw randomness, or iterate over an unordered collection.
 Store failures (I/O, corruption) are reported apart from invalidity (`StfError::Store` vs
@@ -142,7 +176,8 @@ Every transaction's weight is computed, never trusted:
 bytes             = len(Codec(Transaction))    witnesses and outputs included
 inputs            = |body.consumed|
 outputs           = |body.created|
-wasm_gas          = 0                          no VM before G4
+wasm_gas          = body.weight.wasm_gas if any proof is a program proof, else 0
+                                               (taken as declared; check 12 holds it to the gas consumed)
 causal_complexity = 0                          the frozen TxBody carries no causal stamp (§8)
 
 scalar_weight = bytes·c_bytes + inputs·c_inputs + outputs·c_outputs
@@ -163,18 +198,27 @@ the body. The devnet values (`LedgerParams::devnet`) are:
 | | `bytes` | `inputs` | `outputs` | `wasm_gas` | `causal_complexity` | scalar |
 |---|---|---|---|---|---|---|
 | coefficient | 1 | 10 | 5 | 2 | 3 | — |
-| per transaction | 1 MiB (`MAX_TRANSACTION_LEN`) | 256 | 256 | 0 | 0 | 2,000,000 |
-| per block | 16 MiB | 8,192 | 8,192 | 0 | 0 | 20,000,000 |
+| per transaction | 1 MiB (`MAX_TRANSACTION_LEN`) | 256 | 256 | 1,000,000 | 0 | 2,000,000 |
+| per block | 16 MiB | 8,192 | 8,192 | 10,000,000 | 0 | 20,000,000 |
 
 A one-input, two-output transfer weighs 5,340 B, mostly the two 1,312-byte owner keys and the
 2,420-byte ML-DSA-44 signature. The limits are starting values, to be tuned from the
 measurements v1 exists to produce.
 
+**Program gas (G4 D8).** `wasm_gas` keeps its frozen name and means program gas: what the
+transaction's programs consume under the gas schedule ([08 §6](08-huxvm.md)). Only running them
+can tell it, so check 5 takes it as declared and holds it to the limits before anything runs,
+and check 12 holds the declaration to the gas consumed. A builder finds the value by a dry run.
+At the coefficient of 2, each gas limit is the whole scalar limit, so neither is looser than the
+other; a transaction that uses any bytes is held a little below its gas limit by the scalar.
+Deployment is charged by `bytes`: the program is in the encoded transaction.
+
 ## 3. Resource logic (validity predicates)
 
 Each resource names a `logic_ref` (hash of its controlling logic). Consuming a resource requires
-showing its logic is satisfied (§2.1 check 6). Creating one requires that its logic is one the
-ledger can evaluate (check 8).
+showing its logic is satisfied (§2.1 checks 6, 10, 11). Creating one requires that its logic is
+one the ledger can evaluate (check 8). v1 has three kinds of logic: signature logic (§3.1), code
+(§3.2, never consumable), and programs (§3.2).
 
 Logic evaluation MUST be a pure function of on-chain data and the provided witness: no clocks,
 no network, no randomness outside the protocol-provided beacon.
@@ -198,16 +242,59 @@ unlinkability**: anyone can compute a resource's nullifier. Unlinkable spends ne
 nullifier key and ZK (R-B8), outside v1. A shielded suite replaces the constant at the same
 position in the nullifier's input ([01 §3.1](01-data-model-and-encoding.md)).
 
-### 3.2 Program logic: full HRM 🟡 (G4)
+### 3.2 Program logic: full HRM 🟢 (G4)
 
-The proof is a HuxVM (deterministic WASM, [ADR-0008](../adr/0008-vm-engine.md)) execution that
-MUST return `accept` given `(resource, tx_context, witness)`. Execution is metered by `wasm_gas`;
-non-termination or running out of gas means reject.
+**Programs are resources (ADR-0025 §4, G4 D4).** A program is deployed by creating its **code
+resource**:
 
-**Until G4, program logic is stubbed closed (D9).** A `LogicProof::Program` is refused with
-`ProgramLogicUnavailable`, never treated as satisfied. No resource may be created under a logic
-other than `SIGNATURE_LOGIC_V1` (D8), so no live resource waits on an evaluator that does not
-exist.
+```
+CodeResource(program) = Resource { suite: the transaction's,
+                                   logic_ref: CODE_LOGIC_V1 = H("huxplex:builtin-logic:v1", "code"),
+                                   label: 0³², quantity: 0, data: program, nonce: 0, ephemeral: false }
+program id            = ResourceCommitment(CodeResource(program))
+```
+
+A code resource MUST be in exactly this form (`NonCanonicalCode`) and hold a program the HuxVM
+validity rule accepts (`InvalidProgram { reason }`, [08 §4](08-huxvm.md)). It can never be
+consumed (`CodeNotSpendable`), so a deployed program stays deployed. Finding a program is
+`live_resource(program id)`, the lookup an input already uses: code needs no table, no new set,
+and no change to `state_root`, the store formats or the snapshot format (G4 D17).
+
+**Resources under a program.** A resource whose `logic_ref` is neither builtin names a program:
+`logic_ref = program id`. It may be created only while that program is live (check 8), so every
+live resource stays spendable. Consuming it takes a `LogicProof::Program { bytes }`, whose bytes
+are the program's **arguments**. Like every proof they are inside `TxId`, so they cannot carry a
+signature over the body; signatures stay in `witnesses`, and a program checks one with the
+`verify_witness` host function.
+
+**Running (check 11).** For each program input, in input order, the program runs once, from its
+entry point, against a read-only view of the transaction: its id, every input and output
+resource, and this input's arguments ([08 §7](08-huxvm.md)). It sees no state, block, height or
+time (G4-T3), so validity still depends only on the transaction and the content and liveness of
+its inputs, and G3-T2's order independence holds. A program accepts only by `exit(1)`; any other
+code is `ProgramRejected { code }`, and a trap, running out of gas or exhausting its stack are
+`ProgramTrapped { trap }`, `OutOfGas` and `StackExhausted`, each at its input. The first program
+that does not accept decides the error.
+
+**Gas (G4 D8, D10).** `body.weight.wasm_gas` is the transaction's budget, shared by its program
+inputs: each runs on what the earlier ones left, and each is charged its instantiation every
+time. Once every program has accepted, the total MUST equal the declaration (check 12). v1 has no
+fees, so an out-of-gas transaction is simply invalid: it is never included, nothing is charged,
+and a block that includes one is invalid. The bound is the defence: the most a transaction's
+programs can cost a validator is the per-transaction gas limit (§2.3).
+
+**Witnesses (G4 D12).** A witness that a program verifies with result 1 counts as used, whether or
+not that program then accepts. One that nothing uses is `UnusedWitness` (check 13).
+
+**The node keeps the deployed bytes (G4 D13).** Each execution validates, meters and loads the
+program as deployed. A node MAY cache the loaded form; that is not consensus, and instantiation is
+charged whether or not it was cached. A stored program that no longer validates cannot be the
+transaction's fault, since it was validated when it was deployed: it is reported as store
+corruption, never as a verdict.
+
+**Reserved.** `LogicProof` kind 3 is reserved for proof-verified logic, a succinct proof that a
+program run off-chain accepted, and the codec refuses it until a later ADR defines it
+(ADR-0025 §5). No inference or other non-reproducible computation runs in consensus.
 
 ## 4. Blocks 🟢
 
@@ -223,7 +310,7 @@ transaction. An invalid block changes nothing.
 | 4 | the causal stamp does not regress below `T`'s (§8) | `CausalRegression` |
 | 5 | `tx_root` is the body's (below) | `TxRootMismatch` |
 | 6 | the body's summed **computed** weight is within every block limit (§2.3) | `OverLimit(dimension)` |
-| 7 | every transaction is valid against the state left by those before it, and is applied in order (§2) | `Transaction { index, error }` |
+| 7 | every transaction is valid against the state left by those before it, and is applied in order (§2), validated in parallel (§4.1) | `Transaction { index, error }` |
 | 8 | `state_root` is the resulting state's (§1) | `StateRootMismatch` |
 
 Applying a block to a store with no genesis is refused (`NoGenesis`).
@@ -241,7 +328,48 @@ Duplicating the odd node would let two different bodies share a root (CVE-2012-2
 Witnesses are not committed: they are outside `TxId` ([01 §3.2](01-data-model-and-encoding.md)),
 so a header stays verifiable after they are pruned.
 
-**What the ledger does not check (D11).** The QC's signatures, phase and quorum; the proposer's
+### 4.1 Parallel validation 🟢 (G4 D1, D18)
+
+**Sequential application is the only definition.** A block is valid iff applying its
+transactions one by one, in block order, succeeds. The first error, its index, the state changes
+and `state_root` are defined by that and nothing else. A node validates in three phases that
+produce exactly the same result:
+
+1. **Resolve** (sequential). Map every commitment the block creates to its output. Resolve every
+   consumed commitment, and every program a program input names, to its content: from that map,
+   or from the state the block builds on. Liveness is not checked; a commitment found nowhere
+   stays unresolved.
+2. **Compute** (parallel). One job per transaction: verify each `(witness, key)` pair its
+   signature inputs name, and run its programs on its declared gas. A job reads only the
+   transaction and resolved content, and writes only its own result, placed by position. A job
+   does nothing for a transaction that fails check 5, so every job is bounded by the
+   per-transaction limits, gas included, even where no block limit was checked first (a
+   proposal).
+3. **Apply** (sequential). The STF of §2 in block order, unchanged except that checks 10 and 11
+   first look for the transaction's result. A result that is absent, or placed for another
+   position, is computed inline.
+
+**Why it is exact.** A commitment is the hash of a resource's content, and a program's id is its
+code resource's commitment, so a commitment names one content wherever it is found. Compute
+evaluates pure functions of (transaction, content), and Apply consults a result only where the
+sequential STF would compute it, after every earlier check has established that the inputs and
+programs are live with that content. So Apply *is* the sequential STF: there are no conflicts to
+detect and nothing to abort. Block-STM and TCHAO are not needed for HRM v1
+([ADR-0009](../adr/0009-parallel-execution.md), amended).
+
+The worker count is a node setting, never consensus: one worker and sixty-four give the same
+result. A worker that panics is a node bug, re-raised as a panic, never a verdict. The sequential
+path stays as the oracle. **G4-T4** compares the two on 48 seeded blocks (chained spends, a deploy
+and its use in one block, double spends, rejections and out-of-gas at random positions) at 1, 2,
+4 and 8 workers and at the machine's parallelism, and checks that no result was computed inline.
+**G4-T5** measures the speedup on a block at the weight limits (2,316 ML-DSA transfers, a tenth of
+them program spends): 1.56× at 10 workers on the reference machine, and in CI 1.07× on `x86_64`
+(4 workers), 1.57× on `aarch64` Linux (4) and 1.29× on macOS (3). What bounds it is Apply, which
+is sequential by definition.
+
+### 4.2 What the ledger does not check (D11)
+
+The QC's signatures, phase and quorum; the proposer's
 eligibility; whether a stamp is ahead of the frontier it claims. Each needs a validator set or a
 view of the network, which consensus has ([04](04-consensus-spec.md), G6). The ledger is the pure
 function `(state, block) → state'` that consensus calls.
@@ -274,6 +402,11 @@ store is refused (`AlreadyInitialized`).
   function of the sets by construction (§1). The state changes a block commits are an exact diff
   from the parent state, so they are identical too, not just the root. **G3-T2** applies 24
   random orders of 12 transactions and compares the whole commit.
+- Program execution is bit-identical across architectures: same verdict, same gas, same
+  `state_root`. **G4-T1** pins it four ways (a golden corpus, a digest over 1,000 random
+  programs, the example programs through the ledger, and a replay with deployments and program
+  spends to a pinned tip), identical on `x86_64`, `aarch64` and `arm64`
+  ([08 §10](08-huxvm.md)).
 
 ## 7. Pruning and snapshots 🟢
 

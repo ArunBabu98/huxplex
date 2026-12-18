@@ -183,6 +183,21 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   - Locally, 10 minutes per target found nothing; on CI the fuzz job runs each for 60 s.
   - On the matrix, G4-T1…T5 green on all three runners, G4-T1's pins identical on each;
     G4-T5 1.07× (`x86_64`), 1.57× (`aarch64` Linux), 1.29× (macOS) with the new V1.
+- **G4 · S11, the specs**: a new normative
+  [HuxVM spec](docs/15-specifications/08-huxvm.md), written from the code. It covers:
+  - the instruction set, and what is refused, by name;
+  - the `HXRV` v1 container and its framing rules;
+  - validity, and the machine;
+  - the boundary rule that defines gas, and the schedule V1 with the measurement behind each
+    price;
+  - the host interface v1 and its reserved ids;
+  - outcomes and trap names, how determinism is held, the Rust build flags, and the example
+    programs.
+
+  The HRM spec now lists the thirteen ordered checks and documents program logic and parallel
+  validation as built. The data model defines `wasm_gas` as program gas. The v1 scope answers
+  whether HuxVM is in v1 (it is), and the execution-engine page carries a banner saying what G4
+  built instead of its design.
 
 #### Changed
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is

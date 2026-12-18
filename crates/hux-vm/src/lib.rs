@@ -1,7 +1,8 @@
 //! Huxplex — HuxVM, gate **G4**
 //! ([plan](../../../docs/18-implementation-plan/07-g4-huxvm-execution.md),
 //! [ADR-0025](../../../docs/adr/0025-g4-huxvm-foundations.md),
-//! [spike report](../../../docs/18-implementation-plan/07a-g4-vm-spike.md)).
+//! [spike report](../../../docs/18-implementation-plan/07a-g4-vm-spike.md);
+//! the normative [HuxVM spec](../../../docs/15-specifications/08-huxvm.md)).
 //!
 //! HuxVM runs **program logic**: a resource may be controlled by a deterministic, gas-metered
 //! program instead of a signature. A program is **RV64IM**, the RISC-V base integer
