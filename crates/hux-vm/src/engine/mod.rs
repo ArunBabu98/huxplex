@@ -5,7 +5,10 @@
 //! 1. **validate** it: [`crate::validate_program`], the consensus validity rule, which decodes it;
 //! 2. **load** it: [`Loaded::new`] computes the block-suffix costs ([`crate::meter`]) and the
 //!    instantiation charge once;
-//! 3. **run** it: [`Loaded::run`], any number of times, each with its own budget and fresh memory.
+//! 3. **run** it: [`Loaded::run`], any number of times, each with its own budget and its own
+//!    memory, initialised from the program alone. The memory's buffers are reused across runs
+//!    from a process-wide pool, so a run never pays for fresh pages (G4 · S10a; see
+//!    [`arenas_created`]).
 //!
 //! The ledger stores the program as deployed, and every execution starts from those bytes
 //! ([`Interpreter`]'s [`Vm::run`]). A node MAY keep a [`Loaded`] program and run it again: that
@@ -20,6 +23,8 @@
 
 mod exec;
 mod memory;
+
+pub use memory::arenas_created;
 
 use crate::host::TxView;
 use crate::meter;
@@ -64,8 +69,9 @@ impl Loaded {
         self.instantiation
     }
 
-    /// Runs the program against `view` with `gas` to spend, in fresh memory, and returns how it
-    /// ended and which witnesses it verified.
+    /// Runs the program against `view` with `gas` to spend, in memory initialised from the
+    /// program alone (in a pooled arena, G4 · S10a), and returns how it ended and which
+    /// witnesses it verified.
     ///
     /// It never panics and never recurses: the work is bounded by `gas`, and the native stack
     /// by a constant (see the loop's documentation in `engine/exec.rs`).

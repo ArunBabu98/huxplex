@@ -199,7 +199,24 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   whether HuxVM is in v1 (it is), and the execution-engine page carries a banner saying what G4
   built instead of its design.
 
+- **G4 · S10a, program memory reused across runs** (ADR-0025, fifth amendment), in
+  `hux_vm::engine`:
+  - The interpreter takes each run's memory from a process-wide pool of arenas. Each arena is
+    two buffers with capacity for 1 MiB, written in full once when created so their pages are
+    resident, and never freed.
+  - A run copies its data and zeroes exactly its declared bss and stack. Dropping its memory
+    returns the arena, however the run ended.
+  - `engine::arenas_created` counts arenas, as a diagnostic.
+  - `tests/arena.rs` dirties every byte an arena holds, then checks on one, 2, 4 and 8 threads
+    that later runs see only their own data and zeroes. It also checks that sequential runs
+    reuse one arena, and that the pool never holds more arenas than there were runs at once.
+    Three mutants (stale stack, stale bss, an arena not returned) are each caught.
+
 #### Changed
+- **The calibration prices memory warm** (G4 · S10a): the per-KiB price covers zeroing and
+  first touch on a reused arena. Creating an arena, fresh pages faulted in once per concurrent
+  worker, is reported apart and not priced. V1 is unchanged until the matrix has measured the
+  pooled path.
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
   now at least the worst measured on any machine plus 10 %, rounded up.
   - Control 3 → 4.

@@ -27,9 +27,13 @@
 //!   Byte-proportional calls run at two lengths; the slope is the price per chunk.
 //! - **Instantiation**: an immediate `exit` (one run is the unit), small, with 1 MiB of memory,
 //!   and as a 64 KiB program measured with its load: a validator that has not cached a program
-//!   validates and decodes it on every run. And a run that **touches** every page of 1 MiB:
-//!   fresh memory may be zeroed lazily by the OS, so its cost lands on the first store to each
-//!   page, after instantiation; the per-KiB price must cover it.
+//!   validates and decodes it on every run. And a run that **touches** every page of 1 MiB, in
+//!   case a first store to a page costs more than the zeroing did.
+//! - **Memory is measured warm** (G4 · S10a; ADR-0025, fifth amendment). The interpreter reuses
+//!   its memory arenas across runs, so every run but a worker's first finds its pages resident,
+//!   and the per-KiB price covers zeroing and first touch on that warm path. The cost of
+//!   creating an arena, fresh pages faulted in once, is measured and **reported apart, not
+//!   priced**: it is paid at most once per concurrent worker for the life of the process.
 //!
 //! Each time is the median of seven batches of at least 50 ms.
 //!
@@ -84,9 +88,8 @@ fn ns_per_run(loaded: &Loaded, view: &TxView<'_>) -> f64 {
 }
 
 /// The time, per KiB, of the first write to every 4 KiB of a fresh 64 MiB zeroed allocation,
-/// in ns: the page faults a program's memory costs when the allocator takes it straight from the
-/// OS, lazily zeroed. (Steady-state runs reuse resident memory and never show this; a validator
-/// on another allocator, or after an idle spell, may pay it on every page.)
+/// in ns: the page faults that memory taken straight from the OS costs. Since S10a no run pays
+/// this: only creating a memory arena does, once per concurrent worker. Reported, not priced.
 fn ns_per_cold_kib() -> f64 {
     const LEN: usize = 64 << 20;
     let mut samples: Vec<f64> = (0..5)
@@ -501,8 +504,11 @@ fn calibrate() {
         verify_per_chunk: up(verify_chunk_ns),
         instantiate_base: up(instantiate_base_ns),
         instantiate_per_byte: up(per_byte_ns),
-        // Zeroing, plus the worst first-touch cost seen: in a run, or on fresh pages.
-        instantiate_per_kib: up(zero_kib_ns + touch_kib_ns.max(cold_kib_ns)),
+        // Zeroing, plus first touch, on a warm arena: what every run pays (S10a). Fresh pages
+        // are an arena's creation cost, reported below and not priced.
+        // A pair's difference can come out slightly negative on a warm arena, where first
+        // touch costs nothing: noise, which must never lower the price.
+        instantiate_per_kib: up(zero_kib_ns + touch_kib_ns.max(0.0)),
     };
 
     // ── report ──
@@ -527,11 +533,17 @@ fn calibrate() {
         ("instantiation, per deployed byte", per_byte_ns),
         ("instantiation, per KiB zeroed", zero_kib_ns),
         ("instantiation, per KiB first touched", touch_kib_ns),
-        ("fresh pages, per KiB first touched", cold_kib_ns),
+        ("fresh pages, per KiB (not priced)", cold_kib_ns),
     ] {
         println!("  {name:<38} {ns:>12.3}");
     }
     println!("  (chunk = {CHUNK} bytes; short body {small_body} B, long {big_body} B)");
+    // An arena is two buffers of MAX_MEMORY, every page faulted in once when it is created.
+    let arena_kib = 2.0 * MAX_MEMORY as f64 / 1024.0;
+    println!(
+        "  creating one memory arena, once per concurrent worker (not priced): {:.3} ms",
+        cold_kib_ns * arena_kib / 1e6
+    );
 
     let workloads = [
         &base,

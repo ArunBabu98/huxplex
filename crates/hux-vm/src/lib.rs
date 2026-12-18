@@ -28,6 +28,7 @@
 //! | S5 · what a run produced: its [`Outcome`] and the witnesses it verified | [`Execution`] |
 //! | S9 · the example programs, and G4-T1's golden corpus and random-corpus digest (tests only) | `tests/common/examples.rs`, `tests/determinism.rs`, `tests/vectors/` |
 //! | S10 · the calibration held to V1 on every runner; the deploy path and the interpreter fuzzed against the reference (tests and tooling only) | `tests/calibrate.rs`, `scripts/g4-gate.sh`, `fuzz/src/vm.rs` |
+//! | S10a · program memory reused across runs from a pool of resident arenas, and priced warm | `engine/memory.rs` ([`engine::arenas_created`]), `tests/arena.rs` |
 //!
 //! # Validity is ours
 //!
