@@ -46,6 +46,11 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > gate tests green on the matrix, replay to a pinned root, snapshot restore; decisions in
 > [ADR-0024](adr/0024-g3-ledger-foundations.md) (D1–D4) and the
 > [G3 plan](18-implementation-plan/06-g3-hrm-state.md) (D5–D13), all accepted.
+> **G4**, HuxVM execution, **closed 2026-12-18** (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)): an RV64IM
+> interpreter of our own, programs as resources, parallel validation with sequential semantics;
+> all five gate tests green on the matrix; the gas schedule V1 frozen. Decisions in
+> [ADR-0025](adr/0025-g4-huxvm-foundations.md) and the
+> [G4 plan](18-implementation-plan/07-g4-huxvm-execution.md), all accepted.
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205
@@ -302,6 +307,20 @@ works.
 ## G4 · HuxVM execution
 
 **Unblocks:** G6. **Entry:** G3.
+
+> **Planned 2026-12-16, revised 2026-12-17:** [G4 plan](18-implementation-plan/07-g4-huxvm-execution.md),
+> on [ADR-0025](adr/0025-g4-huxvm-foundations.md), accepted 2026-12-17. It changes this section in
+> three ways.
+>
+> - **The engine.** It is an RV64IM interpreter we own, chosen by spike S0 over Wasm on wasmi
+>   ([report](18-implementation-plan/07a-g4-vm-spike.md); the owner chose it 2026-12-17).
+> - **The split.** It is replaced. HRM transactions declare their inputs, and programs see only
+>   their own transaction, so blocks can be validated in parallel with sequential semantics and
+>   no scheduler. **G4-T4 and G4-T5 return to G4** in that form, and TCHAO is not needed for v1.
+> - **AI.** Inference never runs in consensus: the chain verifies evidence rather than
+>   recomputing it.
+>
+> The text below is the pre-plan baseline.
 
 ### Work
 

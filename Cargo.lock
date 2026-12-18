@@ -1476,6 +1476,7 @@ dependencies = [
  "hex",
  "hux-crypto",
  "hux-types",
+ "hux-vm",
  "redb",
  "serde",
  "thiserror 2.0.20",
@@ -1489,6 +1490,16 @@ dependencies = [
  "hux-crypto",
  "postcard",
  "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "hux-vm"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hux-crypto",
+ "hux-types",
  "thiserror 2.0.20",
 ]
 

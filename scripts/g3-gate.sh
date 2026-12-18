@@ -29,11 +29,15 @@ CRASH_RUNS="${1:-5}"
 
 # ── The table ────────────────────────────────────────────────────────────────────────────────
 # gate | test file (crates/hux-state/tests/<file>.rs) | name filter | tests it must run | runs
+#
+# G4 · S7 re-runs G3-T1 and G3-T3 with resources a program controls, under the same prefixes, so
+# that a program-controlled double spend or mint fails the G3 gate it breaks: G3-T1 runs its four
+# shapes under signature logic and under a program, and G3-T3 its run under each.
 TESTS=crates/hux-state/tests
 GATES=(
-  "G3-T1 no double spend, four shapes|no_double_spend|g3_t1_|4|1"
+  "G3-T1 no double spend, four shapes, under signatures and programs|no_double_spend|g3_t1_|8|1"
   "G3-T2 determinism under permutation|ledger|g3_t2_|1|1"
-  "G3-T3 kind balance is conserved|conservation|g3_t3_|1|1"
+  "G3-T3 kind balance is conserved, under signatures and programs|conservation|g3_t3_|2|1"
   "G3-T4 pruning preserves the root; restore agrees with replay|snapshot|g3_t4_|4|1"
   "G3-T5 crash consistency|crash|g3_t5_|1|$CRASH_RUNS"
   "exit: replay from genesis to a pinned root|ledger|replay|2|1"

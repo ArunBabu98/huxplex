@@ -23,6 +23,10 @@ projects quietly substitute one design for another, so it is written down before
 | [`02-g1-crypto-core.md`](02-g1-crypto-core.md) | The agility registry, role dispatch, suite-parameterized sizes, SLH-DSA, KAT fixtures, differential tests |
 | [`03-g5-transport.md`](03-g5-transport.md) | The `libp2p-quic` spike, ML-DSA certificates, ALPN, amplification budget, swarm, DHT, gossip |
 | [`04-sequencing-and-risks.md`](04-sequencing-and-risks.md) | Critical path, what can run in parallel, the five things most likely to go wrong, and the stop conditions |
+| [`05-g2b-consensus-encoding.md`](05-g2b-consensus-encoding.md) | Beyond Layer 0: G2b, the consensus types on the one `Codec` (closed 2026-12-15) |
+| [`06-g3-hrm-state.md`](06-g3-hrm-state.md) | G3, HRM state and the single-node ledger (closed 2026-12-16) |
+| [`07-g4-huxvm-execution.md`](07-g4-huxvm-execution.md) | G4, HuxVM: gas-metered program logic, validated in parallel; engine an owned RV64IM interpreter, chosen by spike S0 (closed 2026-12-18; V1 frozen) |
+| [`07a-g4-vm-spike.md`](07a-g4-vm-spike.md) | G4 · S0: the spike report, A1 (Wasm on wasmi) against A2 (owned RV64IM); A2 chosen 2026-12-17 |
 
 ## The decisions this plan implements
 

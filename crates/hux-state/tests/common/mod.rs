@@ -1,7 +1,21 @@
 //! Shared fixtures for the `hux-state` integration tests: keys, a genesis, helpers that build
-//! and commit transactions and blocks, a fixture chain any store can hold, and temporary
-//! directories. Each test file uses a subset, hence the `allow`.
+//! and commit transactions and blocks, a fixture chain any store can hold, programs and the
+//! resources they control (G4), the example programs (G4 · S9), and temporary directories.
+//! Each test file uses a subset, hence the `allow`.
 #![allow(dead_code)]
+
+/// `hux-vm`'s test assembler (G4 plan D16), shared rather than copied: one assembler, checked
+/// against the conformance suites' encodings by `hux-vm`'s own tests.
+#[path = "../../../hux-vm/tests/common/asm.rs"]
+pub mod asm;
+
+/// `hux-vm`'s example programs (G4 · S9), shared the same way: one copy, which `hux-vm`'s tests
+/// pin and `tests/examples.rs` spends through the ledger.
+#[path = "../../../hux-vm/tests/common/examples.rs"]
+pub mod examples;
+
+/// G4-T4's chain and block generator (G4 · S8), shared with the `parallel_block` fuzz target.
+pub mod blocks;
 
 use std::{
     collections::BTreeMap,
@@ -10,6 +24,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use asm::{Asm, reg::*};
 use hux_crypto::{
     context::Network,
     signature::Keypair,
@@ -17,9 +32,9 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_state::{
-    builder,
+    builder::{self, Spend, Unlock},
     ledger::{GenesisConfig, Ledger, Proposal},
-    logic::owned_resource,
+    logic::{code_resource, owned_resource, program_id},
     params::LedgerParams,
     smt::reference_root,
     state::PendingState,
@@ -27,9 +42,10 @@ use hux_state::{
     store::{StateStore, audit, memory::MemoryStore},
 };
 use hux_types::consensus::{
-    Block, BlockHeader, BlockId, CausalStamp, Hash32, QuorumCertificate, Resource, Transaction,
-    ValidatorId, Vote, VotePhase,
+    Block, BlockHeader, BlockId, CausalStamp, Hash32, LogicProof, QuorumCertificate, Resource,
+    Transaction, ValidatorId, Vote, VotePhase,
 };
+use hux_vm::host::{self, field, object};
 
 /// The network every fixture signs for.
 pub const NET: Network = Network::Testnet;
@@ -53,6 +69,343 @@ pub fn key(seed: u8) -> Keypair {
 /// A signature-logic resource owned by `owner`.
 pub fn owned(owner: &Keypair, label: Hash32, quantity: u128, nonce: u64) -> Resource {
     owned_resource(suite(), owner.public_key(), label, quantity, nonce)
+}
+
+// ─── Programs (G4 · S6) ──────────────────────────────────────────────────────────────────────
+
+/// `addi a0, zero, 1`.
+pub const LI_A0_1: u32 = 0x0010_0513;
+/// `addi a7, zero, 0`: the host function id of `exit`.
+pub const LI_A7_EXIT: u32 = 0x0000_0893;
+/// `ecall`.
+pub const ECALL: u32 = 0x0000_0073;
+/// `addi t0, t0, 1`: filler, to make programs of a given size.
+pub const NOP_ADD: u32 = 0x0012_8293;
+
+/// An `HXRV` container running `words` from the first, with `data` and a 16-byte stack.
+pub fn program_with(words: &[u32], data: &[u8]) -> Vec<u8> {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    hux_vm::container::encode(0, &code, data, 0, 16)
+}
+
+/// The smallest program that accepts: `exit(1)`.
+pub fn accepting_program() -> Vec<u8> {
+    program_with(&[LI_A0_1, LI_A7_EXIT, ECALL], &[])
+}
+
+/// A valid program of `words` instructions that accepts, `seed` making it distinct.
+pub fn program_of(words: usize, seed: u8) -> Vec<u8> {
+    let mut code = vec![NOP_ADD; words.saturating_sub(3)];
+    code.extend([LI_A0_1, LI_A7_EXIT, ECALL]);
+    program_with(&code, &[seed])
+}
+
+/// The canonical code resource deploying `program` in the fixtures' suite.
+pub fn code(program: Vec<u8>) -> Resource {
+    code_resource(suite(), program)
+}
+
+// ─── Programs that control resources (G4 · S7) ──────────────────────────────────────────────
+
+/// A host id or constant as the assembler's `li` takes it.
+const fn id(value: u64) -> i64 {
+    value as i64
+}
+
+/// `exit(code)`: accepts for 1, rejects with `code` otherwise.
+pub fn exiting(code: i64) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.li(A0, code).host(id(host::EXIT));
+    a.build()
+}
+
+/// Traps at once: a call to the first id of the reserved verifier range, at its second
+/// instruction (`li a7` is one `addi`).
+pub fn trapping() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.host(id(*host::RESERVED.start()));
+    a.build()
+}
+
+/// `loop {}`: runs out of any budget.
+pub fn spinning() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.label("spin").j("spin");
+    a.build()
+}
+
+/// Unbounded recursion, 16 bytes of stack a frame: exhausts its 64 KiB stack in about 4,100
+/// frames, some 60,000 gas.
+pub fn recursing() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.call("f").li(A0, 1).host(id(host::EXIT));
+    a.label("f")
+        .addi(SP, SP, -16)
+        .sd(RA, SP, 8)
+        .call("f")
+        .ld(RA, SP, 8)
+        .addi(SP, SP, 16)
+        .ret();
+    a.build()
+}
+
+/// The largest owner key [`sig_lock`] reads: an encoded ML-DSA-44 key is 1,315 bytes.
+const KEY_MAX: i64 = 2040;
+
+/// Reads the arguments, which must be exactly 8 bytes, into `[sp, sp+8)`, and this input's data,
+/// at most [`KEY_MAX`] bytes, into `[sp+8, …)`, its length in `s0`; jumps to `reject` otherwise.
+fn read_witness_and_key(a: &mut Asm) {
+    a.addi(SP, SP, -(8 + KEY_MAX));
+    a.host(id(host::INPUT_INDEX)).mv(S1, A0);
+    a.li(A0, id(object::ARGS))
+        .li(A1, 0)
+        .li(A2, id(field::BYTES))
+        .host(id(host::LEN));
+    a.li(T0, 8).bne(A0, T0, "reject");
+    a.li(A0, id(object::ARGS))
+        .li(A1, 0)
+        .li(A2, id(field::BYTES))
+        .li(A3, 0)
+        .mv(A4, SP)
+        .li(A5, 8)
+        .host(id(host::READ));
+    a.li(A0, id(object::INPUTS))
+        .mv(A1, S1)
+        .li(A2, id(field::DATA))
+        .host(id(host::LEN))
+        .mv(S0, A0);
+    a.li(T0, KEY_MAX).bltu(T0, S0, "reject");
+    a.li(A0, id(object::INPUTS))
+        .mv(A1, S1)
+        .li(A2, id(field::DATA))
+        .li(A3, 0)
+        .addi(A4, SP, 8)
+        .mv(A5, S0)
+        .host(id(host::READ));
+    // verify_witness(witness, key, key_len): 1 or 0 in a0.
+    a.ld(A0, SP, 0)
+        .addi(A1, SP, 8)
+        .mv(A2, S0)
+        .host(id(host::VERIFY_WITNESS));
+}
+
+/// **A signature lock written as a program**: accepts iff witness `w` verifies under the key in
+/// this input's `data` (a `Codec(WirePublicKey)`, as signature logic stores it), where `w` is the
+/// arguments, 8 bytes little-endian ([`witness_arg`]). It exits with `verify_witness`'s answer, so
+/// a bad witness is `ProgramRejected { code: 0 }`. What signature logic does, as a program: the
+/// way the tests own program-controlled resources.
+pub fn sig_lock() -> Vec<u8> {
+    let mut a = Asm::new();
+    read_witness_and_key(&mut a);
+    a.host(id(host::EXIT));
+    a.label("reject").li(A0, 0).host(id(host::EXIT));
+    a.build()
+}
+
+/// Verifies witness `w` under this input's key exactly as [`sig_lock`] does, then **accepts
+/// whatever the answer**: a witness it fails to verify is not used (D12), so the transaction
+/// stands or falls on check 13 alone.
+pub fn attest() -> Vec<u8> {
+    let mut a = Asm::new();
+    read_witness_and_key(&mut a);
+    a.li(A0, 1).host(id(host::EXIT));
+    a.label("reject").li(A0, 0).host(id(host::EXIT));
+    a.build()
+}
+
+/// Accepts after reading the first byte of the transaction id and running 10 more instructions
+/// iff it is odd: a program whose gas depends on the id, and so on the declared gas the id
+/// covers. The builder's dry run may then never settle (D8).
+pub fn id_parity() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.addi(SP, SP, -16);
+    a.li(A0, id(object::TX_ID))
+        .li(A1, 0)
+        .li(A2, id(field::BYTES))
+        .li(A3, 0)
+        .mv(A4, SP)
+        .li(A5, 1)
+        .host(id(host::READ));
+    // lbu t0, 0(sp); andi t0, t0, 1
+    a.load(0b100, T0, SP, 0)
+        .op_imm(hux_vm::isa::Alu::And, T0, T0, 1)
+        .beq(T0, ZERO, "done");
+    for _ in 0..10 {
+        a.addi(T1, T1, 1);
+    }
+    a.label("done").li(A0, 1).host(id(host::EXIT));
+    a.build()
+}
+
+/// The arguments [`sig_lock`] and [`attest`] take: witness `w`, 8 bytes little-endian.
+pub fn witness_arg(w: u64) -> Vec<u8> {
+    w.to_le_bytes().to_vec()
+}
+
+/// A resource under `program` holding `owner`'s key in its data, as [`sig_lock`] reads it (and
+/// as [`hux_state::logic::owner_key`] parses it, so the tests can tell who owns what).
+pub fn locked(
+    program: &[u8],
+    owner: &Keypair,
+    label: Hash32,
+    quantity: u128,
+    nonce: u64,
+) -> Resource {
+    Resource {
+        logic_ref: program_id(suite(), program),
+        ..owned(owner, label, quantity, nonce)
+    }
+}
+
+/// An input unlocked by signature, by witness `witness`.
+pub fn by_signature(resource: &Resource, witness: u16) -> Spend<'static> {
+    Spend {
+        resource: resource.clone(),
+        unlock: Unlock::Signature { witness },
+    }
+}
+
+/// An input unlocked by `program`, with `args`.
+pub fn by_program<'a>(resource: &Resource, program: &'a [u8], args: Vec<u8>) -> Spend<'a> {
+    Spend {
+        resource: resource.clone(),
+        unlock: Unlock::Program { program, args },
+    }
+}
+
+/// A complete transaction from the builder, its gas found by a dry run.
+pub fn build(spends: &[Spend<'_>], outputs: Vec<Resource>, signers: &[&Keypair]) -> Transaction {
+    builder::build(&params(), suite(), spends, outputs, signers).unwrap()
+}
+
+/// A transaction exactly as given, **with no dry run**: `proofs` for `inputs`, `gas` declared,
+/// the weight's other dimensions sealed, signed by `signers`. The way to declare the wrong gas,
+/// or to submit a program that will not accept.
+pub fn assemble(
+    inputs: &[Resource],
+    proofs: Vec<LogicProof>,
+    outputs: Vec<Resource>,
+    signers: &[&Keypair],
+    gas: u64,
+) -> Transaction {
+    let mut body = builder::body(suite(), NET, inputs, &outputs).unwrap();
+    body.proofs = proofs;
+    body.weight.wasm_gas = gas;
+    builder::seal_weight(&mut body, &outputs, signers.len()).unwrap();
+    builder::sign(body, outputs, signers, NET).unwrap()
+}
+
+/// A program proof with `args`.
+pub fn program_proof(args: Vec<u8>) -> LogicProof {
+    LogicProof::Program { bytes: args }
+}
+
+/// The programs the program world deploys.
+pub struct Programs {
+    pub accept: Vec<u8>,
+    pub reject: Vec<u8>,
+    pub trap: Vec<u8>,
+    pub spin: Vec<u8>,
+    pub recurse: Vec<u8>,
+    pub sig_lock: Vec<u8>,
+    pub attest: Vec<u8>,
+}
+
+impl Programs {
+    pub fn new() -> Self {
+        Programs {
+            accept: exiting(1),
+            reject: exiting(7),
+            trap: trapping(),
+            spin: spinning(),
+            recurse: recursing(),
+            sig_lock: sig_lock(),
+            attest: attest(),
+        }
+    }
+
+    /// Every one, in a fixed order.
+    pub fn all(&self) -> [&Vec<u8>; 7] {
+        [
+            &self.accept,
+            &self.reject,
+            &self.trap,
+            &self.spin,
+            &self.recurse,
+            &self.sig_lock,
+            &self.attest,
+        ]
+    }
+}
+
+/// The [`World`] two blocks on: the first deploys every one of [`Programs`] (moving Alice's `g`
+/// to `g1`), the second locks Alice's `a2` (100 HUX) under them. `a` and `b` are untouched.
+pub struct ProgramWorld {
+    pub w: World,
+    pub p: Programs,
+    /// Alice's 7 GOLD, moved by the deploy.
+    pub g1: Resource,
+    /// 30 HUX under `sig_lock`, Alice's key.
+    pub signed: Resource,
+    /// 20 HUX under `accept`: anyone may spend it.
+    pub open: Resource,
+    /// 10 HUX under `reject`.
+    pub rejecting: Resource,
+    /// 10 HUX under `trap`.
+    pub trapping: Resource,
+    /// 10 HUX under `spin`.
+    pub spinning: Resource,
+    /// 10 HUX under `recurse`.
+    pub recursing: Resource,
+    /// 10 HUX under `attest`, Alice's key.
+    pub attested: Resource,
+}
+
+impl ProgramWorld {
+    pub fn new() -> Self {
+        let mut w = World::new();
+        let p = Programs::new();
+        let g1 = owned(&w.alice, GOLD, 7, 60);
+        let mut deploy = vec![g1.clone()];
+        deploy.extend(p.all().map(|program| code(program.clone())));
+        let tx = transfer(&[w.g.clone()], &[&w.alice], deploy);
+        commit_block(&mut w.store, &[tx]).unwrap();
+
+        let alice = &w.alice;
+        let signed = locked(&p.sig_lock, alice, HUX, 30, 61);
+        let open = locked(&p.accept, alice, HUX, 20, 62);
+        let rejecting = locked(&p.reject, alice, HUX, 10, 63);
+        let trapping = locked(&p.trap, alice, HUX, 10, 64);
+        let spinning = locked(&p.spin, alice, HUX, 10, 65);
+        let recursing = locked(&p.recurse, alice, HUX, 10, 66);
+        let attested = locked(&p.attest, alice, HUX, 10, 67);
+        let lock = transfer(
+            &[w.a2.clone()],
+            &[alice],
+            vec![
+                signed.clone(),
+                open.clone(),
+                rejecting.clone(),
+                trapping.clone(),
+                spinning.clone(),
+                recursing.clone(),
+                attested.clone(),
+            ],
+        );
+        commit_block(&mut w.store, &[lock]).unwrap();
+        ProgramWorld {
+            w,
+            p,
+            g1,
+            signed,
+            open,
+            rejecting,
+            trapping,
+            spinning,
+            recursing,
+            attested,
+        }
+    }
 }
 
 /// A sealed, signed transfer.
@@ -263,12 +616,17 @@ pub fn chain_on<S: StateStore>(store: S) -> Ledger<S> {
 
 /// A fresh directory under cargo's per-target scratch space, removed on drop. Unique per process
 /// and per call, so parallel tests (and the crash test's child processes) never share one.
+///
+/// Outside an integration test (the fuzz crate compiles this module too, G4 · S10) cargo sets no
+/// scratch space, and the system's temporary directory stands in.
 pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let scratch =
+            option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = scratch.join(format!(
             "hux-state-{name}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

@@ -16,10 +16,27 @@
 //! with the live-resource table kept in step with the CommitmentSet: a commitment is in the tree
 //! exactly when its resource is in the table.
 //!
+//! # The trees are updated per block (G4 · S9a)
+//!
+//! Validation reads only the tables: the live resources and spent nullifiers, through
+//! [`StateView`]. So applying a transaction updates the tables at once and **records** its tree
+//! changes, and the trees catch up in one [`SparseMerkleSet::apply_batch`] per set when a root
+//! is asked for ([`PendingState::roots`], [`PendingState::state_root`],
+//! [`PendingState::into_changes`]). Each tree node a block touches is then loaded and rehashed
+//! once, not once per key beneath it. The trees reached are those of the same changes applied
+//! one at a time, because a sparse Merkle set's tree is a function of the set alone; the roots,
+//! and so every `state_root`, are unchanged.
+//!
+//! What the recorded changes state is what the tables know: a consumed commitment was in the
+//! CommitmentSet, a created one was not, a spent nullifier was not in the NullifierSet. The batch
+//! checks each against the tree, as one-at-a-time updates checked each insert and remove, so a
+//! tree out of step with its tables is still [`StoreError::Corrupt`]. It is found when the trees
+//! catch up, not inside the transaction that exposed it. Either way the block is not committed.
+//!
 //! # After a store error
 //!
-//! Validation reads; application writes the overlay. If a store read fails *during*
-//! application, the overlay may be half-updated, and [`PendingState::apply`] returns the error.
+//! Validation reads; application writes the overlay. If a store read fails *during* application
+//! or while the trees catch up, the overlay may be half-updated, and the call returns the error.
 //! The overlay must then be dropped, never committed. Its trees and tables could disagree, and
 //! `commit` would write that disagreement.
 
@@ -30,9 +47,10 @@ use hux_types::consensus::{BlockId, Hash32, Nullifier, Resource, ResourceCommitm
 use crate::{
     error::StoreError,
     logic::spender_binding,
+    parallel::TxMemo,
     params::LedgerParams,
-    smt::SparseMerkleSet,
-    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate},
+    smt::{Batch, Change, Key, SparseMerkleSet},
+    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate_with},
     store::{CommitmentNodes, NullifierNodes, SetRoots, StateChanges, StateStore},
 };
 
@@ -45,6 +63,10 @@ pub struct PendingState<'s, S: StateStore + ?Sized> {
     spent: BTreeSet<Nullifier>,
     commitments: SparseMerkleSet,
     nullifiers: SparseMerkleSet,
+    /// CommitmentSet changes recorded since the tree last caught up ([`Self::flush`]).
+    commitment_batch: Batch,
+    /// NullifierSet changes recorded since the tree last caught up.
+    nullifier_batch: Batch,
 }
 
 impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
@@ -60,20 +82,25 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
             spent: BTreeSet::new(),
             commitments: SparseMerkleSet::at(base.commitments),
             nullifiers: SparseMerkleSet::at(base.nullifiers),
+            commitment_batch: Batch::new(),
+            nullifier_batch: Batch::new(),
         })
     }
 
-    /// The roots including uncommitted changes.
-    pub fn roots(&self) -> SetRoots {
-        SetRoots {
+    /// The roots including uncommitted changes. Brings the trees up to date first
+    /// ([module docs](self)), which reads the store and can find it corrupt.
+    pub fn roots(&mut self) -> Result<SetRoots, StoreError> {
+        self.flush()?;
+        Ok(SetRoots {
             commitments: self.commitments.root_child(),
             nullifiers: self.nullifiers.root_child(),
-        }
+        })
     }
 
-    /// The `state_root` including uncommitted changes (decision D6).
-    pub fn state_root(&self) -> Hash32 {
-        self.roots().state_root()
+    /// The `state_root` including uncommitted changes (decision D6). Brings the trees up to date
+    /// first, as [`Self::roots`] does.
+    pub fn state_root(&mut self) -> Result<Hash32, StoreError> {
+        Ok(self.roots()?.state_root())
     }
 
     /// Validates `tx` against this overlay and, if valid, applies it. An invalid transaction
@@ -83,7 +110,18 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         params: &LedgerParams,
         tx: &Transaction,
     ) -> Result<CheckedTx, StfError> {
-        let checked = validate(params, self, tx)?;
+        self.apply_with(params, tx, None)
+    }
+
+    /// [`Self::apply`], with the signature and program results parallel validation computed
+    /// ahead for `tx` (G4 D18; see [`validate_with`]). The outcome is exactly [`Self::apply`]'s.
+    pub fn apply_with(
+        &mut self,
+        params: &LedgerParams,
+        tx: &Transaction,
+        memo: Option<&TxMemo>,
+    ) -> Result<CheckedTx, StfError> {
+        let checked = validate_with(params, self, tx, memo)?;
         for (commitment, nullifier) in tx.body.consumed.iter().zip(&tx.body.nullifiers) {
             self.consume(commitment, nullifier)?;
         }
@@ -129,7 +167,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
     /// resulting state, never on the order transactions were applied in (G3-T2).
     pub fn into_changes(mut self) -> Result<StateChanges, StoreError> {
         let store = self.store;
-        let roots = self.roots();
+        let roots = self.roots()?;
         let commitment_nodes = self.commitments.take_diff(&CommitmentNodes(store))?;
         let nullifier_nodes = self.nullifiers.take_diff(&NullifierNodes(store))?;
         let mut resources = BTreeMap::new();
@@ -151,53 +189,91 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         })
     }
 
-    /// Removes a live resource and spends its nullifier. Validation has established both facts;
-    /// a tree that disagrees is corrupt.
+    /// Brings both trees up to date with the changes recorded since they last were: one
+    /// [`SparseMerkleSet::apply_batch`] per set. A tree that disagrees with what the tables
+    /// recorded is corrupt, and the overlay must then be dropped ([module docs](self)).
+    fn flush(&mut self) -> Result<(), StoreError> {
+        let store = self.store;
+        let commitments = std::mem::take(&mut self.commitment_batch);
+        self.commitments
+            .apply_batch(&CommitmentNodes(store), &commitments)
+            .map_err(|error| in_set("CommitmentSet", error))?;
+        let nullifiers = std::mem::take(&mut self.nullifier_batch);
+        self.nullifiers
+            .apply_batch(&NullifierNodes(store), &nullifiers)
+            .map_err(|error| in_set("NullifierSet", error))
+    }
+
+    /// Removes a live resource and spends its nullifier. Validation has established both facts,
+    /// and the batches record them for the trees to check ([`Self::flush`]).
     fn consume(
         &mut self,
         commitment: &ResourceCommitment,
         nullifier: &Nullifier,
     ) -> Result<(), StoreError> {
-        let store = self.store;
-        if !self
-            .commitments
-            .remove(&CommitmentNodes(store), &commitment.0)?
-        {
-            return Err(StoreError::Corrupt(
-                "a live resource's commitment is not in the CommitmentSet".into(),
-            ));
-        }
-        if !self
-            .nullifiers
-            .insert(&NullifierNodes(store), &nullifier.0)?
-        {
-            return Err(StoreError::Corrupt(
-                "an unspent nullifier is already in the NullifierSet".into(),
-            ));
-        }
+        record(
+            &mut self.commitment_batch,
+            commitment.0,
+            Change::REMOVE,
+            "a live resource's commitment is not in the CommitmentSet",
+        )?;
+        record(
+            &mut self.nullifier_batch,
+            nullifier.0,
+            Change::INSERT,
+            "an unspent nullifier is already in the NullifierSet",
+        )?;
         self.resources.insert(*commitment, None);
         self.spent.insert(*nullifier);
         Ok(())
     }
 
-    /// Adds a fresh resource. Validation has established freshness; a tree that already holds the
-    /// commitment is corrupt.
+    /// Adds a fresh resource. Validation has established freshness, and the batch records it for
+    /// the tree to check.
     fn create(
         &mut self,
         commitment: ResourceCommitment,
         resource: Resource,
     ) -> Result<(), StoreError> {
-        let store = self.store;
-        if !self
-            .commitments
-            .insert(&CommitmentNodes(store), &commitment.0)?
-        {
-            return Err(StoreError::Corrupt(
-                "a fresh resource's commitment is already in the CommitmentSet".into(),
-            ));
-        }
+        record(
+            &mut self.commitment_batch,
+            commitment.0,
+            Change::INSERT,
+            "a fresh resource's commitment is already in the CommitmentSet",
+        )?;
         self.resources.insert(commitment, Some(resource));
         Ok(())
+    }
+}
+
+/// Records `change` to `key` in `batch`, after any change already recorded there: the key must
+/// be, before this change, where the last one left it. If it is not, the tables the caller
+/// validated against disagree with the changes recorded from them, and the state is
+/// [`StoreError::Corrupt`] with `conflict` as the reason.
+///
+/// A key created and consumed within one batch is left as a check that it was absent before:
+/// the tree still confirms what the tables said.
+fn record(batch: &mut Batch, key: Key, change: Change, conflict: &str) -> Result<(), StoreError> {
+    match batch.get_mut(&key) {
+        Some(recorded) if recorded.after != change.before => {
+            Err(StoreError::Corrupt(conflict.into()))
+        }
+        Some(recorded) => {
+            recorded.after = change.after;
+            Ok(())
+        }
+        None => {
+            batch.insert(key, change);
+            Ok(())
+        }
+    }
+}
+
+/// Names the set a corruption was found in; other errors pass unchanged.
+fn in_set(set: &str, error: StoreError) -> StoreError {
+    match error {
+        StoreError::Corrupt(reason) => StoreError::Corrupt(format!("{set}: {reason}")),
+        other => other,
     }
 }
 
@@ -221,4 +297,54 @@ impl<S: StateStore + ?Sized> StateView for PendingState<'_, S> {
 /// consuming it must carry.
 pub fn nullifier_of(params: &LedgerParams, resource: &Resource) -> Nullifier {
     resource.nullifier(&spender_binding(params.network))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Validation guarantees what `record` checks, so no valid run reaches its conflict: these
+    /// cases are the only place it is exercised.
+    #[test]
+    fn recorded_changes_chain_and_a_conflict_is_corrupt() {
+        let key = [7; 32];
+        let mut batch = Batch::new();
+        record(&mut batch, key, Change::INSERT, "x").unwrap();
+        assert_eq!(batch[&key], Change::INSERT);
+        // Created then consumed in one block: left as a check that the key was absent before.
+        record(&mut batch, key, Change::REMOVE, "x").unwrap();
+        assert_eq!(
+            batch[&key],
+            Change {
+                before: false,
+                after: false
+            }
+        );
+        // And created again.
+        record(&mut batch, key, Change::INSERT, "x").unwrap();
+        assert_eq!(batch[&key], Change::INSERT);
+
+        // Inserted twice, or removed twice: the second disagrees with where the first left it.
+        let conflict = record(&mut batch, key, Change::INSERT, "twice");
+        assert_eq!(conflict, Err(StoreError::Corrupt("twice".into())));
+        let mut batch = Batch::from([(key, Change::REMOVE)]);
+        assert!(matches!(
+            record(&mut batch, key, Change::REMOVE, "twice"),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(
+            batch[&key],
+            Change::REMOVE,
+            "a refused change is not recorded"
+        );
+    }
+
+    #[test]
+    fn a_corruption_names_its_set_and_other_errors_pass_unchanged() {
+        assert_eq!(
+            in_set("NullifierSet", StoreError::Corrupt("gone".into())),
+            StoreError::Corrupt("NullifierSet: gone".into())
+        );
+        assert_eq!(in_set("NullifierSet", StoreError::Stale), StoreError::Stale);
+    }
 }

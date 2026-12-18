@@ -1455,9 +1455,11 @@ dependencies = [
 name = "hux-fuzz"
 version = "0.0.0"
 dependencies = [
+ "hux-crypto",
  "hux-network",
  "hux-state",
  "hux-types",
+ "hux-vm",
  "libfuzzer-sys",
 ]
 
@@ -1485,6 +1487,7 @@ version = "0.1.0"
 dependencies = [
  "hux-crypto",
  "hux-types",
+ "hux-vm",
  "redb",
  "serde",
  "thiserror 2.0.20",
@@ -1497,6 +1500,15 @@ dependencies = [
  "hux-crypto",
  "postcard",
  "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "hux-vm"
+version = "0.1.0"
+dependencies = [
+ "hux-crypto",
+ "hux-types",
  "thiserror 2.0.20",
 ]
 

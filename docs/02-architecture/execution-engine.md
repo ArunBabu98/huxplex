@@ -1,5 +1,28 @@
 # Execution Engine — HuxVM & TCHAO
 
+> **What was built differs from this page (2026-12-18).** This page is the pre-G4 design. G4
+> decided and built otherwise, in [ADR-0025](../adr/0025-g4-huxvm-foundations.md):
+>
+> - **The engine is not Wasm.** HuxVM executes **RV64IM**, interpreted by our own code in
+>   `crates/hux-vm`, with no external engine. [ADR-0008](../adr/0008-vm-engine.md) (`wasmi`, then
+>   `wasmtime`) is **superseded**. The "WASM determinism caveat" below does not arise: floats are
+>   absent from the instruction set, not disabled.
+> - **Gas is ours**, charged per basic block on entry, with prices calibrated against measured
+>   time on every CI architecture. The gas table below is not the schedule; `GasSchedule::V1`
+>   is, in [08 — HuxVM §6](../15-specifications/08-huxvm.md). A program cannot call ML-KEM or
+>   send cross-shard messages; it can hash and verify an ML-DSA witness.
+> - **Programs are resources** whose logic runs when they are consumed, and see only their own
+>   transaction ([03 §3.2](../15-specifications/03-hrm-state-transition.md)).
+> - **Parallelism is not TCHAO or Block-STM.** HRM transactions declare what they consume, so
+>   blocks are validated in parallel with sequential semantics, exactly, with no scheduler and
+>   no re-execution ([03 §4.1](../15-specifications/03-hrm-state-transition.md)).
+>   [ADR-0009](../adr/0009-parallel-execution.md) is **amended**: Block-STM is not needed for HRM
+>   v1, and stays the plan for a model where execution reads shared mutable state.
+>
+> The normative documents are [08 — HuxVM](../15-specifications/08-huxvm.md) and the
+> [HRM spec](../15-specifications/03-hrm-state-transition.md). The rest of this page is kept as
+> the design history it is.
+
 ## Two components
 
 1. **HuxVM** — a *deterministic* WebAssembly virtual machine that runs resource-logic scripts

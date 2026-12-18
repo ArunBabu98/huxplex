@@ -10,6 +10,284 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
+All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
+owner 2026-12-18.
+Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implementation-plan/07-g4-huxvm-execution.md).
+
+#### Added
+- **ADR-0025** (accepted 2026-12-17; the engine was chosen by spike S0):
+  - Program logic is in v1, with sequential semantics.
+  - Blocks are validated in parallel, exactly: inputs are resolved by commitment, then signatures
+    and programs are computed in parallel as a memo of pure functions, then applied in block
+    order. No Block-STM or TCHAO is needed for HRM v1.
+  - The engine is an RV64IM interpreter we own (A2), chosen by spike S0 over Wasm on
+    `wasmi =2.0.6` (A1). Program validity is decided by our own allowlist, the loader's decoder.
+  - Gas and stack depth are defined by us, charged per basic block on entry, not by engine fuel.
+  - Programs are deployed as resources, named by their commitment, and run when a resource under
+    them is consumed, seeing only the transaction.
+  - Verify, don't recompute: no inference in consensus, and `LogicProof` kind 3 and a verifier
+    host namespace are reserved for proof-verified logic later.
+- **The G4 plan**: spike S0, decisions D6–D18, tasks S1–S11, gate tests G4-T1 to G4-T5.
+- **Spike S0's report** ([`07a-g4-vm-spike.md`](docs/18-implementation-plan/07a-g4-vm-spike.md)):
+  both candidates passed the must-haves (no fuzz crash in 1 h per target; identical digests on
+  `aarch64` and `x86_64`; worst time per gas within 10× of the median). A2 scored 4.70 of 5 and
+  A1 2.80, mostly on security: 867 lines and no `unsafe` against ~95,700 and 504. The code is on
+  `g4/spike-vm` at tag `spike/g4-s0`.
+
+- **G4 · S1, domains and reservations**: the hash domain `huxplex:program-hash:v1`, for what a
+  program hashes, kept apart from every ledger value; `CODE_LOGIC_V1 = H(builtin-logic, "code")`,
+  the `logic_ref` of code resources, still refused as an output's logic until S6; `LogicProof`
+  kind 3 named as reserved for proof-verified logic and refused in every shape. The hash-domain
+  registry is pinned whole, so a domain can only be appended.
+- **G4 · S2, the `hux-vm` crate and `validate_program`**: the RV64IM decoder, an allowlist that
+  refuses everything else by class (compressed, atomic, floating point, vector, fence, CSR
+  including the clock, ebreak, privileged, custom, and other extensions' functions); the
+  `HXRV` v1 container with its fixed address map; and `validate_program`, one linear pass with
+  12 named refusal rules in a fixed order. `hux-vm` sits between `hux-types` and `hux-state` in
+  the layering.
+- **G4 · S3, gas, stack and the oracle**: `GasSchedule::V1`, the shape with provisional prices
+  that S5 calibrates; the loader's block-suffix costs, so a block is charged whole on entry (the
+  boundary rule); `Outcome` and `Trap`; `exit`, the first host function; and the reference
+  interpreter. It has its own decoder and semantics written from the ISA manual, and passes all
+  66 riscv-tests rv64ui and rv64um tests that the profile admits. The vectors are built
+  reproducibly by `crates/hux-vm/tests/conformance/build.sh` and committed; CI does not build
+  them. Each also checks the test assembler, word for word, against LLVM's encodings.
+- **G4 · S4, the interpreter and the `Vm` trait**: `engine::Interpreter` and `engine::Loaded`, a
+  flat loop over decoded instructions that charges one comparison per block and never recurses,
+  with its own memory module. It equals the reference on outcome and gas over a random corpus,
+  at each run's exact gas threshold, and passes the 66 riscv-tests vectors. G4-T2's hostile
+  programs end deterministically. A 61,000-deep guest recursion runs to `StackExhausted` on a
+  64 KiB host thread. Measured at 0.9–2.7 ns per gas in release on `aarch64`.
+- **G4 · S5, the host interface v1 and the calibrated schedule**:
+  - The functions: `input_index`, `count`, `len`, `read`, `hash` and `verify_witness`, beside
+    `exit`. They give typed access to the transaction being validated: its inputs and outputs
+    field by field, this input's arguments, and the transaction id. Ids `0x100`–`0x1FF` stay
+    reserved, and every other id traps before any charge.
+  - Each call is charged first, then checked in a fixed order. Four new traps name what was
+    wrong: `unknown-object`, `no-such-item`, `unknown-field` and `read-out-of-range`.
+  - `verify_witness` checks an ML-DSA-44 witness under a key the program supplies. A key or
+    witness index that is not valid returns 0 and never traps. A successful verification is
+    reported in the new `Execution`, beside the outcome.
+  - `Vm::run` now takes the transaction view, `TxView`.
+  - Calibration: `GasSchedule::V1` now holds prices measured in release on `aarch64`
+    (`tests/calibrate.rs`). Branches and jumps cost 3: each enters a block, which a cost of 1
+    underpriced by 2.9×. Byte costs are charged per 32-byte chunk. `hash` has a fixed cost of its
+    own. An ML-DSA-44 verification costs 16,000. Under V1, every workload measured costs at most
+    1.53 ns per gas: the worst case is straight-line code itself, and the median is 0.89 ns.
+  - V1 is frozen when G4 closes, after the calibration has run on the CI matrix. ADR-0025 is
+    amended to record the schedule's shape.
+- **G4 · S6, code resources**:
+  - A transaction deploys a HuxVM program by creating its code resource, in one canonical form.
+    The program's id is the resource's commitment, and `deployed_program` finds a program by that
+    id, through the same lookup as any live resource. Stores, snapshots and `state_root` are
+    unchanged, and a snapshot with programs restores and runs them, on both stores.
+  - New refusals: `NonCanonicalCode`; `InvalidProgram`, which carries the `validate_program`
+    refusal; and `CodeNotSpendable`, whatever the proof. Redeploying a live program is
+    `OutputNotFresh`.
+  - Deployment is charged per byte through the weight's `bytes` dimension.
+  - Every new resource must now encode within `MAX_RESOURCE_LEN` (`OutputTooLarge`). That is the
+    bound every store reads resources back under, and the largest programs would have exceeded it.
+  - Creating resources under a program comes with S7, together with spending them.
+- **G4 · S7, program logic in the STF**:
+  - A resource may be controlled by a program. It names the program's id as its `logic_ref`, and
+    may be created only while that program is live (`OutputProgramUnavailable`). It is consumed by
+    a program proof, whose bytes are the program's arguments, when the program, run once for that
+    input, exits with 1.
+  - New refusals:
+    - `ProofKindMismatch` and `ProgramNotDeployed` when the input is read;
+    - `ProgramRejected { code }`, `ProgramTrapped { trap }`, `OutOfGas` and `StackExhausted` when
+      the programs run;
+    - `GasMismatch` when the gas they consumed is not the gas declared.
+  - The declared `wasm_gas` is the budget the transaction's programs share, in input order, and
+    must equal what they consume. A transaction whose program runs out of gas is invalid, and so
+    is a block that includes it; nothing is charged.
+  - A witness a program verifies successfully counts as used. The every-witness-used check
+    therefore runs after the programs.
+  - Devnet gas limits: 1,000,000 per transaction and 10,000,000 per block. At S5's worst
+    measured case these are about 1.5 ms and 15 ms of execution on the reference machine.
+  - `builder::build` builds any mix of signature and program inputs, and finds the exact gas by a
+    dry run. It reports a program whose gas never settles rather than looping.
+  - `stf::run_programs` runs a transaction's programs as a pure function of the transaction,
+    its inputs and the programs: the unit S8 runs in parallel.
+  - `hux_vm::host::TxView::for_input` lets a transaction with many program inputs encode and
+    hash its body once, rather than once per input.
+  - G3-T1 and G3-T3 also run with resources that programs control, and `g3-gate.sh` counts them.
+- **G4 · S8, parallel validation** (D1, D18), in `hux_state::parallel`:
+  - `Ledger::check_block` and `Ledger::propose` validate a block in three phases:
+    - *resolve*, sequential: every input and program is read from the block's own creations or
+      the base state;
+    - *compute*, on all workers: each transaction's signatures are verified and its programs
+      run, as a memo of pure functions placed by position;
+    - *apply*, sequential: the STF in block order, reading the memo.
+  - The verdict is exactly the sequential one. `Ledger::check_block_sequential` is kept as the
+    oracle.
+  - The worker count is the machine's available parallelism, capped by
+    `Ledger::set_max_workers`, and is not consensus.
+  - `Ledger::check_block_on` reports the workers used and how many checks Apply had to compute
+    itself, which is 0 when the memo is complete.
+  - Nothing is computed for a transaction whose declared weight is wrong or over the
+    per-transaction limits, so wasted work stays within the limits.
+  - `propose` runs the parallel phase only on transactions within the block limits, and
+    applies an oversized batch sequentially, so a proposer's work is bounded too.
+  - G4-T4: 48 seeded blocks, valid and faulty, each at 1, 2, 4 and 8 workers and at available
+    parallelism, 15 rounds, always equal to the oracle.
+  - G4-T5: on a block at the weight limits (2,316 ML-DSA transfers, a tenth of them spends under
+    a program), parallel validation is 1.4× faster than sequential on a 10-core `aarch64`
+    machine in release. Apply bounds the speedup: it takes 83 of the 108 ms, most of it in
+    sparse Merkle set updates.
+  - `stf::validate_with` and `PendingState::apply_with` take a memo; `validate` and `apply` are
+    them without one.
+  - Mutation-checked: 11 mutants, all caught, among them the two the plan names, a memo keyed
+    without the witness index and one written in completion order.
+- **G4 · S9, determinism and the example programs** (D14; ADR-0025 D5):
+  - **Five example programs**, written in the tests' assembler on the host interface v1 and
+    shared by `hux-vm` and `hux-state`:
+    - a hash lock;
+    - two of three keys;
+    - a covenant on outputs (value under it may move and grow, never leave);
+    - always-reject (a burn);
+    - a capped delegate: the owner is unrestricted, and a delegate key may move at most N of
+      one label per transaction, however the spend is split across inputs.
+
+    Keys are stored as hashes and supplied in the arguments. Every refusal has its own exit
+    code, and each example's cases go through the ledger, accepted and refused for the
+    intended reason, quantities past 64 bits included.
+  - **A Rust-built hash lock on the interface v1** (`hux-vm/tests/vectors/rust/`), built on
+    the pinned stable toolchain by `build.sh`. The build is reproducible, CI never runs it
+    (D16), and the 516-byte result is a test vector in the corpus.
+  - **G4-T1**, pinned four ways, all of them identical on `aarch64` and `x86_64` locally (S10
+    compares them in CI on the three-architecture matrix):
+    - the hand-written corpus × two views × two budgets (`golden_v1.txt`);
+    - a digest over 1,000 random programs that call the host functions with random arguments,
+      a quarter of them corrupted, which reach every outcome, every trap and refusals;
+    - every example case's verdict, gas, `state_root` and per-input run
+      (`examples_golden_v1.txt`);
+    - a chain of four blocks after genesis, with deployments and program spends, replayed on a
+      fresh node to a pinned root and tip.
+- **G4 · S9a, batched state updates**: a block's commitment and nullifier changes reach each
+  sparse Merkle set as one batch (`SparseMerkleSet::apply_batch`), in one walk down the union of
+  their paths, each node loaded, checked and rehashed once. The trees and roots are exactly those
+  of one-at-a-time updates: every pinned root is unchanged, and property tests compare the two on
+  random sets. On the reference machine the tree work in G4-T5's block falls from 39 ms to
+  5.5 ms, and the speedup rises from 1.4× to 1.56× (parallel 107 → 76 ms). Apply's own
+  validation, 45 ms on one thread, now bounds it.
+- **G4 · S10, the gate suite, fuzzing and the calibration on the matrix** (green on the matrix,
+  run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869)):
+  - `scripts/g4-gate.sh`: G4-T1…T5 by name across `hux-vm` and `hux-state`, counts held to the
+    source; G4-T4 three times; G4-T5 in release; then the calibration in release, every price
+    compared to V1's, one above it failing. CI runs it on each of the three runners.
+  - Three fuzz targets, each with a canary proving it reaches its comparison: `vm_validate` (the
+    deploy path: canonical containers, block charges equal to the reference's walk),
+    `vm_execute` (the interpreter against the reference, at the budget and one unit short of an
+    exit) and `parallel_block` (parallel validation and proposals against sequential, on blocks
+    assembled from G4-T4's transactions). `scripts/fuzz.sh` holds them in a second table.
+  - Locally, 10 minutes per target found nothing; on CI the fuzz job runs each for 60 s.
+  - On the matrix, G4-T1…T5 green on all three runners, G4-T1's pins identical on each;
+    G4-T5 1.07× (`x86_64`), 1.57× (`aarch64` Linux), 1.29× (macOS) with the new V1.
+- **G4 · S11, the specs**: a new normative
+  [HuxVM spec](docs/15-specifications/08-huxvm.md), written from the code. It covers:
+  - the instruction set, and what is refused, by name;
+  - the `HXRV` v1 container and its framing rules;
+  - validity, and the machine;
+  - the boundary rule that defines gas, and the schedule V1 with the measurement behind each
+    price;
+  - the host interface v1 and its reserved ids;
+  - outcomes and trap names, how determinism is held, the Rust build flags, and the example
+    programs.
+
+  The HRM spec now lists the thirteen ordered checks and documents program logic and parallel
+  validation as built. The data model defines `wasm_gas` as program gas. The v1 scope answers
+  whether HuxVM is in v1 (it is), and the execution-engine page carries a banner saying what G4
+  built instead of its design.
+
+- **G4 · S10a, program memory reused across runs** (ADR-0025, fifth amendment), in
+  `hux_vm::engine`:
+  - The interpreter takes each run's memory from a process-wide pool of arenas. Each arena is
+    two buffers with capacity for 1 MiB, written in full once when created so their pages are
+    resident, and never freed.
+  - A run copies its data and zeroes exactly its declared bss and stack. Dropping its memory
+    returns the arena, however the run ended.
+  - `engine::arenas_created` counts arenas, as a diagnostic.
+  - `tests/arena.rs` dirties every byte an arena holds, then checks on one, 2, 4 and 8 threads
+    that later runs see only their own data and zeroes. It also checks that sequential runs
+    reuse one arena, and that the pool never holds more arenas than there were runs at once.
+    Three mutants (stale stack, stale bss, an arena not returned) are each caught.
+
+#### Changed
+- **The calibration prices memory warm** (G4 · S10a): the per-KiB price covers zeroing and
+  first touch on a reused arena. Creating an arena, fresh pages faulted in once per concurrent
+  worker, is reported apart and not priced. V1 is unchanged until the matrix has measured the
+  pooled path.
+- **V1's price per KiB of memory 143 → 8** (ADR-0025, fifth amendment; G4 · S10a). The worst
+  warm measurement on any machine was 6.77 anchors a KiB (M4); add 10 % and round up. A 64 KiB
+  stack costs 512 gas to instantiate, not 9,152.
+  - Every gas pin is re-blessed; state roots are unchanged.
+  - The gas limits' rationale now uses 4.2 ns per gas: a CI `x86_64` runner measured 4.17.
+- **`hash`'s fixed price 76 → 121 and `verify_witness`'s per-chunk price 41 → 45** (ADR-0025,
+  sixth amendment; G4 · S10a). A faster CPU in CI's `x86_64` pool (1.83 ns per anchor) measured
+  109.4 and 40.1 anchors; the fourth amendment's rule raises both. Every gas pin is re-blessed;
+  no outcome and no state root moves. The calibration prints each runner's CPU model.
+- **G4 closed; V1 frozen** (2026-12-18, the owner's decision). `scripts/g4-gate.sh` sets
+  `V1_FROZEN=yes`, so the calibration now reports any price above V1's as a finding and does not
+  fail CI. A different price is a new schedule and a protocol version change.
+- **After V1's freeze, a price above it in CI is a finding, not a failure** (ADR-0025, seventh
+  amendment; the owner's decision). `scripts/g4-gate.sh` gains the switch `V1_FROZEN`. While it
+  is `no`, the calibration runs strictly, as before. Once it is `yes`, which happens when G4
+  closes, an exceeded price is printed, raised as a GitHub warning naming the price, the
+  architecture and the CPU, and listed as a `finding` in the gate's summary. Any other failure of
+  the calibration still fails the step.
+- **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
+  now at least the worst measured on any machine plus 10 %, rounded up.
+  - Control 3 → 4.
+  - `hash` 70 → 76, plus 16 → 18 a chunk.
+  - `verify_witness` 16,000 → 30,576, plus 30 → 41 a chunk of body. ML-DSA verification is twice
+    as dear, relative to the interpreter, on `aarch64` Linux.
+  - Instantiation 70 → 106, plus 1 → 2 a byte and 8 → 143 a KiB. Linux page faults on fresh
+    memory.
+
+  Every gas pin re-blessed; state roots unchanged.
+- **`hux-state`'s test `TempDir`** uses the system's temporary directory when cargo sets no
+  per-target scratch space, so the fuzz crate can compile the test fixtures (G4 · S10).
+- **`PendingState::roots` and `state_root` take `&mut self` and return a `Result`** (G4 · S9a):
+  the trees catch up with the block's recorded changes when a root is asked for, which reads the
+  store. A tree out of step with the live-resource or nullifier tables is reported as corrupt
+  there, rather than inside the transaction that exposed it; the block is refused either way.
+- **Three G3 refusals are replaced** (G4 · S7). Under program logic, every `logic_ref` other than
+  the two builtins names a program:
+  - `ProgramLogicUnavailable` becomes `ProofKindMismatch`;
+  - an input's `UnknownLogic` becomes `ProofKindMismatch` under a signature proof, and
+    `ProgramNotDeployed` under a program proof;
+  - `OutputLogicUnavailable` becomes `OutputProgramUnavailable`.
+
+  The checks are otherwise unchanged. G3's case for each now expects its successor.
+- **The every-witness-used check moves after the programs** (G4 D11): check 7 is now check 13.
+  A transaction with an unused witness and a later fault now reports the later fault.
+- **`builder::seal_weight` keeps a declared `wasm_gas`** rather than resetting it to 0. Every
+  earlier caller passed 0.
+- **The STF reads each input's resource before its proof's kind** (G4 · S6). A code resource is
+  refused as `CodeNotSpendable` whatever its proof. A program proof on an input that fails an
+  earlier input check (not live, wrong nullifier, spent) now reports that fault rather than
+  `ProgramLogicUnavailable`. Valid transactions are unaffected, and the G3 replay root is
+  unchanged.
+- **ADR-0025, third amendment of 2026-12-17**: the gas schedule's shape follows its calibration.
+  Branches, `jal` and `jalr` form a cost class of their own. Byte costs are charged per started
+  32-byte chunk. `hash` has a fixed cost. D7's prices for loads, stores, multiplies and divides
+  are kept as floors. V1 is frozen when G4 closes, not at S5.
+- **`hux-vm` depends on `hux-crypto` directly**, for `hash` and `verify_witness`. The layering is
+  unchanged: both crates already sit below it.
+- **ADR-0025, second amendment of 2026-12-17**: riscv-tests is the conformance suite.
+  riscv-arch-test checks results against signatures from the Sail model, which its repository
+  does not hold, and needs machine-mode CSRs, so it is not run. The plan's S3 and S4 split
+  accordingly: the interpreter's equality with the reference is checked in S4, where the
+  interpreter is built.
+- **ADR-0025, amendment of 2026-12-17**: an `ecall` whose id names no host function traps when
+  it runs. The loader cannot refuse it, because the id is a register value; §2 said otherwise.
+- **ADR-0025 §2 names the engine, A2**, and §3 is corrected. Under A2 a stack overflow into the
+  guard is *stack exhausted*, and memory is declared by the program, not grown. The plan's A1
+  halves of D6, D9 and D14–D16 are struck, and D15's reference must be independent of the fast
+  path.
+
 ### G3 — HRM state and the single-node ledger, closed in CI 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; plan decisions D5–D13 accepted by the
 owner 2026-12-16.

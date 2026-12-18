@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # G2b · E8 — fuzz every canonical decoder, and prove the fuzzing is real.
+# G4 · S10 — and the HuxVM and parallel-validation oracle targets, held to the same standard.
 #
 #   docs/18-implementation-plan/05-g2b-consensus-encoding.md, task E8:
 #   "cargo-fuzz targets — one per Codec::decode, wire types included — and a CI job running each
 #    for a bounded time … a seeded crash input proves the target reaches the decoder."
+#   docs/18-implementation-plan/07-g4-huxvm-execution.md, task S10:
+#   "fuzz targets for validate_program, the gas path (fast against reference) and parallel.rs
+#    (parallel against sequential), scripts/fuzz.sh rows"
 #
 # Usage (from anywhere; paths are relative to the repository root):
 #
@@ -12,7 +16,7 @@
 #   scripts/fuzz.sh run [SECONDS] [TARGET…]  fuzz each target (default: all) for SECONDS (default
 #                                            60), starting from the golden vectors
 #   scripts/fuzz.sh canary                   build with the `canary` feature; every target must
-#                                            crash on its own golden vectors, naming its own type
+#                                            crash on its own canary seeds, with its own marker
 #   scripts/fuzz.sh sync-lock                re-derive fuzz/Cargo.lock from the root Cargo.lock
 #
 # `run` and `canary` need the nightly pinned in fuzz/rust-toolchain.toml and cargo-fuzz
@@ -46,6 +50,22 @@ TARGETS=(
   "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
 )
 
+# The oracle targets (G4 · S10): each holds consensus code to an independent implementation of
+# the same rule, so there is no type to name, and no `impl` to hold the table to.
+#
+# target | the harness function its file calls | its seeds | the seeds its canary must crash on |
+# the canary's label
+#
+# The seeds are hex like the decoders' (globs are expanded). A canary seed must reach the target's
+# comparison: a program accepted, a program run to its exit, a valid block validated both ways.
+VM_VECTORS="crates/hux-vm/tests/conformance/vectors/rv64ui/*.hex crates/hux-vm/tests/conformance/vectors/rv64um/*.hex crates/hux-vm/tests/vectors/*.hxrv.hex"
+VM_CANARY="crates/hux-vm/tests/vectors/hashlock-rust-v1.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64ui/add.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64um/mulw.hxrv.hex"
+ORACLES=(
+  "vm_validate|vm::validate|$VM_VECTORS|$VM_CANARY|vm_validate:accepted"
+  "vm_execute|vm::execute|$VM_VECTORS|$VM_CANARY|vm_execute:exited"
+  "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
+)
+
 # Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and
 # libFuzzer's binding. Anything else new is a dependency nobody reviewed — `check` refuses it.
 FUZZ_ONLY_PACKAGES=(hux-fuzz libfuzzer-sys arbitrary)
@@ -57,6 +77,16 @@ CANARY_MARKER='HUX-FUZZ-CANARY'
 row_target() { echo "${1%%|*}"; }
 row_type()   { local r="${1#*|}"; echo "${r%%|*}"; }
 row_seeds()  { echo "${1##*|}"; }
+# The oracle rows' fields, by position.
+oracle_field() { cut -d'|' -f"$2" <<< "$1"; }
+# Every target, decoders then oracles.
+all_targets() {
+  local row
+  for row in "${TARGETS[@]}"; do row_target "$row"; done
+  for row in "${ORACLES[@]}"; do oracle_field "$row" 1; done
+}
+# A seed file's corpus name: unique across directories (two conformance suites share names).
+seed_name() { local d; d="$(basename "$(dirname "$1")")"; echo "golden-$d-$(basename "$1" .hex)"; }
 
 die() { echo "FAIL  $*" >&2; exit 1; }
 
@@ -79,6 +109,13 @@ write_seeds() {
     mkdir -p "fuzz/corpus/$target"
     for seed in $(row_seeds "$row"); do
       tr -d '[:space:]' < "$seed" | xxd -r -p > "fuzz/corpus/$target/golden-$(basename "$seed" .hex)"
+    done
+  done
+  for row in "${ORACLES[@]}"; do
+    target="$(oracle_field "$row" 1)"
+    mkdir -p "fuzz/corpus/$target"
+    for seed in $(oracle_field "$row" 3); do
+      tr -d '[:space:]' < "$seed" | xxd -r -p > "fuzz/corpus/$target/$(seed_name "$seed")"
     done
   done
 }
@@ -119,7 +156,7 @@ cmd_check() {
   #    and seeds that exist. A target wired to the wrong type is also caught at run time by the
   #    canary; this catches it without a nightly.
   local bins
-  bins="$(grep -E '^name = "decode_' fuzz/Cargo.toml | cut -d'"' -f2 | sort)"
+  bins="$(sed -n '/^\[\[bin\]\]/,/^name/p' fuzz/Cargo.toml | grep -E '^name = ' | cut -d'"' -f2 | sort)"
   for row in "${TARGETS[@]}"; do
     target="$(row_target "$row")"
     type="$(row_type "$row")"
@@ -133,9 +170,32 @@ cmd_check() {
       [[ -s "$seed" ]] || { echo "FAIL  $target: seed $seed is missing or empty"; fail=1; }
     done
   done
+  # The oracle rows: a [[bin]], a file calling its harness, seeds and canary seeds that exist.
+  local harness count
+  for row in "${ORACLES[@]}"; do
+    target="$(oracle_field "$row" 1)"
+    harness="$(oracle_field "$row" 2)"
+    grep -qx "$target" <<< "$bins" \
+      || { echo "FAIL  $target has no [[bin]] in fuzz/Cargo.toml"; fail=1; }
+    if grep -q "hux_fuzz::$harness(data)" "fuzz/fuzz_targets/$target.rs" 2> /dev/null; then
+      echo "ok    $target calls hux_fuzz::$harness"
+    else
+      echo "FAIL  fuzz/fuzz_targets/$target.rs does not call hux_fuzz::$harness"
+      fail=1
+    fi
+    count=0
+    for seed in $(oracle_field "$row" 3) $(oracle_field "$row" 4); do
+      [[ -s "$seed" ]] || { echo "FAIL  $target: seed $seed is missing or empty"; fail=1; }
+      count=$((count + 1))
+    done
+    [[ "$count" -gt 0 ]] || { echo "FAIL  $target has no seeds"; fail=1; }
+  done
+  # Captured once: `all_targets | grep -q` would end the function with SIGPIPE under pipefail.
+  local targets
+  targets="$(all_targets)"
   while IFS= read -r target; do
-    printf '%s\n' "${TARGETS[@]}" | grep -q "^$target|" \
-      || { echo "FAIL  [[bin]] $target has no row in the table in $0"; fail=1; }
+    grep -qx "$target" <<< "$targets" \
+      || { echo "FAIL  [[bin]] $target has no row in the tables in $0"; fail=1; }
   done <<< "$bins"
 
   # 3. The fuzzed decoder is the shipped decoder: every package fuzz/Cargo.lock shares with the
@@ -164,7 +224,7 @@ cmd_check() {
 
   echo
   [[ "$fail" -eq 0 ]] || { echo "Fuzz coverage check FAILED."; exit 1; }
-  echo "Fuzz coverage OK — ${#TARGETS[@]} targets, one per Codec::decode, fuzzing the shipped lockfile."
+  echo "Fuzz coverage OK — ${#TARGETS[@]} decoder targets, one per Codec::decode, and ${#ORACLES[@]} oracle targets, fuzzing the shipped lockfile."
 }
 
 # ── run ──────────────────────────────────────────────────────────────────────────────────────
@@ -175,7 +235,7 @@ cmd_run() {
 
   local -a wanted=("$@")
   if [[ "${#wanted[@]}" -eq 0 ]]; then
-    for row in "${TARGETS[@]}"; do wanted+=("$(row_target "$row")"); done
+    while IFS= read -r target; do wanted+=("$target"); done < <(all_targets)
   fi
 
   # A subshell: cmd_check exits on failure, which must not end this script silently.
@@ -187,10 +247,11 @@ cmd_run() {
   local -a failed=()
   local target
   for target in "${wanted[@]}"; do
-    printf '%s\n' "${TARGETS[@]}" | grep -q "^$target|" || die "unknown target '$target'"
+    grep -qx "$target" <<< "$(all_targets)" || die "unknown target '$target'"
     echo
     echo "▸ $target — ${seconds}s"
-    # -timeout: one input taking >10 s is a hang worth a reproducer (decoders are linear).
+    # -timeout: one input taking >10 s is a hang worth a reproducer (decoders and validation are
+    # linear, and every program run is bounded by its gas).
     # -print_final_stats: executions and coverage, so the log shows the run did real work.
     if (cd fuzz && cargo fuzz run "$target" -- \
           -max_total_time="$seconds" -timeout=10 -print_final_stats=1); then
@@ -207,7 +268,7 @@ cmd_run() {
     echo "Reproduce with: (cd fuzz && cargo fuzz run <target> artifacts/<target>/<file>)"
     exit 1
   fi
-  echo "Fuzzing OK — ${#wanted[@]} targets, ${seconds}s each, no crash, hang or non-canonical decode."
+  echo "Fuzzing OK — ${#wanted[@]} targets, ${seconds}s each, no crash, hang, non-canonical decode or divergence from an oracle."
 }
 
 # ── canary ───────────────────────────────────────────────────────────────────────────────────
@@ -238,13 +299,34 @@ cmd_canary() {
     done
   done
 
+  # The oracle targets: each canary seed must reach the target's comparison, and say so.
+  local label marker
+  for row in "${ORACLES[@]}"; do
+    target="$(oracle_field "$row" 1)"
+    label="$(oracle_field "$row" 5)"
+    marker="$CANARY_MARKER[$label]"
+    for seed in $(oracle_field "$row" 4); do
+      local input="corpus/$target/$(seed_name "$seed")"
+      if output="$(cd fuzz && cargo fuzz run --features canary "$target" "$input" 2>&1)"; then
+        echo "FAIL  $target did not crash on $input — it never reached its comparison"
+        fail=1
+      elif grep -qF "$marker" <<< "$output"; then
+        echo "ok    $target reached $label on $(basename "$input")"
+      else
+        echo "FAIL  $target crashed on $input, but not with $marker:"
+        grep -E "$CANARY_MARKER|panicked|ERROR" <<< "$output" | head -5 | sed 's/^/        /'
+        fail=1
+      fi
+    done
+  done
+
   # The canary build's corpus inputs are the seeds; nothing it found is worth keeping, and its
   # crash reports would be mistaken for real findings.
   rm -rf fuzz/artifacts
 
   echo
   [[ "$fail" -eq 0 ]] || { echo "Canary FAILED — at least one target does not reach its decoder."; exit 1; }
-  echo "Canary OK — every target reaches its own decoder, and a crash fails the run."
+  echo "Canary OK — every decoder target reaches its own decoder, every oracle target its comparison, and a crash fails the run."
 }
 
 # ── sync-lock ────────────────────────────────────────────────────────────────────────────────
@@ -262,7 +344,7 @@ case "${1:-}" in
   canary)    cmd_canary ;;
   sync-lock) cmd_sync_lock ;;
   *)
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

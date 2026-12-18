@@ -9,7 +9,8 @@
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Status: 🟢 the `Codec` and the
 > wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, closed in CI
 > 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15); 🟢 `tx_root` (§3.3) and
-> `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)).
+> `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); 🟢 `wasm_gas` as program
+> gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -79,6 +80,13 @@ Nullifier          = BLAKE3-derive_key("huxplex:nullifier:v1",  Codec(Resource) 
 Its position and width are fixed here (D4), so a shielded suite can replace it with a secret key
 without changing the layout.
 
+`logic_ref` names what controls the resource. In v1 it is one of three things
+([03 §3](03-hrm-state-transition.md)): `SIGNATURE_LOGIC_V1`, the owner's key in `data`;
+`CODE_LOGIC_V1`, for a **code resource**, whose `data` is a deployed HuxVM program and which is
+never consumable; or a **program id**, the `ResourceCommitment` of a live code resource
+([08 §9](08-huxvm.md), ADR-0025 §4). A program id is therefore content-addressed like every
+commitment.
+
 ### 3.2 Transaction
 ```
 TxBody      = suite: (role = Transaction, version)
@@ -86,6 +94,7 @@ TxBody      = suite: (role = Transaction, version)
             ‖ created: len ‖ [u8; 32]…  ‖ proofs: len ‖ LogicProof… ‖ weight: TxWeight
 LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
               kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
+              kind 3 reserved for proof-verified logic, refused (ADR-0025 §5)
 Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
             ‖ outputs: len ‖ Resource…                                   // G3, ADR-0024 §1
 TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses and outputs excluded
@@ -147,8 +156,16 @@ is computed, and the declared `body.weight` MUST equal it:
 
 ```
 bytes = len(Codec(Transaction))   inputs = |consumed|   outputs = |created|
-wasm_gas = 0 (no VM before G4)    causal_complexity = 0 (the frozen TxBody has no causal stamp)
+wasm_gas = as declared if any proof is a program proof, else 0
+causal_complexity = 0 (the frozen TxBody has no causal stamp)
 ```
+
+**`wasm_gas` is program gas (G4 D8).** The field keeps its frozen name, but there is no Wasm:
+it is the gas a transaction's HuxVM programs consume, under the gas schedule of
+[08 §6](08-huxvm.md). It is the transaction's budget, shared by its program inputs in input
+order, and after they have run the gas consumed MUST equal the declaration
+([03 §2.1](03-hrm-state-transition.md) checks 5, 11 and 12). A transaction without a program
+input declares 0. The devnet caps it at 1,000,000 per transaction and 10,000,000 per block.
 
 Each dimension and the scalar weight (computed in `u128`) are capped per transaction and, summed
 over the body, per block. The caps are `LedgerParams`, fixed at genesis in v1, with devnet values

@@ -1,9 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/hux-crypto", "crates/hux-types", "crates/hux-state", "crates/hux-network"]
+members = [
+    "crates/hux-crypto",
+    "crates/hux-types",
+    "crates/hux-vm",
+    "crates/hux-state",
+    "crates/hux-network",
+]
 
 # Crates depend downward only — see docs/10-development/repository-structure.md.
-# Current layering: {hux-network, hux-state} → hux-types → hux-crypto. A cycle is a build failure.
+# Current layering: {hux-network, hux-state → hux-vm} → hux-types → hux-crypto. A cycle is a build
+# failure.
 
 [workspace.package]
 version = "0.1.0"
@@ -64,6 +71,7 @@ redb = "~2.6.4"
 # Internal
 hux-crypto = { path = "crates/hux-crypto" }
 hux-types = { path = "crates/hux-types" }
+hux-vm = { path = "crates/hux-vm" }
 hux-state = { path = "crates/hux-state" }
 
 # SLH-DSA-128s signing is a few hundred hash-tree evaluations per signature; unoptimised it turns

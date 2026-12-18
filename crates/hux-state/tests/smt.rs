@@ -8,13 +8,17 @@
 //! | canonical storage | a tree reached by any history stores exactly the nodes of one built afresh: nothing orphaned |
 //! | overlay | nothing reaches the store until committed; committing per step or per batch is the same |
 //! | integrity | a missing, altered or substituted node is reported as corrupt, never hashed into a root |
+//! | batch (G4 · S9a) | random batches, applied at once, reach the root, diff and stored nodes of the same changes made one at a time in any order; a batch that misstates a key's presence, or meets a tampered node, is corrupt |
 
 use std::collections::BTreeSet;
 
 use hux_crypto::hash::blake3_256::blake3_256_in_context;
 use hux_state::{
     StoreError,
-    smt::{Child, EMPTY, Key, MemoryNodes, Node, NodeKey, SparseMerkleSet, reference_root},
+    smt::{
+        Batch, Change, Child, EMPTY, Key, MemoryNodes, Node, NodeKey, SparseMerkleSet,
+        reference_root,
+    },
 };
 
 // ─── The definition, written out independently of the tree ──────────────────────────────────
@@ -548,4 +552,300 @@ fn present_and_absent_keys_are_no_ops() {
     assert_eq!(set.root(), root);
     assert!(set.changes().is_empty());
     assert_eq!(set.root_child(), Child::Node(root));
+}
+
+// ─── The batch (G4 · S9a) ───────────────────────────────────────────────────────────────────
+
+/// A committed set reached by a random history (fresh keys and neighbours, inserts and removes),
+/// with the keys it holds.
+fn random_base(rng: &mut Rng, steps: usize) -> (SparseMerkleSet, MemoryNodes, BTreeSet<Key>) {
+    let mut store = MemoryNodes::default();
+    let mut set = SparseMerkleSet::new();
+    let mut model = BTreeSet::new();
+    for _ in 0..steps {
+        let (insert, k) = random_step(rng, &model);
+        if insert {
+            set.insert(&store, &k).unwrap();
+            model.insert(k);
+        } else {
+            set.remove(&store, &k).unwrap();
+            model.remove(&k);
+        }
+        store.apply(set.take_changes());
+    }
+    (set, store, model)
+}
+
+/// A random batch that is true to `present`: inserts of fresh keys and of neighbours of present
+/// ones (the deep chains), removals of present keys, and entries that only check a key is present
+/// or absent. At most one entry per key, as a [`Batch`] holds.
+fn random_batch(rng: &mut Rng, present: &BTreeSet<Key>, entries: usize) -> Batch {
+    let mut batch = Batch::new();
+    let pick = |rng: &mut Rng| *present.iter().nth(rng.below(present.len())).unwrap();
+    for _ in 0..entries {
+        let (key, change) = match rng.below(10) {
+            0..=2 => (rng.key(), Change::INSERT),
+            3..=4 if !present.is_empty() => {
+                let near = pick(rng);
+                let key = rng.neighbour(&near);
+                let before = present.contains(&key);
+                (
+                    key,
+                    Change {
+                        before,
+                        after: true,
+                    },
+                )
+            }
+            5..=7 if !present.is_empty() => (pick(rng), Change::REMOVE),
+            8 if !present.is_empty() => {
+                let key = pick(rng);
+                (
+                    key,
+                    Change {
+                        before: true,
+                        after: true,
+                    },
+                )
+            }
+            _ => (
+                rng.key(),
+                Change {
+                    before: false,
+                    after: false,
+                },
+            ),
+        };
+        batch.entry(key).or_insert(change);
+    }
+    batch
+}
+
+/// The keys after `batch` is applied to `present`.
+fn after(present: &BTreeSet<Key>, batch: &Batch) -> BTreeSet<Key> {
+    let mut keys = present.clone();
+    for (key, change) in batch {
+        if change.after {
+            keys.insert(*key);
+        } else {
+            keys.remove(key);
+        }
+    }
+    keys
+}
+
+#[test]
+fn a_batch_reaches_the_tree_of_the_same_changes_made_one_at_a_time() {
+    let mut rng = Rng(0xBA7C_4000_0000_0011);
+    for trial in 0..300 {
+        let steps = rng.below(80);
+        let (base, store, model) = random_base(&mut rng, steps);
+        // Up to three batches into one overlay before it is committed, as a block whose roots
+        // are asked for part-way would make.
+        let mut batched = base.clone();
+        let mut one_by_one = base.clone();
+        let mut keys = model;
+        for _ in 0..1 + rng.below(3) {
+            let entries = rng.below(60);
+            let batch = random_batch(&mut rng, &keys, entries);
+            batched.apply_batch(&store, &batch).unwrap();
+
+            // The same changes, one at a time, in a shuffled order: the order must not matter.
+            let mut order: Vec<(&Key, &Change)> = batch.iter().collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rng.below(i + 1));
+            }
+            for (key, change) in order {
+                let changed = match (change.before, change.after) {
+                    (false, true) => one_by_one.insert(&store, key).unwrap(),
+                    (true, false) => one_by_one.remove(&store, key).unwrap(),
+                    _ => {
+                        assert_eq!(one_by_one.contains(&store, key).unwrap(), change.before);
+                        false
+                    }
+                };
+                assert_eq!(changed, change.before != change.after, "trial {trial}");
+            }
+            keys = after(&keys, &batch);
+            let expected: Vec<Key> = keys.iter().copied().collect();
+            assert_eq!(batched.root(), one_by_one.root(), "trial {trial}: roots");
+            assert_eq!(
+                batched.root(),
+                reference_root(&expected),
+                "trial {trial}: reference"
+            );
+        }
+
+        let diff = batched.take_diff(&store).unwrap();
+        assert_eq!(
+            diff,
+            one_by_one.take_diff(&store).unwrap(),
+            "trial {trial}: diffs"
+        );
+        let mut committed = store.clone();
+        committed.apply(diff);
+        let expected: Vec<Key> = keys.iter().copied().collect();
+        assert_eq!(committed, build(&expected).1, "trial {trial}: stored nodes");
+        assert_eq!(
+            batched.walk(&committed).unwrap().keys,
+            expected,
+            "trial {trial}: walk"
+        );
+    }
+}
+
+#[test]
+fn a_batch_that_misstates_a_key_is_corrupt() {
+    let mut rng = Rng(0xBAD0_4000_0000_0013);
+    for _ in 0..100 {
+        let steps = 1 + rng.below(80);
+        let (base, store, model) = random_base(&mut rng, steps);
+        let mut absent = vec![rng.key()];
+        if let Some(near) = model.iter().next() {
+            // A neighbour reaches the bottom of a deep chain before it is found missing.
+            absent.extend((0..4).map(|_| rng.neighbour(near)));
+        }
+        absent.retain(|key| !model.contains(key));
+        let mut claims: Vec<(Key, Change)> = Vec::new();
+        for key in absent {
+            claims.push((key, Change::REMOVE));
+            claims.push((
+                key,
+                Change {
+                    before: true,
+                    after: true,
+                },
+            ));
+        }
+        if let Some(&key) = model.iter().nth(rng.below(model.len().max(1))) {
+            claims.push((key, Change::INSERT));
+            claims.push((
+                key,
+                Change {
+                    before: false,
+                    after: false,
+                },
+            ));
+        }
+        for (key, claim) in claims {
+            // The false claim among true ones: it is found wherever it falls in the walk.
+            let mut batch = random_batch(&mut rng, &model, 20);
+            batch.insert(key, claim);
+            let mut copy = base.clone();
+            assert!(
+                matches!(
+                    copy.apply_batch(&store, &batch),
+                    Err(StoreError::Corrupt(_))
+                ),
+                "{claim:?} accepted"
+            );
+        }
+    }
+    // An empty set has no key to remove.
+    let mut empty = SparseMerkleSet::new();
+    let batch = Batch::from([([7; 32], Change::REMOVE)]);
+    assert!(matches!(
+        empty.apply_batch(&MemoryNodes::default(), &batch),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn a_batch_loads_every_node_it_passes_as_checked() {
+    let mut rng = Rng(0xDEAD_4000_0000_0015);
+    let keys: Vec<Key> = (0..32).map(|_| rng.key()).collect();
+    let (set, store) = build(&keys);
+    let (&root_at, &root_node) = store.nodes().iter().next().unwrap();
+    let altered = Node {
+        left: root_node.right,
+        right: root_node.left,
+    };
+    for serve in [None, Some(altered)] {
+        let source = Tampered {
+            inner: &store,
+            at: root_at,
+            serve,
+        };
+        let batch = Batch::from([(rng.key(), Change::INSERT)]);
+        let mut copy = set.clone();
+        assert!(matches!(
+            copy.apply_batch(&source, &batch),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
+fn edge_batches_empty_fill_and_drain() {
+    let mut rng = Rng(0xED6E_4000_0000_0017);
+    let keys: Vec<Key> = (0..40).map(|_| rng.key()).collect();
+    let (set, store) = build(&keys);
+
+    // Nothing to do: the same tree, nothing written.
+    let mut same = set.clone();
+    same.apply_batch(&store, &Batch::new()).unwrap();
+    assert_eq!(same, set);
+    // A batch that only checks walks its paths, and rewrites none of them: a node whose children
+    // come back unchanged is the node it was.
+    let checks: Batch = keys
+        .iter()
+        .map(|k| {
+            (
+                *k,
+                Change {
+                    before: true,
+                    after: true,
+                },
+            )
+        })
+        .chain((0..20).map(|_| {
+            (
+                rng.key(),
+                Change {
+                    before: false,
+                    after: false,
+                },
+            )
+        }))
+        .collect();
+    same.apply_batch(&store, &checks).unwrap();
+    assert_eq!(same, set, "a batch of checks wrote to the overlay");
+
+    // Filling an empty set in one batch is a fresh build.
+    let mut filled = SparseMerkleSet::new();
+    let fill: Batch = keys.iter().map(|k| (*k, Change::INSERT)).collect();
+    let empty = MemoryNodes::default();
+    filled.apply_batch(&empty, &fill).unwrap();
+    let mut filled_store = MemoryNodes::default();
+    filled_store.apply(filled.take_diff(&empty).unwrap());
+    assert_eq!((filled.root(), &filled_store), (set.root(), &store));
+
+    // Draining every key in one batch deletes every node.
+    let mut drained = set.clone();
+    let drain: Batch = keys.iter().map(|k| (*k, Change::REMOVE)).collect();
+    drained.apply_batch(&store, &drain).unwrap();
+    assert_eq!(drained.root(), EMPTY);
+    let mut drained_store = store.clone();
+    drained_store.apply(drained.take_diff(&store).unwrap());
+    assert!(drained_store.nodes().is_empty());
+
+    // Two keys that differ only in their last bit: a chain 255 nodes deep, built and drained.
+    let a = [0u8; 32];
+    let b = key(&[(31, 1)]);
+    let mut deep = SparseMerkleSet::new();
+    deep.apply_batch(
+        &empty,
+        &Batch::from([(a, Change::INSERT), (b, Change::INSERT)]),
+    )
+    .unwrap();
+    assert_eq!(deep.root(), build(&[a, b]).0.root());
+    let mut deep_store = MemoryNodes::default();
+    deep_store.apply(deep.take_diff(&empty).unwrap());
+    assert_eq!(deep_store.nodes().len(), 256);
+    deep.apply_batch(&deep_store, &Batch::from([(b, Change::REMOVE)]))
+        .unwrap();
+    assert_eq!(deep.root(), leaf(&a));
+    let diff = deep.take_diff(&deep_store).unwrap();
+    assert_eq!(diff.len(), 256);
+    assert!(diff.values().all(Option::is_none));
 }

@@ -1,0 +1,17 @@
+# The memory functions a HuxVM guest program links against, compiled from source. Copied from
+# spike S0 (tag `spike/g4-s0`, spikes/g4-vm/programs/rv/rv-mem), unchanged but for this note.
+#
+# `compiler_builtins` ships precompiled with the target's default features. On
+# `riscv64imac-unknown-none-elf` that means compressed (C) instructions, which HuxVM refuses, and
+# `compiler_builtins` is excluded from LTO, so `-C target-feature=-c` never reaches it. This crate
+# provides the same symbols, compiled with the guest's own flags, so the linker takes them
+# instead.
+[package]
+name = "rv-mem"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+test = false
+bench = false

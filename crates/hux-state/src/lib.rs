@@ -1,6 +1,8 @@
-//! Huxplex — the HRM ledger, gate **G3**
-//! ([plan](../../../docs/18-implementation-plan/06-g3-hrm-state.md),
+//! Huxplex — the HRM ledger, gates **G3** and **G4**
+//! ([G3 plan](../../../docs/18-implementation-plan/06-g3-hrm-state.md),
+//! [G4 plan](../../../docs/18-implementation-plan/07-g4-huxvm-execution.md),
 //! [ADR-0024](../../../docs/adr/0024-g3-ledger-foundations.md),
+//! [ADR-0025](../../../docs/adr/0025-g4-huxvm-foundations.md),
 //! [HRM spec](../../../docs/15-specifications/03-hrm-state-transition.md)).
 //!
 //! The global state is the pair `(CommitmentSet, NullifierSet)` (HRM spec §1). Each set is
@@ -20,17 +22,25 @@
 //! | S6 · blocks, genesis, the ledger | [`ledger`] |
 //! | S7 · the ledger on disk, and a full consistency audit | [`store::redb`], [`store::audit()`] |
 //! | S8 · witness pruning and snapshots | [`ledger::Ledger::prune_witnesses`], [`snapshot`] |
+//! | G4 · S6 · code resources: deploying a program, finding it, never consuming it | [`logic`], [`stf`] |
+//! | G4 · S7 · program logic: resources under a program, program proofs run on a shared gas budget, witnesses a program verifies, the gas limits, the builder's dry run | [`stf::run_programs`], [`params`], [`builder::build`] |
+//! | G4 · S8 · parallel validation: resolve, compute in parallel, apply in order | [`parallel`], [`ledger::Ledger::check_block_sequential`] |
+//! | G4 · S9 · the example programs through the ledger; G4-T1's pinned cases and replay (tests only) | `tests/examples.rs`, `tests/vectors/examples_golden_v1.txt` |
+//! | G4 · S9a · a block's set changes applied to each sparse Merkle set as one batch | [`smt::SparseMerkleSet::apply_batch`], [`state`] |
+//! | G4 · S10 · G4-T4's world shared; parallel validation fuzzed against sequential (tests and tooling only) | `tests/common/blocks.rs`, `fuzz/src/parallel.rs` |
 //!
 //! # Layering
 //!
-//! `hux-state → hux-types → hux-crypto`. Hashes come from `hux-crypto`'s `Hasher` in a registered
-//! domain, and encodings from `hux-types`' one `Codec`. This crate names neither `blake3` nor
-//! `postcard` (`scripts/check-primitive-encapsulation.sh`).
+//! `hux-state → hux-vm → hux-types → hux-crypto`, each also directly below. `hux-vm` validates a
+//! program at deploy and runs it (G4); it never sees the ledger. Hashes come from `hux-crypto`'s
+//! `Hasher` in a registered domain, and encodings from `hux-types`' one `Codec`. This crate names
+//! neither `blake3` nor `postcard` (`scripts/check-primitive-encapsulation.sh`).
 
 pub mod builder;
 pub mod error;
 pub mod ledger;
 pub mod logic;
+pub mod parallel;
 pub mod params;
 pub mod smt;
 pub mod snapshot;

@@ -1,5 +1,5 @@
 //! Ledger parameters: the network, the `TxWeight` coefficients and the capacity limits
-//! (data-model spec §3.4; G3 decision D10).
+//! (data-model spec §3.4; G3 decision D10; G4 decision D8 for program gas).
 //!
 //! The coefficients and limits are **governance parameters**, fixed at genesis for v1. Only the
 //! *shape* of the weight formula is consensus-fixed:
@@ -112,8 +112,26 @@ impl LedgerParams {
     /// sixteen maximal transactions, or some 3,100 one-input, two-output transfers (5,340 B each,
     /// measured: mostly the two 1,312-byte owner keys and the 2,420-byte signature). These are
     /// starting values, to be tuned with the measurements v1 exists to produce (v1 scope §4,
-    /// criterion 3). `wasm_gas` and `causal_complexity` are capped at 0, which is all v1 computes
-    /// (decision D10).
+    /// criterion 3). `causal_complexity` is capped at 0, which is all v1 computes (decision D10).
+    ///
+    /// **Program gas** (G4 · S7, D8, D10) is capped at **1,000,000 per transaction and
+    /// 10,000,000 per block**, set from the *worst* time per gas, not the median. Gas measures
+    /// time: under [`GasSchedule::V1`](hux_vm::GasSchedule::V1) no workload calibrated (G4 · S5
+    /// on the reference machine, S10 on every CI runner) costs more per gas than straight-line
+    /// code on the machine it ran on: 1.6 ns on the reference machine (Apple M4), at most 4.2 ns
+    /// on the runners (the slowest `x86_64` runner seen, at S10a). So a transaction's programs
+    /// take at most about 1.6 ms on the reference machine and 4.2 ms on the slowest runner, and a
+    /// block's at most about 16 and 42 ms. That is
+    /// well inside what the signature limits above already allow a block to cost: one maximal
+    /// signature-logic transaction verifies 256 ML-DSA-44 signatures, about 6 ms on the reference
+    /// machine, and a block of maximal ones about 8,000, some 200 ms. Programs therefore never
+    /// decide how long a block takes to validate.
+    ///
+    /// The two gas limits are also the most the scalar limits admit at the genesis coefficient
+    /// of 2 per gas (data-model §3.4): `2 × 1,000,000` is the whole per-transaction scalar, and
+    /// `2 × 10,000,000` the whole per-block one. So neither limit is looser than the other, and
+    /// a transaction that uses any bytes at all is held a little below its gas limit by the
+    /// scalar.
     pub const fn devnet(network: Network) -> LedgerParams {
         LedgerParams {
             network,
@@ -122,7 +140,7 @@ impl LedgerParams {
                 bytes: MAX_TRANSACTION_LEN as u64,
                 inputs: 256,
                 outputs: 256,
-                wasm_gas: 0,
+                wasm_gas: 1_000_000,
                 causal_complexity: 0,
                 scalar: 2_000_000,
             },
@@ -130,7 +148,7 @@ impl LedgerParams {
                 bytes: 16 * 1024 * 1024,
                 inputs: 8_192,
                 outputs: 8_192,
-                wasm_gas: 0,
+                wasm_gas: 10_000_000,
                 causal_complexity: 0,
                 scalar: 20_000_000,
             },

@@ -15,7 +15,7 @@
 
 [package]
 name = "hux-fuzz"
-description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8). Not published."
+description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8) and the HuxVM and parallel-validation oracles (G4 · S10). Not published."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -41,6 +41,10 @@ hux-types = { path = "../crates/hux-types" }
 hux-network = { path = "../crates/hux-network" }
 # The ledger's one decoder: Snapshot (G3 · S8). Brings redb into this lockfile, at the root's version.
 hux-state = { path = "../crates/hux-state" }
+# The HuxVM targets (G4 · S10): the deploy path, the interpreter and its reference. hux-crypto for
+# the fixtures' keys, already in this lockfile through hux-state.
+hux-vm = { path = "../crates/hux-vm" }
+hux-crypto = { path = "../crates/hux-crypto" }
 
 [lints.rust]
 # The workspace forbids `unsafe_code` (principle 8). The harness library keeps that rule with a
@@ -48,8 +52,9 @@ hux-state = { path = "../crates/hux-state" }
 # `fuzz_target!` macro must export the libFuzzer entry point with `#[unsafe(no_mangle)]`.
 missing_docs = "warn"
 
-# One [[bin]] per decoder. `scripts/fuzz.sh check` holds the authoritative target → type → seed
-# table and fails if a target here has no row there, or an `impl Codec` has no target.
+# One [[bin]] per decoder, and one per oracle target (G4 · S10). `scripts/fuzz.sh check` holds the
+# authoritative tables (target → type → seeds, target → harness → seeds → canary) and fails if a
+# target here has no row there, or an `impl Codec` has no target.
 
 [[bin]]
 name = "decode_resource"
@@ -118,3 +123,24 @@ bench = false
 # Symbolised stack traces in crash reports; cargo-fuzz already enables debug assertions and
 # overflow checks, so an arithmetic overflow in a decoder is a crash, not a wrap.
 debug = 1
+
+[[bin]]
+name = "vm_validate"
+path = "fuzz_targets/vm_validate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vm_execute"
+path = "fuzz_targets/vm_execute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parallel_block"
+path = "fuzz_targets/parallel_block.rs"
+test = false
+doc = false
+bench = false
