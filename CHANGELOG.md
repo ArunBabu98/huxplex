@@ -170,7 +170,8 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   random sets. On the reference machine the tree work in G4-T5's block falls from 39 ms to
   5.5 ms, and the speedup rises from 1.4× to 1.56× (parallel 107 → 76 ms). Apply's own
   validation, 45 ms on one thread, now bounds it.
-- **G4 · S10, the gate suite, fuzzing and the calibration on the matrix** (in progress):
+- **G4 · S10, the gate suite, fuzzing and the calibration on the matrix** (green on the matrix,
+  run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869)):
   - `scripts/g4-gate.sh`: G4-T1…T5 by name across `hux-vm` and `hux-state`, counts held to the
     source; G4-T4 three times; G4-T5 in release; then the calibration in release, every price
     compared to V1's, one above it failing. CI runs it on each of the three runners.
@@ -181,7 +182,7 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
     assembled from G4-T4's transactions). `scripts/fuzz.sh` holds them in a second table.
   - Locally, 10 minutes per target found nothing; on CI the fuzz job runs each for 60 s.
   - On the matrix, G4-T1…T5 green on all three runners, G4-T1's pins identical on each;
-    G4-T5 1.18× (`x86_64`), 1.66× (`aarch64` Linux), 1.34× (macOS).
+    G4-T5 1.07× (`x86_64`), 1.57× (`aarch64` Linux), 1.29× (macOS) with the new V1.
 
 #### Changed
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
