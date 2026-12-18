@@ -7,6 +7,9 @@
 #    architecture. No architecture's calibrated price exceeds V1's, or V1 is raised before the
 #    gate closes, and then frozen."
 #
+#   After the freeze, a price above V1's is reported, not failed (step 3; ADR-0025, seventh
+#   amendment).
+#
 # Usage (from anywhere; paths are relative to the repository root):
 #
 #   scripts/g4-gate.sh [PARALLEL_RUNS]   run the suite; G4-T4 runs PARALLEL_RUNS times (default 3)
@@ -110,18 +113,53 @@ done
 
 # ── 3. The calibration, held to V1 ───────────────────────────────────────────────────────────
 # A measurement on this machine (crates/hux-vm/tests/calibrate.rs): every priced operation's
-# time, the prices it implies, and each compared to V1. HUX_CALIBRATION_STRICT makes a price
-# above V1 fail the run: before G4 closes, V1 is raised; after, it is a finding.
+# time, the prices it implies, and each compared to V1.
+#
+# What a price above V1 does depends on whether V1 is frozen (ADR-0025, seventh amendment, the
+# owner's decision of 2026-12-18):
+#
+# - **Before the freeze** (V1_FROZEN=no), it fails the step: the fourth amendment's rule raises
+#   V1 before G4 closes, so a failure here has a remedy, and the gate must not close without it.
+# - **After the freeze** (V1_FROZEN=yes), it is reported, not failed: a GitHub warning naming the
+#   price, the architecture and the CPU, and a "finding" line in the summary. A frozen V1 cannot
+#   change, and CI's runner pools mix CPU generations, so a CPU nobody had measured could exceed a
+#   frozen price with no remedy inside V1. Such a finding is recorded and addressed by a later
+#   schedule. The gas limits keep a wide margin below what a block's signatures already cost, so
+#   it is not an emergency.
+#
+# Either way, a calibration that fails for any other reason fails the step.
+#
+# V1 freezes when G4 closes. Flipping this switch is part of closing the gate, in the commit
+# that records the close.
+V1_FROZEN=no
+
 if [[ "$fail" -eq 0 ]]; then
   echo
-  echo "── calibration: the gas schedule's prices on $(uname -m), against V1 (release)"
-  if out="$(HUX_CALIBRATION_STRICT=1 cargo test -q --locked --release -p hux-vm --test calibrate \
-      -- --ignored --nocapture 2>&1)"; then
+  echo "── calibration: the gas schedule's prices on $(uname -m), against V1 (release; V1 frozen: $V1_FROZEN)"
+  strict=()
+  [[ "$V1_FROZEN" == yes ]] || strict=(env HUX_CALIBRATION_STRICT=1)
+  if out="$(${strict[@]+"${strict[@]}"} cargo test -q --locked --release -p hux-vm \
+      --test calibrate -- --ignored --nocapture 2>&1)"; then
     sed -n '/^cpu:/,/^test result/p' <<< "$out" | grep -v '^test result'
-    summary+=("ok    calibration: no price this machine implies exceeds V1's")
+    # The comparison's rows read "  <price>  <here>  <V1>  OVER" for a price above V1's.
+    over="$(grep -E '^  [a-z_]+ +[0-9]+ +[0-9]+  OVER$' <<< "$out" || true)"
+    if [[ -z "$over" ]]; then
+      summary+=("ok    calibration: no price this machine implies exceeds V1's")
+    else
+      cpu="$(sed -n 's/^cpu: //p' <<< "$out")"
+      while read -r price here v1 _; do
+        # A GitHub annotation, so the finding is visible on the run without failing it.
+        echo "::warning title=V1 exceeded (G4 calibration)::$price implies $here on $(uname -m) ($cpu); V1 is $v1, frozen. A finding for a later schedule (ADR-0025, seventh amendment)."
+        summary+=("finding  calibration: $price implies $here here, above V1's $v1 ($(uname -m), $cpu)")
+      done <<< "$over"
+    fi
   else
     echo "$out"
-    echo "FAIL  calibration: a price this machine implies exceeds V1's (see the table above)"
+    if [[ "$V1_FROZEN" == yes ]]; then
+      echo "FAIL  calibration: the calibration itself failed (see above)"
+    else
+      echo "FAIL  calibration: a price this machine implies exceeds V1's, which is not yet frozen: raise it by the fourth amendment's rule (see the table above)"
+    fi
     fail=1
   fi
 fi
@@ -130,4 +168,8 @@ echo
 # `${a[@]+…}`: bash 3.2 (macOS) calls an empty array unbound under `set -u`.
 [[ "${#summary[@]}" -eq 0 ]] || printf '%s\n' "${summary[@]}"
 [[ "$fail" -eq 0 ]] || { echo "G4 gate suite FAILED."; exit 1; }
-echo "G4 gate suite OK on $(uname -m): every gate test ran, the number the table requires, and V1 holds."
+if [[ "${over:-}" ]]; then
+  echo "G4 gate suite OK on $(uname -m): every gate test ran, the number the table requires; V1 is frozen, and this machine exceeds it (findings above)."
+else
+  echo "G4 gate suite OK on $(uname -m): every gate test ran, the number the table requires, and V1 holds."
+fi

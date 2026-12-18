@@ -33,8 +33,9 @@
 | 9 | Programs on the ledger | `hux-state/src/{logic,stf,builder}.rs` | `hux-state/tests/{code,programs,examples}.rs`, **G4-T2** |
 | 10 | Determinism | the above | **G4-T1** (golden corpus, random-corpus digest, the examples, a replay), on three architectures |
 
-`scripts/g4-gate.sh` runs the gate tests by name, then the calibration in strict mode; it is a
-step of the CI matrix job.
+`scripts/g4-gate.sh` runs the gate tests by name, then the calibration: strictly until V1 is
+frozen, and afterwards as a report whose exceeded prices are findings (§6.3). It is a step of the
+CI matrix job.
 
 ## 1. Model
 
@@ -281,7 +282,9 @@ worst time measured for its operation on any of the four machines (`x86_64` and 
 ([ADR-0025, fourth amendment](../adr/0025-g4-huxvm-foundations.md)). A price already above that
 keeps its value as a floor. So no measured workload costs a validator more time per gas than
 straight-line code on the machine it ran on. `tests/calibrate.rs` re-measures every price on
-every CI runner and fails if one exceeds V1.
+every CI runner. Until V1 is frozen, a price above V1's fails CI, and V1 is raised by the rule.
+After the freeze, it is reported as a warning and a finding, for a later schedule to address, and
+does not fail CI ([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)).
 
 | Price | V1 | Worst measured, in anchors | Where |
 |---|---:|---:|---|

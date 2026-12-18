@@ -10,8 +10,9 @@
   calibration. Amended a fourth time on 2026-12-18: V1's prices are raised to cover every
   architecture of the CI matrix. Amended a fifth time on 2026-12-18: the interpreter reuses
   program memory across runs, and memory is priced on that warm path, 8 a KiB rather than 143.
-  Amended a sixth time on 2026-12-18: two prices raised for a faster `x86_64` runner (the
-  amendments below).
+  Amended a sixth time on 2026-12-18: two prices raised for a faster `x86_64` runner. Amended a
+  seventh time on 2026-12-18, by the owner's decision: once V1 is frozen, a price above it in
+  CI is a finding, not a failure (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -607,7 +608,50 @@ record.
 matrix can hand the next run a machine no run has measured. Before G4 closes, the rule raises
 V1. After it closes, V1 cannot change, and a new CPU that exceeds it would fail the strict
 calibration with no remedy inside V1. What the gate does then is a decision of its own, raised
-with the owner; it is not made here.
+with the owner; it is not made here. (The owner made it the same day: the seventh amendment.)
+
+## Amendment — 2026-12-18: after the freeze, an exceeded price is a finding
+
+**Decided by the owner on 2026-12-18** (option (a) of the three put to them).
+
+**Until V1 is frozen**, nothing changes. The G4 gate runs the calibration strictly on every runner
+of the matrix, and a price above V1's fails the step. The fourth amendment's rule then raises V1,
+as the sixth amendment did.
+
+**From V1's freeze**, which is G4's close, the gate runs the calibration without
+`HUX_CALIBRATION_STRICT`. A price above V1's on some runner:
+
+- is printed in the calibration's table, as before;
+- becomes a GitHub warning on the run, naming the price, what the runner implies, V1's value, the
+  architecture and the CPU model;
+- becomes a `finding` line in the gate's summary;
+- and **does not fail the step**.
+
+A calibration that fails for any other reason, such as a panic or a build error, still fails the
+step. A finding is recorded and addressed by a later schedule (V2), which is a protocol version
+change (spec §6.3). It is never addressed by editing V1.
+
+The switch is a constant in `scripts/g4-gate.sh`, `V1_FROZEN`, and not an environment variable,
+so a CI configuration cannot change it unseen. It flips to `yes` in the commit that records G4's
+close.
+
+**Why a finding and not a failure.** After the freeze, a failure has no remedy inside V1, and its
+cause is outside the code under test. GitHub's `x86_64` pool has already shown CPUs 2.4× apart.
+A red CI that no commit can fix would train everyone to ignore red. It would also block unrelated
+work behind a measurement. A warning keeps the evidence on every run, where it can be read.
+
+**Why it is safe.** An exceeded price means some machine runs a workload at more time per gas
+than straight-line code. The ledger's gas limits leave room for that. At the slowest runner seen
+(4.2 ns per gas), a full block's 10,000,000 gas is about 42 ms of interpretation. A price
+exceeded by tens of percent moves that worst case by tens of percent, milliseconds a block, not
+orders of magnitude. If a finding ever showed an operation dearer by
+several times, the response would be a new schedule at the next protocol version, and the
+finding is the record that would start it.
+
+**Options not taken.**
+
+- (b) Keep failing CI after the freeze: a red build with no fix inside V1.
+- (c) Stop running the calibration after the freeze: the evidence a V2 needs would be lost.
 
 ## Links
 

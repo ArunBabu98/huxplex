@@ -226,6 +226,12 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   sixth amendment; G4 · S10a). A faster CPU in CI's `x86_64` pool (1.83 ns per anchor) measured
   109.4 and 40.1 anchors; the fourth amendment's rule raises both. Every gas pin is re-blessed;
   no outcome and no state root moves. The calibration prints each runner's CPU model.
+- **After V1's freeze, a price above it in CI is a finding, not a failure** (ADR-0025, seventh
+  amendment; the owner's decision). `scripts/g4-gate.sh` gains the switch `V1_FROZEN`. While it
+  is `no`, the calibration runs strictly, as before. Once it is `yes`, which happens when G4
+  closes, an exceeded price is printed, raised as a GitHub warning naming the price, the
+  architecture and the CPU, and listed as a `finding` in the gate's summary. Any other failure of
+  the calibration still fails the step.
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
   now at least the worst measured on any machine plus 10 %, rounded up.
   - Control 3 → 4.
