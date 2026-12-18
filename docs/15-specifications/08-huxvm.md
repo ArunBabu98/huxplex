@@ -11,11 +11,11 @@
 >
 > **Status (2026-12-18).** 🟢 **Built** at G4, in `crates/hux-vm`, with program logic in
 > `crates/hux-state`. G4-T1 to G4-T5 are green in CI on the three-architecture matrix (run
-> [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
+> [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR
 > [#31](https://github.com/ArunBabu98/huxplex/pull/31)). Every section below is built.
-> The gas schedule V1 (§6.3) is frozen when the gate closes. Its last change, S10a (engine
-> memory reused across runs, accepted by the owner on 2026-12-18), lowered the price per KiB of
-> memory from 143 to 8 ([ADR-0025, fifth amendment](../adr/0025-g4-huxvm-foundations.md)).
+> **G4 closed on 2026-12-18, and the gas schedule V1 (§6.3) is frozen.** Its last change before
+> the freeze, S10a (engine memory reused across runs, accepted by the owner on 2026-12-18),
+> lowered the price per KiB of memory from 143 to 8 ([ADR-0025, fifth amendment](../adr/0025-g4-huxvm-foundations.md)).
 > **Reserved, undefined in v1:** the verifier host functions (§7.5) and `LogicProof` kind 3
 > ([01 §3.2](01-data-model-and-encoding.md)).
 
@@ -33,8 +33,8 @@
 | 9 | Programs on the ledger | `hux-state/src/{logic,stf,builder}.rs` | `hux-state/tests/{code,programs,examples}.rs`, **G4-T2** |
 | 10 | Determinism | the above | **G4-T1** (golden corpus, random-corpus digest, the examples, a replay), on three architectures |
 
-`scripts/g4-gate.sh` runs the gate tests by name, then the calibration: strictly until V1 is
-frozen, and afterwards as a report whose exceeded prices are findings (§6.3). It is a step of the
+`scripts/g4-gate.sh` runs the gate tests by name, then the calibration. Now that V1 is frozen, the
+calibration is a report, and any price it finds above V1's is a finding (§6.3). It is a step of the
 CI matrix job.
 
 ## 1. Model
@@ -282,9 +282,9 @@ worst time measured for its operation on any of the four machines (`x86_64` and 
 ([ADR-0025, fourth amendment](../adr/0025-g4-huxvm-foundations.md)). A price already above that
 keeps its value as a floor. So no measured workload costs a validator more time per gas than
 straight-line code on the machine it ran on. `tests/calibrate.rs` re-measures every price on
-every CI runner. Until V1 is frozen, a price above V1's fails CI, and V1 is raised by the rule.
-After the freeze, it is reported as a warning and a finding, for a later schedule to address, and
-does not fail CI ([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)).
+every CI runner. Before V1 was frozen, a price above V1's failed CI, and V1 was raised by the
+rule. Since the freeze, it is reported as a warning and a finding, for a later schedule to
+address, and does not fail CI ([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)).
 
 | Price | V1 | Worst measured, in anchors | Where |
 |---|---:|---:|---|
@@ -319,8 +319,8 @@ the 1 MiB maximum 8,192. The largest instantiation charge any valid program can 
 140,000, most of it the per-byte charge for a 64 KiB container.
 
 **Change control.** A schedule never changes. A different price is a new schedule and a protocol
-version change, because a program's gas is signed into its transaction (§9.2). V1 is **frozen
-when G4 closes**, with the prices above. A cheaper price later, for instance on a faster
+version change, because a program's gas is signed into its transaction (§9.2). V1 is **frozen**,
+with the prices above, since G4 closed on 2026-12-18. A cheaper price later, for instance on a faster
 verification backend, is a new schedule.
 
 ## 7. The host interface v1 (D9)

@@ -54,7 +54,7 @@
 //! base instruction: the interpreter's dispatch dominates, a lower price is only ever set on
 //! evidence from every architecture the chain runs on, and the same asymmetry applies.
 //!
-//! **V1 is frozen when G4 closes.** A schedule never changes: a different price is a new schedule
+//! **V1 is frozen**: G4 closed on 2026-12-18. A schedule never changes: a different price is a new schedule
 //! and a protocol version change, because a program's gas is signed into its transaction (plan
 //! D8).
 

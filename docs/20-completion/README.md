@@ -70,13 +70,18 @@ done. This is a judgement, not a measurement: what remains is G4, G6 and G7, wit
 engine or consensus yet, and consensus is the largest and riskiest gate. *(As of G3's close; G4
 is below.)*
 
-## G4 — built, green on the matrix, not yet closed — 2026-12-18
+## G4 — closed 2026-12-18
 
-**G4 (HuxVM execution) is built and green in CI** on the three-architecture matrix: run
-[50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
-[#31](https://github.com/ArunBabu98/huxplex/pull/31). Tasks S0–S11 are done, with S9a, and S10a is
-built. G4-T1 to G4-T5 ran by name on each runner (`scripts/g4-gate.sh`),
-and the gas calibration held every price within V1 on each.
+**G4 (HuxVM execution) closed in CI on 2026-12-18**: run
+[50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR [#31](https://github.com/ArunBabu98/huxplex/pull/31) at
+`d739ec1`, on rustc 1.88. Every job passed. The test legs ran on `x86_64`, `aarch64` and `arm64`,
+each **491 passed · 0 failed · 62 ignored**. Tasks S0–S11 are done, with S9a and S10a.
+G4-T1 to G4-T5 ran by name on each runner (`scripts/g4-gate.sh`), and the gas calibration held
+every price within V1 on each. **The gas schedule V1 is frozen**: a different price is a new
+schedule and a protocol version change. Since the freeze, a CI runner that implies a price above
+V1's raises a warning and a finding instead of failing
+([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)). Tasks, evidence and the
+exit: the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md#g4-exit).
 
 - **What exists.** `crates/hux-vm`: an RV64IM interpreter of our own, with no external engine
   and no `unsafe`; its validity rule, gas metering, host interface v1, and an independent
@@ -88,13 +93,12 @@ and the gas calibration held every price within V1 on each.
   (G4-T1); gas that every hostile loop exhausts cleanly (G4-T2); no reach beyond the seven host
   functions (G4-T3); parallel validation equal to sequential on 48 seeded blocks at every worker
   count (G4-T4); and a measured speedup of 1.07–1.24× (`x86_64`), 1.54–1.58× (`aarch64` Linux)
-  and 1.29–1.43× (macOS) across CI runs, on a block at the weight limits (G4-T5). The riscv-tests rv64ui and rv64um suites pass
+  and 1.29–1.64× (macOS) across CI runs, on a block at the weight limits (G4-T5). The riscv-tests rv64ui and rv64um suites pass
   on the reference, and three fuzz targets compare the fast paths with their oracles.
-- **What is not done.** G4 closes once S10a is green in CI. The owner accepted it on
-  2026-12-18: engine memory reused across runs, which lowers memory's gas price from 143 to 8 a
-  KiB. The gas schedule
-  V1 is frozen at the close. `x86_64`'s speedup margin is thin: Apply runs on one thread by
-  definition.
+- **What is not done.** Nothing in G4's exit. Two things to watch: `x86_64`'s speedup margin is
+  thin, because Apply runs on one thread by definition; and CI's `x86_64` runners mix CPU
+  generations, so a finding against the frozen V1 is possible and would be addressed by a later
+  schedule.
 
 **Against the v1 Definition of Done:** still 11 of 21 boxes. G4 adds none: the ledger box
 already allowed program logic to be stubbed, and G4 builds it instead. The parallel speedup that
@@ -159,7 +163,7 @@ Implementation contradicted the plan in five places, each recorded where it live
 
 **The wider v1** — the devnet of [`15-specifications/06-v1-scope.md`](../15-specifications/06-v1-scope.md)
 — remains well beyond Layer 0. G2b is closed (2026-12-15); G3 is closed (2026-12-16); G4 is
-built and green on the matrix, awaiting its close (2026-12-18); G6 and G7 have no code. Layer 0 is the
+closed (2026-12-18); G6 and G7 have no code. Layer 0 is the
 *floor* of v1.
 
 ## Contents

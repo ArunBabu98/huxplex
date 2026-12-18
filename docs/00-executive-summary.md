@@ -52,9 +52,10 @@ message *types* but no actual swarm, transport, or peer state machine.
 > QUIC with native ML-DSA-44 TLS certificates, GossipSub and Kademlia, tested against a live
 > attacker peer. Beyond Layer 0, **G2b** (the consensus encoding) closed 2026-12-15. **G3**, a
 > single-shard HRM ledger on redb with post-finality witness pruning and snapshots, closed in CI
-> on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). The table
-> and the paragraph above are the 2026-09 baseline: a ledger and a storage engine now exist;
-> consensus and a VM still do not.
+> on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). **G4**, HuxVM (an RV64IM
+> interpreter of our own, gas-metered program logic, and parallel validation), closed in CI on
+> 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)). The table and the paragraph above are the
+> 2026-09 baseline: a ledger, a storage engine and a VM now exist; consensus still does not.
 
 ## 3. What is claimed but does not exist (🟡 / 🔴 the gap)
 

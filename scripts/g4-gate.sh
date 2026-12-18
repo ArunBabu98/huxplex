@@ -129,9 +129,10 @@ done
 #
 # Either way, a calibration that fails for any other reason fails the step.
 #
-# V1 freezes when G4 closes. Flipping this switch is part of closing the gate, in the commit
-# that records the close.
-V1_FROZEN=no
+# V1 froze when G4 closed, on 2026-12-18, and this switch was flipped in the commit that records
+# the close. It is not flipped back: V1 never changes again, and a later schedule is a protocol
+# version change with its own calibration.
+V1_FROZEN=yes
 
 if [[ "$fail" -eq 0 ]]; then
   echo

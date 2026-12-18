@@ -11,13 +11,13 @@
 > (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
 > tests are green in CI on the three-architecture matrix (run
 > [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)), and so are G4's
-> (run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
+> (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR
 > [#31](https://github.com/ArunBabu98/huxplex/pull/31)). That covers §1 state, §2 the transition
 > function, §3.1 signature logic, §3.2 program logic, §4 blocks and their parallel validation,
 > §5 genesis, §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
 > 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing (G6), and more than one
-> shard (§9). G4 closes once S10a, engine memory reused across runs, is green in CI: it lowers
-> the gas price of memory ([HuxVM spec §6.3](08-huxvm.md)), and V1 freezes at the close.
+> shard (§9). G4 closed on 2026-12-18, and the gas schedule V1 ([HuxVM spec
+> §6.3](08-huxvm.md)) is frozen.
 >
 > The v1 choices come from two places. [ADR-0024](../adr/0024-g3-ledger-foundations.md) (D1–D4,
 > accepted) adds the transaction's `outputs`, specifies the sparse Merkle set, and fixes the
@@ -365,7 +365,7 @@ and its use in one block, double spends, rejections and out-of-gas at random pos
 **G4-T5** measures the speedup on a block at the weight limits. Under V1 that block holds 1,723
 ML-DSA-signed transactions, 172 of them program spends. The speedup is 1.53–1.57× at 10 workers
 on the reference machine. In CI, over the runs since this spec was written, it is 1.07–1.24× on
-`x86_64` (4 workers), 1.54–1.58× on `aarch64` Linux (4) and 1.29–1.43× on macOS (3). What bounds it is Apply, which is sequential by
+`x86_64` (4 workers), 1.54–1.58× on `aarch64` Linux (4) and 1.29–1.64× on macOS (3). What bounds it is Apply, which is sequential by
 definition.
 
 ### 4.2 What the ledger does not check (D11)

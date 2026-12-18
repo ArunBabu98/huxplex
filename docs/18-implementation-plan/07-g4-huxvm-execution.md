@@ -19,12 +19,14 @@
 > RV64IM interpreter we own, on 2026-12-17, and accepted the ADR the same day. This file is
 > the *how*: which file, in what order, proven by which test.
 >
-> **Status: 🟡 in progress.** Plan written 2026-12-16, revised 2026-12-17 (spike, parallel
-> validation, verify rather than recompute). S0 done 2026-12-17: engine A2, code at tag
-> `spike/g4-s0`. ADR-0025 accepted 2026-12-17; S1 started the same day. S1–S11 and S9a done by
-> 2026-12-18, green on the three-architecture matrix (run
-> [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR #31).
-> The owner accepted S10a on 2026-12-18 and it is built; the gate closes once it is green in CI.
+> **Status: 🟢 closed 2026-12-18**, green on the three-architecture matrix: run
+> [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR #31 at `d739ec1`, on
+> rustc 1.88. Every job passed. The test legs ran on `x86_64`, `aarch64` and `arm64`, each
+> **491 passed · 0 failed · 62 ignored**, with the G4 gate suite OK on each. Plan written
+> 2026-12-16, revised 2026-12-17 (spike, parallel validation, verify rather than recompute). S0
+> done 2026-12-17: engine A2, code at tag `spike/g4-s0`. ADR-0025 accepted 2026-12-17, and
+> amended seven times. S1–S11, S9a and S10a done by 2026-12-18. **The gas schedule V1 is frozen**
+> ([exit](#g4-exit)).
 
 ## Why this gate is load-bearing
 
@@ -248,4 +250,34 @@ rule #1).
 4. ~~**The strict calibration after V1's freeze**~~: **decided by the owner 2026-12-18**, option
    (a). After the freeze, a price above V1's in CI is a warning and a finding for a later
    schedule, not a failure ([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)).
-   The switch flips when G4 closes.
+   The switch flipped when G4 closed, on 2026-12-18.
+
+## G4 exit
+
+**Exit** (action plan, as amended by ADR-0025 §1): G4-T1…T5 green; deterministic across
+architectures; gas schedule documented. Green in CI on the three-architecture matrix (standing
+rule #1).
+
+- [x] **G4-T1…T5 green**, by name, through `scripts/g4-gate.sh`, each row's count held to the
+  `fn g4_tN_` definitions; G4-T4 run three times on each runner; G4-T5 in release.
+- [x] **Deterministic across architectures**: G4-T1's four pins (the golden corpus, the
+  random-corpus digest `7dd16c6d…`, the examples' cases, the replay to state root `83cd2407…` and
+  tip `203f5104…`) identical on `x86_64`, `aarch64` and `arm64`. G3's replay root `297c5ac0…` is
+  unchanged.
+- [x] **The gas schedule is documented**: [08 — HuxVM](../15-specifications/08-huxvm.md) §6,
+  every V1 price with its formula, the worst measurement behind it and where. V1 is held at
+  least to the worst time measured on any machine plus 10 % (ADR-0025, fourth amendment).
+- [x] **Green in CI on the three-architecture matrix**: run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305) at `d739ec1`,
+  `x86_64` / `aarch64` / `arm64`, 491 · 0 · 62 on each, the G3 and G4 gate suites OK on each, and
+  V1 holding on each runner. The runners were an Intel Xeon Platinum 8573C, a Neoverse-N2 and an
+  Apple M1 (virtual). G4-T5 across the closing runs: 1.07–1.24× `x86_64`, 1.54–1.58× `aarch64`
+  Linux, 1.29–1.64× macOS; 1.53–1.57× on the M4.
+- [x] **Every decision accepted by the owner**: ADR-0025 (2026-12-17) and its seven amendments,
+  D6–D18, and the review choices recorded in each task's row.
+- [x] **V1 frozen**, 2026-12-18, by the owner: `V1_FROZEN=yes` in `scripts/g4-gate.sh`. From
+  here, a price above V1's on a CI runner is a warning and a finding, not a failure, and a
+  different price is a new schedule and a protocol version change.
+
+**G4 is closed, and V1 is frozen. G6 (consensus) is next.** G4 adds no box to the v1 Definition
+of Done, which stays at 11 of 21
+([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2).

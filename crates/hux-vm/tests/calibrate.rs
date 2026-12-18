@@ -9,10 +9,10 @@
 //! ```
 //!
 //! It ends by comparing every price this machine implies to V1's. With `HUX_CALIBRATION_STRICT`
-//! set, a price above V1's fails the run. `scripts/g4-gate.sh` sets it on every runner of the CI
-//! matrix until V1 is frozen at G4's close (G4 · S10); after the freeze it runs this unset and
-//! reports a price above V1's as a finding for a later schedule, not a failure (ADR-0025,
-//! seventh amendment).
+//! set, a price above V1's fails the run. `scripts/g4-gate.sh` set it on every runner of the CI
+//! matrix until V1 was frozen at G4's close on 2026-12-18 (G4 · S10). Since the freeze it runs
+//! this unset and reports a price above V1's as a finding for a later schedule, not a failure
+//! (ADR-0025, seventh amendment).
 //!
 //! # Method
 //!
@@ -690,9 +690,10 @@ fn calibrate() {
         };
         println!("  {name:<22} {here:>9} {v1:>9}  {verdict}");
     }
-    // Until V1 is frozen, the gate (scripts/g4-gate.sh) runs this strictly: no price may exceed
-    // V1's on any architecture of the matrix, or V1 is raised before G4 closes. After the freeze
-    // it runs it unset and reads the OVER rows above as findings (ADR-0025, seventh amendment).
+    // Until V1 was frozen, the gate (scripts/g4-gate.sh) ran this strictly: no price could exceed
+    // V1's on any architecture of the matrix, or V1 was raised before G4 closed. Since the freeze
+    // (2026-12-18) it runs it unset and reads the OVER rows above as findings (ADR-0025, seventh
+    // amendment).
     if std::env::var_os("HUX_CALIBRATION_STRICT").is_some() {
         assert!(
             over.is_empty(),

@@ -10,7 +10,7 @@
 > wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, closed in CI
 > 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15); 🟢 `tx_root` (§3.3) and
 > `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); 🟢 `wasm_gas` as program
-> gas, and `LogicProof` kind 3 reserved, at G4 (run [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869)).
+> gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)).
 
 ## 1. Encoding rules (the determinism contract)
 

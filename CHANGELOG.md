@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G4 — HuxVM execution (in progress)
+### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
+All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
+owner 2026-12-18.
 Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implementation-plan/07-g4-huxvm-execution.md).
 
 #### Added
@@ -226,6 +228,9 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   sixth amendment; G4 · S10a). A faster CPU in CI's `x86_64` pool (1.83 ns per anchor) measured
   109.4 and 40.1 anchors; the fourth amendment's rule raises both. Every gas pin is re-blessed;
   no outcome and no state root moves. The calibration prints each runner's CPU model.
+- **G4 closed; V1 frozen** (2026-12-18, the owner's decision). `scripts/g4-gate.sh` sets
+  `V1_FROZEN=yes`, so the calibration now reports any price above V1's as a finding and does not
+  fail CI. A different price is a new schedule and a protocol version change.
 - **After V1's freeze, a price above it in CI is a finding, not a failure** (ADR-0025, seventh
   amendment; the owner's decision). `scripts/g4-gate.sh` gains the switch `V1_FROZEN`. While it
   is `no`, the calibration runs strictly, as before. Once it is `yes`, which happens when G4

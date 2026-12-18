@@ -12,7 +12,8 @@
   program memory across runs, and memory is priced on that warm path, 8 a KiB rather than 143.
   Amended a sixth time on 2026-12-18: two prices raised for a faster `x86_64` runner. Amended a
   seventh time on 2026-12-18, by the owner's decision: once V1 is frozen, a price above it in
-  CI is a finding, not a failure (the amendments below).
+  CI is a finding, not a failure (the amendments below). G4 closed on 2026-12-18, and V1 was
+  frozen with it.
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -633,7 +634,7 @@ change (spec §6.3). It is never addressed by editing V1.
 
 The switch is a constant in `scripts/g4-gate.sh`, `V1_FROZEN`, and not an environment variable,
 so a CI configuration cannot change it unseen. It flips to `yes` in the commit that records G4's
-close.
+close. **It did, on 2026-12-18**, when the owner closed G4 and V1 was frozen.
 
 **Why a finding and not a failure.** After the freeze, a failure has no remedy inside V1, and its
 cause is outside the code under test. GitHub's `x86_64` pool has already shown CPUs 2.4× apart.
