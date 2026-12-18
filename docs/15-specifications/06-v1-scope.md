@@ -113,8 +113,8 @@ consensus-critical path:
 3. A short **research report** is published from the exported metrics (PQ overhead, throughput,
    parallel speedup) — v1's actual deliverable is *data*, per the readme's "the chain is a dataset
    generator." The parallel speedup is G4-T5's measurement (ADR-0025 §1): on a block at the
-   weight limits, 1.53–1.57× on the reference machine, and in CI 1.07–1.24× on `x86_64`, 1.57×
-   on `aarch64` Linux and 1.29–1.43× on macOS. Parallel validation is in v1, so no RFC was needed.
+   weight limits, 1.53–1.57× on the reference machine, and in CI 1.07–1.24× on `x86_64`,
+   1.54–1.58× on `aarch64` Linux and 1.29–1.43× on macOS. Parallel validation is in v1, so no RFC was needed.
 4. A security self-review of the consensus + crypto path is complete (external audit is a
    *mainnet* gate, not a v1 gate).
 

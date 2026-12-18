@@ -362,10 +362,10 @@ result. A worker that panics is a node bug, re-raised as a panic, never a verdic
 path stays as the oracle. **G4-T4** compares the two on 48 seeded blocks (chained spends, a deploy
 and its use in one block, double spends, rejections and out-of-gas at random positions) at 1, 2,
 4 and 8 workers and at the machine's parallelism, and checks that no result was computed inline.
-**G4-T5** measures the speedup on a block at the weight limits: under V1, 1,499 ML-DSA-signed
-transactions, 150 of them program spends. It is 1.53–1.57× at 10 workers on the reference
-machine. In CI, over two runs, it is 1.07–1.24× on `x86_64` (4 workers), 1.57× on `aarch64`
-Linux (4) and 1.29–1.43× on macOS (3). What bounds it is Apply, which is sequential by
+**G4-T5** measures the speedup on a block at the weight limits. Under V1 that block holds 1,723
+ML-DSA-signed transactions, 172 of them program spends. The speedup is 1.53–1.57× at 10 workers
+on the reference machine. In CI, over the runs since this spec was written, it is 1.07–1.24× on
+`x86_64` (4 workers), 1.54–1.58× on `aarch64` Linux (4) and 1.29–1.43× on macOS (3). What bounds it is Apply, which is sequential by
 definition.
 
 ### 4.2 What the ledger does not check (D11)

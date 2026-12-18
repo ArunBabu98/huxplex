@@ -87,8 +87,8 @@ and the gas calibration held every price within V1 on each.
 - **What it proved.** Bit-identical verdicts, gas and roots on `x86_64`, `aarch64` and `arm64`
   (G4-T1); gas that every hostile loop exhausts cleanly (G4-T2); no reach beyond the seven host
   functions (G4-T3); parallel validation equal to sequential on 48 seeded blocks at every worker
-  count (G4-T4); and a measured speedup of 1.07–1.24× (`x86_64`), 1.57× (`aarch64` Linux) and
-  1.29–1.43× (macOS) over two CI runs, on a block at the weight limits (G4-T5). The riscv-tests rv64ui and rv64um suites pass
+  count (G4-T4); and a measured speedup of 1.07–1.24× (`x86_64`), 1.54–1.58× (`aarch64` Linux)
+  and 1.29–1.43× (macOS) across CI runs, on a block at the weight limits (G4-T5). The riscv-tests rv64ui and rv64um suites pass
   on the reference, and three fuzz targets compare the fast paths with their oracles.
 - **What is not done.** G4 closes once S10a is green in CI. The owner accepted it on
   2026-12-18: engine memory reused across runs, which lowers memory's gas price from 143 to 8 a

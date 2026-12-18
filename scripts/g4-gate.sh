@@ -117,7 +117,7 @@ if [[ "$fail" -eq 0 ]]; then
   echo "── calibration: the gas schedule's prices on $(uname -m), against V1 (release)"
   if out="$(HUX_CALIBRATION_STRICT=1 cargo test -q --locked --release -p hux-vm --test calibrate \
       -- --ignored --nocapture 2>&1)"; then
-    sed -n '/^anchor:/,/^test result/p' <<< "$out" | grep -v '^test result'
+    sed -n '/^cpu:/,/^test result/p' <<< "$out" | grep -v '^test result'
     summary+=("ok    calibration: no price this machine implies exceeds V1's")
   else
     echo "$out"
