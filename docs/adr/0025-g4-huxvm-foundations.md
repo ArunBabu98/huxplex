@@ -8,7 +8,8 @@
   Amended three times on 2026-12-17, without moving a decision: `ecall` ids are checked when the
   call runs; riscv-tests is the conformance suite; and the gas schedule's shape follows its
   calibration. Amended a fourth time on 2026-12-18: V1's prices are raised to cover every
-  architecture of the CI matrix (the amendments below).
+  architecture of the CI matrix. Amended a fifth time on 2026-12-18: the interpreter reuses
+  program memory across runs, and memory is priced on that warm path (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -508,6 +509,53 @@ not move: gas is signed into transactions, and transactions are not part of the 
 is deployed, so no gas figure changes for anyone. **V1 is frozen when G4 closes.** A schedule
 that charges less, on a faster verification backend or engine memory that is never fresh, is a
 new schedule and a protocol version change.
+
+## Amendment — 2026-12-18: program memory is reused, and priced warm
+
+The fourth amendment priced memory at 143 a KiB, of which about 135 is the page faults Linux
+takes on fresh pages. The interpreter allocated a program's memory afresh for every run, so
+whether a run paid those faults depended on the allocator, and V1 had to assume it always did.
+G4 · S10a, accepted by the owner on 2026-12-18, removes the fresh pages instead
+([proposal](../18-implementation-plan/07-g4-huxvm-execution.md#proposal-reusing-engine-memory-across-runs)).
+
+- **The interpreter keeps a process-wide pool of memory arenas.** An arena is two buffers with
+  capacity for `MAX_MEMORY`, each written in full when the arena is created, so its pages are
+  resident. A run takes an arena from the pool, or creates one if every arena is in use. It copies
+  the program's data, and zeroes exactly the declared bss and stack. When the run ends, a guard
+  returns the arena, whatever the outcome. Arenas are never freed, so the pool holds as many as
+  there have ever been concurrent runs: one per validation worker, 2 MiB each.
+- **Semantics do not change.** A run's memory is still a function of its program alone: every
+  declared byte is written before the first instruction, and every access is checked against the
+  declared lengths, not against the arena's capacity. So no outcome, trap or gas figure moves,
+  except through the per-KiB price. The reference interpreter keeps its own allocation: it is
+  the oracle, and it is never on a node's path. No `unsafe` is added.
+- **The calibration method changes (S5's, as the fourth amendment applied it).** The per-KiB
+  price covers what a run pays on a warm arena: zeroing and first-touching its declared memory.
+  The cost of creating an arena, about 0.25 ms on a CI runner, is **reported, not priced**. It
+  is paid at most once per concurrent worker for the life of the process. No transaction can
+  cause it again, because an arena is never freed, so it is a bounded start-up cost of the node,
+  not a per-run cost an attacker can repeat.
+- **The price.** V1's per-KiB price is re-derived by the fourth amendment's rule, the worst
+  measured on any machine of the matrix plus 10 %, rounded up, from the pooled path. S10's
+  measurements of zeroing alone (2.5–6.6 anchors a KiB) suggest about 8. The number is set
+  only once the matrix has measured it, and is recorded below when it is. Every gas pin is
+  re-blessed with it.
+
+What it costs: 2 MiB resident per concurrent worker, held for the life of the process (20 MiB at
+ten workers). An arena that the OS swaps out under memory pressure pays the swap-in on its next
+use, as every resident structure of a node does. A node under swap pressure is slow at
+everything, so this gives an attacker nothing new to buy with gas.
+
+The alternatives rejected were:
+- keeping 143, which would price memory at its worst allocator's worst case for as long as V1
+  lasts;
+- pre-faulting each run's allocation, which is the page fault itself;
+- per-thread arenas, which would be cold on every block, because parallel validation starts its
+  workers afresh for each block;
+- relying on `calloc`, which is lazy, and that laziness is the problem.
+
+**V1 is still frozen when G4 closes.** This amendment changes one price before that, and nothing
+has been deployed, so no gas figure changes for anyone.
 
 ## Links
 
