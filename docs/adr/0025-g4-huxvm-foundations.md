@@ -9,7 +9,8 @@
   call runs; riscv-tests is the conformance suite; and the gas schedule's shape follows its
   calibration. Amended a fourth time on 2026-12-18: V1's prices are raised to cover every
   architecture of the CI matrix. Amended a fifth time on 2026-12-18: the interpreter reuses
-  program memory across runs, and memory is priced on that warm path (the amendments below).
+  program memory across runs, and memory is priced on that warm path, 8 a KiB rather than 143
+  (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -535,11 +536,28 @@ G4 · S10a, accepted by the owner on 2026-12-18, removes the fresh pages instead
   is paid at most once per concurrent worker for the life of the process. No transaction can
   cause it again, because an arena is never freed, so it is a bounded start-up cost of the node,
   not a per-run cost an attacker can repeat.
-- **The price.** V1's per-KiB price is re-derived by the fourth amendment's rule, the worst
-  measured on any machine of the matrix plus 10 %, rounded up, from the pooled path. S10's
-  measurements of zeroing alone (2.5–6.6 anchors a KiB) suggest about 8. The number is set
-  only once the matrix has measured it, and is recorded below when it is. Every gas pin is
-  re-blessed with it.
+- **The price is 8 a KiB.** It is re-derived by the fourth amendment's rule, the worst measured
+  on any machine plus 10 %, rounded up, from the pooled path. The measurements, in anchors a KiB
+  (CI run [50256907150](https://github.com/ArunBabu98/huxplex/actions/runs/50256907150), and
+  four runs on the reference machine):
+
+  | machine | warm, priced | fresh pages (arena creation), not priced | one arena |
+  |---|---:|---:|---:|
+  | `x86_64` Linux | 4.23 | 96.5 | 0.83 ms |
+  | `aarch64` Linux | 2.45 | 123.2 | 0.66 ms |
+  | `aarch64` macOS | 3.54 | 0.6 | 0.004 ms |
+  | Apple M4 | 5.07–6.77 | 0.7 | 0.002 ms |
+
+  The worst, 6.77 on the M4, plus 10 % is 7.4, rounded up to **8**. A 64 KiB stack now costs
+  512 gas to instantiate, not 9,152; the 1 MiB maximum 8,192, not 146,432. Every gas pin is
+  re-blessed with it. No outcome changed except where a run had been out of gas on the larger
+  instantiation charge, and the replay's state root did not move.
+
+  The same run met an `x86_64` runner slower than any S10 had seen: 4.17 ns per anchor, against
+  at most 3.0 before. Every price held there, because a price is in its machine's own anchors.
+  The ledger's gas limits are justified by time per gas, so their rationale now uses 4.2 ns: at
+  most about 4 ms per transaction and 42 ms per block, still well inside what a block's
+  signatures cost.
 
 What it costs: 2 MiB resident per concurrent worker, held for the life of the process (20 MiB at
 ten workers). An arena that the OS swaps out under memory pressure pays the swap-in on its next

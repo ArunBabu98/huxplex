@@ -53,9 +53,11 @@ fn line(execution: &Execution) -> String {
 const GOLDEN: &str = "tests/vectors/golden_v1.txt";
 
 /// The budgets every program runs at: one that every example and both hash locks finish within
-/// and every abusive program exhausts, and one that is the per-transaction limit. (20,000 since
-/// G4 · S10 raised V1: an example's 64 KiB stack alone now costs 9,152, so the earlier 5,000
-/// ended every example at instantiation.)
+/// and every spinning program (loop, recursion, memory growth, host calls) exhausts, and one that
+/// is the per-transaction limit. (20,000 since G4 · S10 raised V1, when an example's 64 KiB stack
+/// alone cost 9,152 and the earlier 5,000 ended every example at instantiation. S10a priced
+/// memory warm, at 512 for that stack. The budget stays: the spinning programs still exhaust it,
+/// and `maximal_memory`, which exits at once, now finishes within it too, at 10,387.)
 const GOLDEN_BUDGETS: [u64; 2] = [20_000, 1_000_000];
 
 /// The golden corpus's lines, as computed now.
@@ -139,7 +141,7 @@ const RANDOM_PROGRAMS: u64 = 1_000;
 
 /// The digest of the random corpus's records. A change is a change to validation, execution or
 /// gas, or to the generator.
-const RANDOM_DIGEST: &str = "bff4029e664e1a384b2741f61401059d9d4ee0700a2b03cc168b7a152bde4cd5";
+const RANDOM_DIGEST: &str = "13d658675c4301beed19a7e7454ec9a3786bcf261b51b795239cf79d81af354c";
 
 #[test]
 fn g4_t1_the_random_corpus_digest_is_pinned() {

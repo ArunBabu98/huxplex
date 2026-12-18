@@ -13,9 +13,9 @@
 > `crates/hux-state`. G4-T1 to G4-T5 are green in CI on the three-architecture matrix (run
 > [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
 > [#31](https://github.com/ArunBabu98/huxplex/pull/31)). Every section below is built.
-> 🟡 **Open before G4 closes:** the gas schedule V1 (§6.3) is frozen when the gate closes, not
-> before. One proposal could still change one of its prices: S10a, reusing engine memory across
-> runs, which would lower the price per KiB of memory. It awaits the owner's decision.
+> The gas schedule V1 (§6.3) is frozen when the gate closes. Its last change, S10a (engine
+> memory reused across runs, accepted by the owner on 2026-12-18), lowered the price per KiB of
+> memory from 143 to 8 ([ADR-0025, fifth amendment](../adr/0025-g4-huxvm-foundations.md)).
 > **Reserved, undefined in v1:** the verifier host functions (§7.5) and `LogicProof` kind 3
 > ([01 §3.2](01-data-model-and-encoding.md)).
 
@@ -26,7 +26,7 @@
 | 2 | The instruction set, what is refused | `hux-vm/src/isa.rs`, `profile.rs` | `tests/profile.rs` (the decoder against an independent transcription of the ISA's opcode tables), **G4-T3** |
 | 3 | The container | `container.rs` | `tests/profile.rs` (every framing rule, in order) |
 | 4 | Validity | `validate.rs` | `tests/profile.rs`; the `vm_validate` fuzz target (an accepted program re-encodes to its input) |
-| 5 | The machine | `engine/`, and independently `reference.rs` | `tests/conformance.rs` (66 riscv-tests), `tests/engine.rs` (interpreter ≡ reference), the `vm_execute` fuzz target |
+| 5 | The machine | `engine/`, and independently `reference.rs` | `tests/conformance.rs` (66 riscv-tests), `tests/engine.rs` (interpreter ≡ reference), `tests/arena.rs` (reused memory is never visible), the `vm_execute` fuzz target |
 | 6 | Gas | `meter.rs`, `schedule.rs` | `tests/gas.rs` (every boundary at ±1 gas), **G4-T2**, `tests/calibrate.rs` (V1 held to measured time on every runner) |
 | 7 | The host interface | `host/` | `tests/host.rs` (every function, every trap), **G4-T3** |
 | 8 | Outcomes | `vm.rs` | all of the above |
@@ -203,7 +203,10 @@ before.
 - **Host calls.** `ecall` calls the host function whose id is in `a7` (§7).
 
 Nothing grows at run time: memory is fixed at load, so no program can make a validator allocate
-more than 1 MiB for it. The stack is ordinary memory, so there is no hidden engine stack to
+more than 1 MiB for it. *(Informative.)* The interpreter reuses its memory buffers across runs
+from a process-wide pool of resident arenas (G4 · S10a), and writes every declared byte as §5.2
+requires before each run. Reuse is therefore invisible to programs, and a run never pays for
+fresh pages: that is what lets memory be priced warm (§6.3). The stack is ordinary memory, so there is no hidden engine stack to
 bound, and the interpreter's own native stack is constant.
 
 ## 6. Gas (D3, D7)
@@ -264,14 +267,14 @@ gas; it can never wrap into a small charge.
 
 | Charge | Formula | V1 prices |
 |---|---|---|
-| instantiation | `base + per_byte · deployed_len + per_kib · ⌈memory_len / 1024⌉` | 106; 2 per container byte; 143 per KiB of `data_len + bss_len + stack_len` |
+| instantiation | `base + per_byte · deployed_len + per_kib · ⌈memory_len / 1024⌉` | 106; 2 per container byte; 8 per KiB of `data_len + bss_len + stack_len` |
 | `exit`, `input_index`, `count`, `len` | `host_base` | 8 |
 | `read(…, len)` | `host_base + copy · chunks(len)` | 8 + 1 per chunk |
 | `hash(src, len, dst)` | `host_base + hash_base + hash_chunk · chunks(len)` | 8 + 76 + 18 per chunk |
 | `verify_witness(w, key, key_len)` | `host_base + verify_base + copy · chunks(key_len) + verify_chunk · chunks(len(Codec(TxBody)))` | 8 + 30,576 + 1 per key chunk + 41 per body chunk |
 
 **How V1 was set.** One gas is the time of one base instruction in straight-line code in the
-interpreter: the **anchor**, 1.6 ns on the reference machine (Apple M4) and 2.1–3.0 ns on the CI
+interpreter: the **anchor**, 1.6 ns on the reference machine (Apple M4) and 2.1–4.2 ns on the CI
 runners. Every other price is its operation's time in anchors. **Every V1 price is at least the
 worst time measured for its operation on any of the four machines (`x86_64` and `aarch64` Linux,
 `aarch64` macOS, the M4), in that machine's anchors, plus 10 %, rounded up**
@@ -292,21 +295,26 @@ every CI runner and fails if one exceeds V1.
 | per chunk of signed body | 41 | 36.9 | `x86_64` Linux |
 | instantiation, fixed | 106 | 95.5 | `aarch64` Linux |
 | per deployed byte | 2 | 1.19 | `aarch64` Linux |
-| per KiB of memory | 143 | 129.7 | `x86_64` Linux |
+| per KiB of memory | 8 | 6.77 (zeroing a reused arena) | M4 |
 
-Two prices are each set by one platform. ML-DSA-44 verification costs about twice as much,
-relative to the interpreter, on `aarch64` Linux as elsewhere. Linux maps fresh memory lazily, and
-the first touch of a page costs 100–120 anchors a KiB on the runners, where macOS hands out
-memory pre-zeroed for about one. A 64 KiB stack therefore costs 9,152 gas to instantiate, and
-the 1 MiB maximum 146,432. The largest instantiation charge any valid program can incur is under
-280,000.
+ML-DSA-44 verification costs about twice as much, relative to the interpreter, on `aarch64`
+Linux as elsewhere, and its price covers that.
+
+**Memory is priced warm** (S10a, [ADR-0025, fifth amendment](../adr/0025-g4-huxvm-foundations.md)).
+Linux maps fresh memory lazily, and the first touch of a page costs 100–120 anchors a KiB on the
+runners, where macOS hands out memory pre-zeroed for about one. Until S10a, the price per KiB
+was 143 because a run could pay that. The interpreter now reuses resident arenas, so a run pays
+only to zero and copy: 2.5–4.2 anchors a KiB on the runners and 5.1–6.8 on the M4. Creating an
+arena pays the faults once, at most once per concurrent worker for the life of the process:
+0.7–0.8 ms on the Linux runners. It is reported by the calibration and not priced, because no
+transaction can make it happen again. A 64 KiB stack therefore costs 512 gas to instantiate, and
+the 1 MiB maximum 8,192. The largest instantiation charge any valid program can incur is under
+140,000, most of it the per-byte charge for a 64 KiB container.
 
 **Change control.** A schedule never changes. A different price is a new schedule and a protocol
 version change, because a program's gas is signed into its transaction (§9.2). V1 is **frozen
-when G4 closes**. Until then, the owner may still accept S10a, which would lower the per-KiB
-price by reusing engine memory across runs (plan,
-[§ Proposal](../18-implementation-plan/07-g4-huxvm-execution.md)); if accepted, this table changes
-before G4 closes, and not after.
+when G4 closes**, with the prices above. A cheaper price later, for instance on a faster
+verification backend, is a new schedule.
 
 ## 7. The host interface v1 (D9)
 
@@ -448,7 +456,7 @@ the most a transaction's programs can cost a validator is the per-transaction ga
 
 The limits are governance parameters, `LedgerParams`, fixed at genesis in v1. The devnet values
 are **1,000,000 gas per transaction and 10,000,000 per block**. At the worst measured time per
-gas, 3.0 ns on the slowest runner, that is at most about 3 ms per transaction and 30 ms per
+gas, 4.2 ns on the slowest runner seen, that is at most about 4 ms per transaction and 42 ms per
 block, well inside what a block's signature checks already cost (about 200 ms for a block of
 maximal signature-logic transactions on the reference machine). At the genesis coefficient of 2
 per gas, each gas limit is also the whole scalar limit (2,000,000 and 20,000,000), so neither is
@@ -521,9 +529,6 @@ only when it is used.
 ---
 
 ### Open Questions
-- **S10a** (§6.3): should engine memory be reused across runs, so a fresh page fault is never
-  part of a run's cost and the per-KiB price can fall from 143 to about 8? A decision for the
-  owner before G4 closes; after, it would be a new schedule.
 - When should a verifier host function (§7.5) be defined, and which proof system first? Post-v1,
   in a later ADR, with `LogicProof` kind 3.
 - Does a program ever need block context (height, time)? Not in v1, by decision; reopening it

@@ -16,7 +16,7 @@
 //! reference machine (Apple M4, `aarch64`), then G4 · S10 on every runner of the CI matrix
 //! (`x86_64` and `aarch64` Linux, `aarch64` macOS), twice each. One gas is the time of one base
 //! instruction in straight-line code in the interpreter, the **anchor**: 1.6 ns on the reference
-//! machine, 2.1–3.0 ns on the runners. Every other price is its operation's time in anchors, and
+//! machine, 2.1–4.2 ns on the runners. Every other price is its operation's time in anchors, and
 //! **V1 is at least the worst time measured on any of those machines, plus 10 %, rounded up**
 //! ([ADR-0025's fourth amendment](../../../docs/adr/0025-g4-huxvm-foundations.md)):
 //!
@@ -35,14 +35,20 @@
 //! | per chunk of signed body | 41 | 36.9 | `x86_64` Linux | encoding and hashing the body |
 //! | instantiation, fixed | 106 | 95.5 | `aarch64` Linux | |
 //! | per deployed byte | 2 | 1.19 | `aarch64` Linux | validating and decoding it |
-//! | per KiB of memory | 143 | 129.7 | `x86_64` Linux | zeroing it (6.6), and first-touch page faults on fresh pages (123) |
+//! | per KiB of memory | 8 | 6.77 | M4 | zeroing it on a reused, resident arena (S10a) |
 //!
 //! Under V1, therefore, no measured workload costs more per gas than straight-line code on the
-//! machine it ran on. Two prices are set by one platform each: ML-DSA verification is twice as
-//! slow, relative to the interpreter, on `aarch64` Linux as elsewhere; and Linux charges a page
-//! fault per fresh 4 KiB page, 100–120 anchors a KiB on the runners, where macOS hands out
-//! memory pre-zeroed for about one. A price covers the worst platform the chain runs on, because
-//! an undercharge costs that platform's validators time, where an overcharge costs a program gas.
+//! machine it ran on. ML-DSA verification is twice as slow, relative to the interpreter, on
+//! `aarch64` Linux as elsewhere, and its price covers that. A price covers the worst platform the
+//! chain runs on, because an undercharge costs that platform's validators time, where an
+//! overcharge costs a program gas.
+//!
+//! **Memory is priced warm** (G4 · S10a, ADR-0025's fifth amendment). The interpreter reuses its
+//! memory arenas across runs, so a run never pays the page faults of fresh memory. Those faults
+//! cost 100–120 anchors a KiB on the Linux runners, where macOS hands out memory pre-zeroed for
+//! about one, and the price was 143 a KiB while it had to cover them. Creating an arena pays them
+//! once, at most once per concurrent worker: 0.7–0.8 ms on the Linux runners. That cost is
+//! reported by the calibration and not priced, because no transaction can make it happen again.
 //!
 //! The instruction classes keep D7's starting prices although they measured no slower than a
 //! base instruction: the interpreter's dispatch dominates, a lower price is only ever set on
@@ -152,7 +158,7 @@ impl GasSchedule {
         verify_per_chunk: 41,
         instantiate_base: 106,
         instantiate_per_byte: 2,
-        instantiate_per_kib: 143,
+        instantiate_per_kib: 8,
     };
 
     /// The cost of one instruction of class `class`.
@@ -240,10 +246,10 @@ mod tests {
         let v1 = GasSchedule::V1;
         assert_eq!(v1.instantiate(0, 0), 106);
         assert_eq!(v1.instantiate(100, 0), 306);
-        assert_eq!(v1.instantiate(0, 1), 249, "a started KiB is a whole KiB");
-        assert_eq!(v1.instantiate(0, 1024), 249);
-        assert_eq!(v1.instantiate(0, 1025), 392);
-        assert_eq!(v1.instantiate(28, MAX_MEMORY), 106 + 2 * 28 + 143 * 1024);
+        assert_eq!(v1.instantiate(0, 1), 114, "a started KiB is a whole KiB");
+        assert_eq!(v1.instantiate(0, 1024), 114);
+        assert_eq!(v1.instantiate(0, 1025), 122);
+        assert_eq!(v1.instantiate(28, MAX_MEMORY), 106 + 2 * 28 + 8 * 1024);
     }
 
     #[test]

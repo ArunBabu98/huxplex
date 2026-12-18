@@ -118,9 +118,10 @@ impl LedgerParams {
     /// 10,000,000 per block**, set from the *worst* time per gas, not the median. Gas measures
     /// time: under [`GasSchedule::V1`](hux_vm::GasSchedule::V1) no workload calibrated (G4 · S5
     /// on the reference machine, S10 on every CI runner) costs more per gas than straight-line
-    /// code on the machine it ran on: 1.6 ns on the reference machine (Apple M4), at most 3.0 ns
-    /// on the runners. So a transaction's programs take at most about 1.6 ms on the reference
-    /// machine and 3 ms on the slowest runner, and a block's at most about 16 and 30 ms. That is
+    /// code on the machine it ran on: 1.6 ns on the reference machine (Apple M4), at most 4.2 ns
+    /// on the runners (the slowest `x86_64` runner seen, at S10a). So a transaction's programs
+    /// take at most about 1.6 ms on the reference machine and 4.2 ms on the slowest runner, and a
+    /// block's at most about 16 and 42 ms. That is
     /// well inside what the signature limits above already allow a block to cost: one maximal
     /// signature-logic transaction verifies 256 ML-DSA-44 signatures, about 6 ms on the reference
     /// machine, and a block of maximal ones about 8,000, some 200 ms. Programs therefore never

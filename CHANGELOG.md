@@ -217,6 +217,11 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
   first touch on a reused arena. Creating an arena, fresh pages faulted in once per concurrent
   worker, is reported apart and not priced. V1 is unchanged until the matrix has measured the
   pooled path.
+- **V1's price per KiB of memory 143 → 8** (ADR-0025, fifth amendment; G4 · S10a). The worst
+  warm measurement on any machine was 6.77 anchors a KiB (M4); add 10 % and round up. A 64 KiB
+  stack costs 512 gas to instantiate, not 9,152.
+  - Every gas pin is re-blessed; state roots are unchanged.
+  - The gas limits' rationale now uses 4.2 ns per gas: a CI `x86_64` runner measured 4.17.
 - **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
   now at least the worst measured on any machine plus 10 %, rounded up.
   - Control 3 → 4.

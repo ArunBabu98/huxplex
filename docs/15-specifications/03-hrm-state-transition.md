@@ -16,8 +16,8 @@
 > function, §3.1 signature logic, §3.2 program logic, §4 blocks and their parallel validation,
 > §5 genesis, §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
 > 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing (G6), and more than one
-> shard (§9). G4 closes once this spec task is green in CI and the owner has decided S10a, a
-> proposal that could lower one gas price ([HuxVM spec §6.3](08-huxvm.md)).
+> shard (§9). G4 closes once S10a, engine memory reused across runs, is green in CI: it lowers
+> the gas price of memory ([HuxVM spec §6.3](08-huxvm.md)), and V1 freezes at the close.
 >
 > The v1 choices come from two places. [ADR-0024](../adr/0024-g3-ledger-foundations.md) (D1–D4,
 > accepted) adds the transaction's `outputs`, specifies the sparse Merkle set, and fixes the

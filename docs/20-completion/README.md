@@ -74,8 +74,8 @@ is below.)*
 
 **G4 (HuxVM execution) is built and green in CI** on the three-architecture matrix: run
 [50245154869](https://github.com/ArunBabu98/huxplex/actions/runs/50245154869), draft PR
-[#31](https://github.com/ArunBabu98/huxplex/pull/31). Tasks S0–S10 are done, with S9a, and S11
-(the specs) is this update. G4-T1 to G4-T5 ran by name on each runner (`scripts/g4-gate.sh`),
+[#31](https://github.com/ArunBabu98/huxplex/pull/31). Tasks S0–S11 are done, with S9a, and S10a is
+built. G4-T1 to G4-T5 ran by name on each runner (`scripts/g4-gate.sh`),
 and the gas calibration held every price within V1 on each.
 
 - **What exists.** `crates/hux-vm`: an RV64IM interpreter of our own, with no external engine
@@ -90,8 +90,9 @@ and the gas calibration held every price within V1 on each.
   count (G4-T4); and a measured speedup of 1.07–1.24× (`x86_64`), 1.57× (`aarch64` Linux) and
   1.29–1.43× (macOS) over two CI runs, on a block at the weight limits (G4-T5). The riscv-tests rv64ui and rv64um suites pass
   on the reference, and three fuzz targets compare the fast paths with their oracles.
-- **What is not done.** G4 closes once S11 is green in CI and the owner has decided S10a, a
-  proposal to reuse engine memory across runs that would lower one gas price. The gas schedule
+- **What is not done.** G4 closes once S10a is green in CI. The owner accepted it on
+  2026-12-18: engine memory reused across runs, which lowers memory's gas price from 143 to 8 a
+  KiB. The gas schedule
   V1 is frozen at the close. `x86_64`'s speedup margin is thin: Apply runs on one thread by
   definition.
 
