@@ -179,11 +179,21 @@ Plan: [`docs/18-implementation-plan/07-g4-huxvm-execution.md`](docs/18-implement
     `vm_execute` (the interpreter against the reference, at the budget and one unit short of an
     exit) and `parallel_block` (parallel validation and proposals against sequential, on blocks
     assembled from G4-T4's transactions). `scripts/fuzz.sh` holds them in a second table.
-  - Locally, 10 minutes per target found nothing. The calibration finds V1's control price, 3,
-    on the boundary on the reference machine (3.0–3.1 anchors, so 4 rounded up): V1 is to be
-    raised from the matrix's measurements before G4 closes.
+  - Locally, 10 minutes per target found nothing; on CI the fuzz job runs each for 60 s.
+  - On the matrix, G4-T1…T5 green on all three runners, G4-T1's pins identical on each;
+    G4-T5 1.18× (`x86_64`), 1.66× (`aarch64` Linux), 1.34× (macOS).
 
 #### Changed
+- **V1 raised to cover the CI matrix** (ADR-0025, fourth amendment; G4 · S10): every price is
+  now at least the worst measured on any machine plus 10 %, rounded up.
+  - Control 3 → 4.
+  - `hash` 70 → 76, plus 16 → 18 a chunk.
+  - `verify_witness` 16,000 → 30,576, plus 30 → 41 a chunk of body. ML-DSA verification is twice
+    as dear, relative to the interpreter, on `aarch64` Linux.
+  - Instantiation 70 → 106, plus 1 → 2 a byte and 8 → 143 a KiB. Linux page faults on fresh
+    memory.
+
+  Every gas pin re-blessed; state roots unchanged.
 - **`hux-state`'s test `TempDir`** uses the system's temporary directory when cargo sets no
   per-target scratch space, so the fuzz crate can compile the test fixtures (G4 · S10).
 - **`PendingState::roots` and `state_root` take `&mut self` and return a `Result`** (G4 · S9a):

@@ -7,7 +7,8 @@
   2026-12-17. Supersedes [ADR-0008](0008-vm-engine.md); amends [ADR-0009](0009-parallel-execution.md).
   Amended three times on 2026-12-17, without moving a decision: `ecall` ids are checked when the
   call runs; riscv-tests is the conformance suite; and the gas schedule's shape follows its
-  calibration (the amendments below).
+  calibration. Amended a fourth time on 2026-12-18: V1's prices are raised to cover every
+  architecture of the CI matrix (the amendments below).
 - Date: 2026-12-16
 - Deciders: Founding architect, execution, protocol
 
@@ -457,6 +458,56 @@ The owner accepted this amendment on 2026-12-17, with the host interface's other
 (the plan's S5 row): `verify_witness` returns 0 rather than trapping on a key or witness it cannot
 use; the numbering of function ids, objects and fields; one item and one field for the arguments
 and the transaction id; and `ephemeral` and `suite` left out of a resource's readable fields.
+
+## Amendment — 2026-12-18: V1 raised to cover the matrix
+
+The third amendment left V1 open until the calibration had run on the CI matrix (G4 · S10), and
+said that an architecture whose measured prices exceed V1's raises them before the gate closes.
+It ran twice on each runner (`x86_64` and `aarch64` Linux, `aarch64` macOS) and four times more on
+the reference machine (Apple M4). Eight prices were too low somewhere. §3's rule and the
+schedule's shape are unchanged; only numbers move.
+
+**The rule V1 now follows:** every price is at least the worst time measured for its operation
+on any of those machines, in that machine's anchors, **plus 10 %, rounded up**. Prices already
+above that keep their value as floors. The margin keeps a frozen price off the noise of the
+measurement. Control was 3.0–3.1 anchors on the reference machine in four runs, and on the
+boundary any rounding rule fails half the time.
+
+| price | was | worst measured, in anchors (where) | now |
+|---|---:|---|---:|
+| branch, `jal`, `jalr` | 3 | 3.09 (M4) | **4** |
+| `hash`, fixed | 70 | 68.5 (`aarch64` Linux) | **76** |
+| per chunk hashed | 16 | 16.1 (`aarch64` Linux) | **18** |
+| `verify_witness`, fixed | 16,000 | 27,796 (`aarch64` Linux) | **30,576** |
+| per chunk of signed body | 30 | 36.9 (`x86_64` Linux) | **41** |
+| instantiation, fixed | 70 | 95.5 (`aarch64` Linux) | **106** |
+| per deployed byte | 1 | 1.19 (`aarch64` Linux) | **2** |
+| per KiB of memory | 8 | 129.7 (`x86_64` Linux) | **143** |
+
+Base, memory, multiply, divide, the host call's fixed cost and the per-chunk copy already met
+the rule and are unchanged.
+
+Two of these are large, and each comes from one platform:
+
+- **ML-DSA-44 verification costs about twice as much, relative to the interpreter, on
+  `aarch64` Linux** as on the other machines: 27,796 anchors (59 µs) against 11,300–15,300.
+  The price covers it, because the chain's validators include that platform. A faster
+  verification backend there would let a later schedule charge less. V1 cannot: it is frozen.
+- **Linux maps fresh memory lazily, and a page fault costs 100–120 anchors a KiB on the
+  runners.** macOS hands out memory pre-zeroed, for about one. S5's method already priced
+  memory as zeroing plus the worst first-touch cost seen, in a run or on fresh pages, so that
+  an allocator handing a program fresh pages cannot make its memory cheaper per gas than
+  straight-line code. On Linux that worst case is the page fault. A program's declared memory
+  therefore costs 143 a KiB: 9,152 for a 64 KiB stack, 146,432 for the profile's 1 MiB maximum.
+  This is within the per-transaction limit of 1,000,000.
+
+Every gas figure changes with V1, so every gas pin was re-blessed: the golden corpus, whose
+small budget rises from 5,000 to 20,000 so that the examples still finish within it; the
+random corpus's digest; the examples' cases; and the replay's tip. The replay's state root does
+not move: gas is signed into transactions, and transactions are not part of the state. Nothing
+is deployed, so no gas figure changes for anyone. **V1 is frozen when G4 closes.** A schedule
+that charges less, on a faster verification backend or engine memory that is never fresh, is a
+new schedule and a protocol version change.
 
 ## Links
 

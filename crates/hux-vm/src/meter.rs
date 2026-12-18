@@ -122,11 +122,11 @@ mod tests {
 
     #[test]
     fn a_block_ends_at_and_includes_its_control_transfer() {
-        // add (1), ld (2), div (4), bne (3) | add (1), ecall (1) | add (1) to the end.
+        // add (1), ld (2), div (4), bne (4) | add (1), ecall (1) | add (1) to the end.
         let code = [ADD, LOAD, DIV, BRANCH, ADD, Instr::Ecall, ADD];
         assert_eq!(
             block_costs(&code, &GasSchedule::V1),
-            [10, 9, 7, 3, 2, 1, 1],
+            [11, 10, 8, 4, 2, 1, 1],
             "each entry is charged from itself to its block's end, and no further"
         );
     }

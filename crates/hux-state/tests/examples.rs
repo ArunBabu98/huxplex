@@ -985,7 +985,7 @@ fn g4_t1_a_chain_with_programs_replays_to_a_pinned_root() {
     );
     assert_eq!(
         hex::encode(tip.id().0),
-        "54816895038a553e684aabe6c592f5c057c4c9cf295b2a719e44f09f07ddb00d",
+        "0faa03f74fdff7748e21409a8e5a4e462d6c2f6cf60eaf3631ccaa122932167a",
         "the tip moved"
     );
 }

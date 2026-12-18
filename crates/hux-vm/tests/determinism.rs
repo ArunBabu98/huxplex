@@ -52,9 +52,11 @@ fn line(execution: &Execution) -> String {
 /// Where the golden corpus is pinned.
 const GOLDEN: &str = "tests/vectors/golden_v1.txt";
 
-/// The budgets every program runs at: one that ends most of them early, and one that is the
-/// per-transaction limit.
-const GOLDEN_BUDGETS: [u64; 2] = [5_000, 1_000_000];
+/// The budgets every program runs at: one that every example and both hash locks finish within
+/// and every abusive program exhausts, and one that is the per-transaction limit. (20,000 since
+/// G4 · S10 raised V1: an example's 64 KiB stack alone now costs 9,152, so the earlier 5,000
+/// ended every example at instantiation.)
+const GOLDEN_BUDGETS: [u64; 2] = [20_000, 1_000_000];
 
 /// The golden corpus's lines, as computed now.
 fn golden_lines() -> Vec<String> {
@@ -137,7 +139,7 @@ const RANDOM_PROGRAMS: u64 = 1_000;
 
 /// The digest of the random corpus's records. A change is a change to validation, execution or
 /// gas, or to the generator.
-const RANDOM_DIGEST: &str = "82049a8ea5fa2fe74ed0f1315e1106459c16064dec35be2eb33ed856a5c0dc2a";
+const RANDOM_DIGEST: &str = "bff4029e664e1a384b2741f61401059d9d4ee0700a2b03cc168b7a152bde4cd5";
 
 #[test]
 fn g4_t1_the_random_corpus_digest_is_pinned() {

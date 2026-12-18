@@ -12,42 +12,45 @@
 //!
 //! # V1, calibrated
 //!
-//! [`GasSchedule::V1`]'s numbers come from G4 · S5's calibration (`tests/calibrate.rs`; the
-//! report is in the G4 plan). One gas is the time of one base instruction in straight-line code
-//! in the interpreter, the **anchor**: 1.53–1.62 ns on the reference machine (Apple M4,
-//! `aarch64`). Every other price is its operation's measured time in anchors, over four runs,
-//! rounded **up**, so that no operation is cheaper per nanosecond than straight-line code:
+//! [`GasSchedule::V1`]'s numbers come from calibration (`tests/calibrate.rs`): G4 · S5 on the
+//! reference machine (Apple M4, `aarch64`), then G4 · S10 on every runner of the CI matrix
+//! (`x86_64` and `aarch64` Linux, `aarch64` macOS), twice each. One gas is the time of one base
+//! instruction in straight-line code in the interpreter, the **anchor**: 1.6 ns on the reference
+//! machine, 2.1–3.0 ns on the runners. Every other price is its operation's time in anchors, and
+//! **V1 is at least the worst time measured on any of those machines, plus 10 %, rounded up**
+//! ([ADR-0025's fourth amendment](../../../docs/adr/0025-g4-huxvm-foundations.md)):
 //!
-//! | price | V1 | measured, in anchors | |
-//! |---|---:|---:|---|
-//! | base instruction | 1 | 1 | the anchor |
-//! | branch, `jal`, `jalr` | 3 | 1.5–3.0 | each enters a block, and the entry is the cost |
-//! | load or store | 2 | 1.0 | D7's starting price kept as a floor |
-//! | multiply | 2 | 1.2–1.3 | 〃 |
-//! | divide or remainder | 4 | 1.0 | 〃: hardware dividers elsewhere are far slower |
-//! | host call, fixed | 8 | 2.9–5.7 | |
-//! | per chunk copied | 1 | 0.27–0.29 | |
-//! | `hash`, fixed beyond the call | 70 | 64–67 | a digest's finalisation |
-//! | per chunk hashed | 16 | 15.1–16.0 | BLAKE3 |
-//! | `verify_witness`, fixed | 16,000 | 15,160–15,920 | one ML-DSA-44 verification |
-//! | per chunk of signed body | 30 | 28.0–29.4 | encoding and hashing the body |
-//! | instantiation, fixed | 70 | 60–66 | |
-//! | per deployed byte | 1 | 0.47–0.49 | validating and decoding it |
-//! | per KiB of memory | 8 | 4.8–5.8 | zeroing it, and first-touch page faults |
+//! | price | V1 | worst measured, in anchors | where | |
+//! |---|---:|---:|---|---|
+//! | base instruction | 1 | 1 | | the anchor |
+//! | branch, `jal`, `jalr` | 4 | 3.09 | M4 | each enters a block, and the entry is the cost |
+//! | load or store | 2 | 1.01 | | D7's starting price kept as a floor |
+//! | multiply | 2 | 1.31 | | 〃 |
+//! | divide or remainder | 4 | 1.56 | | 〃: hardware dividers elsewhere are far slower |
+//! | host call, fixed | 8 | 6.08 | M4 | |
+//! | per chunk copied | 1 | 0.27 | | |
+//! | `hash`, fixed beyond the call | 76 | 68.5 | `aarch64` Linux | a digest's finalisation |
+//! | per chunk hashed | 18 | 16.1 | `aarch64` Linux | BLAKE3 |
+//! | `verify_witness`, fixed | 30,576 | 27,796 | `aarch64` Linux | one ML-DSA-44 verification |
+//! | per chunk of signed body | 41 | 36.9 | `x86_64` Linux | encoding and hashing the body |
+//! | instantiation, fixed | 106 | 95.5 | `aarch64` Linux | |
+//! | per deployed byte | 2 | 1.19 | `aarch64` Linux | validating and decoding it |
+//! | per KiB of memory | 143 | 129.7 | `x86_64` Linux | zeroing it (6.6), and first-touch page faults on fresh pages (123) |
 //!
-//! Under V1, every measured workload costs at most the anchor per gas: the worst is
-//! straight-line code itself, then a chain of one-instruction blocks, `hash` and
-//! `verify_witness`, all within 1% of it; the median is 0.9 ns per gas.
+//! Under V1, therefore, no measured workload costs more per gas than straight-line code on the
+//! machine it ran on. Two prices are set by one platform each: ML-DSA verification is twice as
+//! slow, relative to the interpreter, on `aarch64` Linux as elsewhere; and Linux charges a page
+//! fault per fresh 4 KiB page, 100–120 anchors a KiB on the runners, where macOS hands out
+//! memory pre-zeroed for about one. A price covers the worst platform the chain runs on, because
+//! an undercharge costs that platform's validators time, where an overcharge costs a program gas.
 //!
 //! The instruction classes keep D7's starting prices although they measured no slower than a
-//! base instruction here: the interpreter's dispatch dominates on this machine, a lower price
-//! is only ever set on evidence from every architecture the chain runs on, and an overcharge
-//! costs a program some gas where an undercharge costs every validator time.
+//! base instruction: the interpreter's dispatch dominates, a lower price is only ever set on
+//! evidence from every architecture the chain runs on, and the same asymmetry applies.
 //!
-//! **V1 is frozen when G4 closes**, after the calibration has run on the CI matrix (S10): an
-//! architecture whose measured prices exceed these raises them first. Once frozen, a schedule
-//! never changes: a different price is a new schedule and a protocol version change, because a
-//! program's gas is signed into its transaction (plan D8).
+//! **V1 is frozen when G4 closes.** A schedule never changes: a different price is a new schedule
+//! and a protocol version change, because a program's gas is signed into its transaction (plan
+//! D8).
 
 use crate::profile::MAX_MEMORY;
 
@@ -63,8 +66,8 @@ pub enum CostClass {
     /// cost covers entering the block after a call that returns).
     Base,
     /// A control transfer: every branch, taken or not, `jal` and `jalr`. Each ends its block, so
-    /// the next instruction is a block entry, which costs the interpreter as much as two or
-    /// three base instructions (G4 · S5's calibration).
+    /// the next instruction is a block entry, which costs the interpreter as much as two to
+    /// three base instructions (G4 · S5's and S10's calibrations).
     Control,
     /// A load or a store, of any width.
     Memory,
@@ -127,7 +130,8 @@ pub struct GasSchedule {
     pub instantiate_base: u64,
     /// Instantiation's cost per byte of the deployed container: validating and loading it.
     pub instantiate_per_byte: u64,
-    /// Instantiation's cost per KiB of declared memory, rounded up: allocating and zeroing it.
+    /// Instantiation's cost per KiB of declared memory, rounded up: allocating and zeroing it,
+    /// and the page faults of touching it first where the OS maps fresh pages lazily.
     pub instantiate_per_kib: u64,
 }
 
@@ -136,19 +140,19 @@ impl GasSchedule {
     /// [module documentation](self)).
     pub const V1: GasSchedule = GasSchedule {
         base: 1,
-        control: 3,
+        control: 4,
         memory: 2,
         multiply: 2,
         divide: 4,
         host_base: 8,
         copy_per_chunk: 1,
-        hash_base: 70,
-        hash_per_chunk: 16,
-        verify_base: 16_000,
-        verify_per_chunk: 30,
-        instantiate_base: 70,
-        instantiate_per_byte: 1,
-        instantiate_per_kib: 8,
+        hash_base: 76,
+        hash_per_chunk: 18,
+        verify_base: 30_576,
+        verify_per_chunk: 41,
+        instantiate_base: 106,
+        instantiate_per_byte: 2,
+        instantiate_per_kib: 143,
     };
 
     /// The cost of one instruction of class `class`.
@@ -220,7 +224,7 @@ mod tests {
     fn v1_has_the_shape_d7_fixes() {
         let v1 = GasSchedule::V1;
         assert_eq!(v1.cost(CostClass::Base), 1);
-        assert_eq!(v1.cost(CostClass::Control), 3);
+        assert_eq!(v1.cost(CostClass::Control), 4);
         assert_eq!(v1.cost(CostClass::Memory), 2);
         assert_eq!(v1.cost(CostClass::Multiply), 2);
         assert_eq!(v1.cost(CostClass::Divide), 4);
@@ -234,12 +238,12 @@ mod tests {
     #[test]
     fn instantiation_charges_per_byte_and_per_started_kib() {
         let v1 = GasSchedule::V1;
-        assert_eq!(v1.instantiate(0, 0), 70);
-        assert_eq!(v1.instantiate(100, 0), 170);
-        assert_eq!(v1.instantiate(0, 1), 78, "a started KiB is a whole KiB");
-        assert_eq!(v1.instantiate(0, 1024), 78);
-        assert_eq!(v1.instantiate(0, 1025), 86);
-        assert_eq!(v1.instantiate(28, MAX_MEMORY), 70 + 28 + 8 * 1024);
+        assert_eq!(v1.instantiate(0, 0), 106);
+        assert_eq!(v1.instantiate(100, 0), 306);
+        assert_eq!(v1.instantiate(0, 1), 249, "a started KiB is a whole KiB");
+        assert_eq!(v1.instantiate(0, 1024), 249);
+        assert_eq!(v1.instantiate(0, 1025), 392);
+        assert_eq!(v1.instantiate(28, MAX_MEMORY), 106 + 2 * 28 + 143 * 1024);
     }
 
     #[test]

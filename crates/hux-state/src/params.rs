@@ -116,14 +116,15 @@ impl LedgerParams {
     ///
     /// **Program gas** (G4 · S7, D8, D10) is capped at **1,000,000 per transaction and
     /// 10,000,000 per block**, set from the *worst* time per gas, not the median. Gas measures
-    /// time: under [`GasSchedule::V1`](hux_vm::GasSchedule::V1) no workload G4 · S5 calibrated
-    /// costs more than 1.53 ns per gas on the reference machine (Apple M4; the median is 0.89).
-    /// So a transaction's programs take at most about 1.5 ms there, and a block's at most about
-    /// 15 ms. That is well inside what the signature limits above already allow a block to
-    /// cost: one maximal signature-logic transaction verifies 256 ML-DSA-44 signatures, about
-    /// 6 ms, and a block of maximal ones about 8,000, some 200 ms. Programs therefore never
-    /// decide how long a block takes to validate. A slower machine scales every figure alike,
-    /// and G4 · S10 measures the worst case on each CI architecture before the gate closes.
+    /// time: under [`GasSchedule::V1`](hux_vm::GasSchedule::V1) no workload calibrated (G4 · S5
+    /// on the reference machine, S10 on every CI runner) costs more per gas than straight-line
+    /// code on the machine it ran on: 1.6 ns on the reference machine (Apple M4), at most 3.0 ns
+    /// on the runners. So a transaction's programs take at most about 1.6 ms on the reference
+    /// machine and 3 ms on the slowest runner, and a block's at most about 16 and 30 ms. That is
+    /// well inside what the signature limits above already allow a block to cost: one maximal
+    /// signature-logic transaction verifies 256 ML-DSA-44 signatures, about 6 ms on the reference
+    /// machine, and a block of maximal ones about 8,000, some 200 ms. Programs therefore never
+    /// decide how long a block takes to validate.
     ///
     /// The two gas limits are also the most the scalar limits admit at the genesis coefficient
     /// of 2 per gas (data-model §3.4): `2 × 1,000,000` is the whole per-transaction scalar, and
