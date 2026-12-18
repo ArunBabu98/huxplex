@@ -81,7 +81,9 @@ every price within V1 on each. **The gas schedule V1 is frozen**: a different pr
 schedule and a protocol version change. Since the freeze, a CI runner that implies a price above
 V1's raises a warning and a finding instead of failing
 ([ADR-0025, seventh amendment](../adr/0025-g4-huxvm-foundations.md)). Tasks, evidence and the
-exit: the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md#g4-exit).
+exit: the [G4 plan](../18-implementation-plan/07-g4-huxvm-execution.md#g4-exit). The closing
+commit, `b19e3ee`, with V1 frozen, is green on the same matrix: run
+[50283793383](https://github.com/ArunBabu98/huxplex/actions/runs/50283793383).
 
 - **What exists.** `crates/hux-vm`: an RV64IM interpreter of our own, with no external engine
   and no `unsafe`; its validity rule, gas metering, host interface v1, and an independent

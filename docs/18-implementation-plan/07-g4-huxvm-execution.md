@@ -26,7 +26,9 @@
 > 2026-12-16, revised 2026-12-17 (spike, parallel validation, verify rather than recompute). S0
 > done 2026-12-17: engine A2, code at tag `spike/g4-s0`. ADR-0025 accepted 2026-12-17, and
 > amended seven times. S1–S11, S9a and S10a done by 2026-12-18. **The gas schedule V1 is frozen**
-> ([exit](#g4-exit)).
+> ([exit](#g4-exit)). The closing commit, `b19e3ee`, which sets `V1_FROZEN=yes`, is green on the
+> same matrix: run [50283793383](https://github.com/ArunBabu98/huxplex/actions/runs/50283793383). Its calibration ran as a report, and
+> V1 held on every runner, `x86_64` drawing yet another CPU, an Intel Xeon 6975P-C.
 
 ## Why this gate is load-bearing
 
