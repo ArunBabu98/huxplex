@@ -4,7 +4,11 @@
 #   docs/10-development/repository-structure.md § Dependency rule (enforced)
 #   "Crates depend downward only (no cycles) … a cycle is a build failure."
 #
-# Today:  {hux-network, hux-state → hux-vm} → hux-types → hux-crypto → (nothing in-workspace)
+# Today:  {hux-network, hux-state → hux-vm} → hux-types → hux-crypto → (nothing in-workspace),
+#         and hux-consensus → hux-types.
+#
+# hux-consensus (G6) sits just above hux-types (G6 plan D19): the consensus core is pure, so it may
+# not reach the VM, the ledger's store or the network. The node (hux-node) is where they meet.
 #
 # hux-vm (G4) sits below hux-state: the ledger runs programs, and a program never sees the
 # ledger (ADR-0025 §4), so hux-vm must not depend on hux-state.
@@ -23,6 +27,7 @@ cd "$(dirname "$0")/.."
 LAYERS=(
   hux-crypto
   hux-types
+  hux-consensus
   hux-vm
   hux-state
   hux-network

@@ -3,14 +3,15 @@ resolver = "3"
 members = [
     "crates/hux-crypto",
     "crates/hux-types",
+    "crates/hux-consensus",
     "crates/hux-vm",
     "crates/hux-state",
     "crates/hux-network",
 ]
 
 # Crates depend downward only — see docs/10-development/repository-structure.md.
-# Current layering: {hux-network, hux-state → hux-vm} → hux-types → hux-crypto. A cycle is a build
-# failure.
+# Current layering: {hux-network, hux-state → hux-vm} → hux-types → hux-crypto, with hux-consensus
+# (G6) on hux-types alone. A cycle is a build failure.
 
 [workspace.package]
 version = "0.1.0"
@@ -71,6 +72,7 @@ redb = "~2.6.4"
 # Internal
 hux-crypto = { path = "crates/hux-crypto" }
 hux-types = { path = "crates/hux-types" }
+hux-consensus = { path = "crates/hux-consensus" }
 hux-vm = { path = "crates/hux-vm" }
 hux-state = { path = "crates/hux-state" }
 
