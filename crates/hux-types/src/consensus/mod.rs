@@ -28,12 +28,14 @@
 //! state transition's (G3) and consensus's (G6), not the encoding's.
 
 pub mod block;
+pub mod evidence;
 pub mod resource;
 pub mod transaction;
 pub mod validator;
 pub mod vote;
 
 pub use block::{Block, BlockHeader, CausalStamp, tx_root};
+pub use evidence::{DoubleSign, Evidence, EvidenceFault, MAX_EVIDENCE_LEN};
 pub use resource::Resource;
 pub use transaction::{LogicProof, OutputsMismatch, Transaction, TxBody, TxWeight};
 pub use validator::{
