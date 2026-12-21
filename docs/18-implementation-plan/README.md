@@ -27,6 +27,7 @@ projects quietly substitute one design for another, so it is written down before
 | [`06-g3-hrm-state.md`](06-g3-hrm-state.md) | G3, HRM state and the single-node ledger (closed 2026-12-16) |
 | [`07-g4-huxvm-execution.md`](07-g4-huxvm-execution.md) | G4, HuxVM: gas-metered program logic, validated in parallel; engine an owned RV64IM interpreter, chosen by spike S0 (closed 2026-12-18; V1 frozen) |
 | [`07a-g4-vm-spike.md`](07a-g4-vm-spike.md) | G4 · S0: the spike report, A1 (Wasm on wasmi) against A2 (owned RV64IM); A2 chosen 2026-12-17 |
+| [`08-g6-qbft-consensus.md`](08-g6-qbft-consensus.md) | G6, Q-BFT consensus: Tendermint over the frozen phases, a core we own, an unconditional signer, evidence, block fetch and catch-up, the live adversarial cluster (in progress; ADR-0026 accepted 2026-12-21) |
 
 ## The decisions this plan implements
 

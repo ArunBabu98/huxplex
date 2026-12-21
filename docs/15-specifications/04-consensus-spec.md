@@ -7,6 +7,11 @@
 > [01-data-model-and-encoding](01-data-model-and-encoding.md).
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+>
+> **Amended by [ADR-0026](../adr/0026-g6-consensus-foundations.md)** (accepted 2026-12-21): v1's
+> commit rule is Tendermint over the phases frozen here, `ValidatorId` comes from the identity
+> key, vote keys rotate in epochs, and §5's "conflicting commit" row is withdrawn. Where this text
+> and ADR-0026 differ, ADR-0026 governs. The spec is rewritten as built in G6's S11.
 
 ## 1. Model
 

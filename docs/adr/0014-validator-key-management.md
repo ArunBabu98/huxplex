@@ -1,6 +1,8 @@
 # ADR-0014: Validator key management & custody
 
-- Status: Accepted
+- Status: Accepted; amended by [ADR-0026](0026-g6-consensus-foundations.md) (2026-12-21):
+  `ValidatorId` comes from the SLH-DSA identity key, and `QuorumCert` keys rotate in
+  height-scheduled epochs pre-authorized by the identity key, capped by the signer
 - Date: 2026-06-21
 - Deciders: Founding architect, security, operations
 

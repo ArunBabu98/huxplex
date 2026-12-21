@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G6 — Q-BFT consensus, in progress
+Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementation-plan/08-g6-qbft-consensus.md).
+
+#### Added
+- **ADR-0026** (accepted 2026-12-21, as proposed):
+  - Tendermint is v1's commit rule, mapped onto the frozen G2b phases, with no fast path. It
+    amends ADR-0004: the 2-chain rule and the DAG mempool are not v1's.
+  - The consensus core is our own pure state machine; spike S0 (against Malachite) is not run.
+  - `ValidatorId` is `SHAKE-256` of the SLH-DSA identity key. Vote keys rotate in height-scheduled
+    epochs pre-authorized by one identity-signed registration. It amends ADR-0014.
+  - `hux-signer` holds the vote keys, persists before it signs, caps each key at 50,000
+    signatures, and keeps the lock.
+  - Slashing in v1 is evidence (`DoubleSign`) without stake; "conflicting commit" is removed.
+  - The validator set is static; blocks are fetched by request; time is advisory.
+
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
 owner 2026-12-18.
