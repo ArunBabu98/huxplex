@@ -10,6 +10,11 @@
 # hux-consensus (G6) sits just above hux-types (G6 plan D19): the consensus core is pure, so it may
 # not reach the VM, the ledger's store or the network. The node (hux-node) is where they meet.
 #
+# hux-signer (G6 · S2) holds the vote keys and the guard. It sits above hux-consensus in the
+# order, but the two are peers that must never meet (plan D19): the core decides what to sign
+# without holding a key, and the signer refuses without knowing the protocol. FORBIDDEN says so,
+# because a linear order alone would allow hux-signer -> hux-consensus.
+#
 # hux-vm (G4) sits below hux-state: the ledger runs programs, and a program never sees the
 # ledger (ADR-0025 §4), so hux-vm must not depend on hux-state.
 #
@@ -28,9 +33,16 @@ LAYERS=(
   hux-crypto
   hux-types
   hux-consensus
+  hux-signer
   hux-vm
   hux-state
   hux-network
+)
+
+# Pairs "a b": a may not depend on b, whatever their layers.
+FORBIDDEN=(
+  "hux-signer hux-consensus"
+  "hux-consensus hux-signer"
 )
 
 fail=0
@@ -71,6 +83,18 @@ for crate_toml in crates/*/Cargo.toml; do
       echo "ok    $crate_name -> $dep"
     fi
   done
+done
+
+for pair in "${FORBIDDEN[@]}"; do
+  read -r from to <<<"$pair"
+  toml="crates/$from/Cargo.toml"
+  [[ -f "$toml" ]] || continue
+  if grep -qE "^$to\b" "$toml"; then
+    echo "FAIL  $from depends on $to — forbidden (plan D19: the core and the signer never meet)."
+    fail=1
+  else
+    echo "ok    $from does not depend on $to"
+  fi
 done
 
 if [[ "$fail" -ne 0 ]]; then
