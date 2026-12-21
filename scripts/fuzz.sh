@@ -48,6 +48,9 @@ TARGETS=(
   "decode_gossip_message|GossipMessage|$WIRE/gossip_message_v1.hex"
   "decode_dht_entry|DhtEntry|$WIRE/dht_entry_v1.hex"
   "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
+  "decode_validator_registration|ValidatorRegistration|$CONSENSUS/registration_v1.hex"
+  "decode_chain_spec|ChainSpec|$CONSENSUS/chain_spec_v1.hex"
+  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex"
 )
 
 # The oracle targets (G4 · S10): each holds consensus code to an independent implementation of

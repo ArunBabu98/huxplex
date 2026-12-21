@@ -119,6 +119,27 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "decode_validator_registration"
+path = "fuzz_targets/decode_validator_registration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_chain_spec"
+path = "fuzz_targets/decode_chain_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_evidence"
+path = "fuzz_targets/decode_evidence.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 # Symbolised stack traces in crash reports; cargo-fuzz already enables debug assertions and
 # overflow checks, so an arithmetic overflow in a decoder is a crash, not a wrap.

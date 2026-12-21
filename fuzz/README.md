@@ -30,6 +30,9 @@ decoder has no target.
 | `decode_gossip_message` | `hux_network::message::GossipMessage` | `crates/hux-network/tests/wire/gossip_message_v1.hex` |
 | `decode_dht_entry` | `hux_network::message::DhtEntry` | `…/wire/dht_entry_v1.hex` |
 | `decode_snapshot` | `hux_state::snapshot::Snapshot` (G3 · S8) | `crates/hux-state/tests/vectors/snapshot_v1.hex` |
+| `decode_validator_registration` | `hux_types::consensus::ValidatorRegistration` (G6 · S1) | `…/consensus/registration_v1.hex` |
+| `decode_chain_spec` | `hux_types::consensus::ChainSpec` (G6 · S1) | `…/consensus/chain_spec_v1.hex` |
+| `decode_evidence` | `hux_types::consensus::Evidence` (G6 · S1) | `…/consensus/evidence_v1.hex` |
 
 **The property** (defined once, in [`src/lib.rs`](src/lib.rs)):
 
