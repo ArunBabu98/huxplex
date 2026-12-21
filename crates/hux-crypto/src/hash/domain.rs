@@ -48,6 +48,14 @@ impl HashDomain {
     /// program from forging any value the ledger trusts.
     pub const PROGRAM_HASH: HashDomain = HashDomain("huxplex:program-hash:v1");
 
+    // ── G6: consensus (ADR-0026; plan docs/18-implementation-plan/08-g6-qbft-consensus.md) ───
+
+    /// A chain spec's id, `H(Codec(ChainSpec))`: the validator set and its key schedule, as one
+    /// digest. Genesis commits it through the chain-spec marker resource, so two specs give two
+    /// genesis blocks (ADR-0026, first amendment). Its own domain, so a chain spec's id can never
+    /// equal a block's, a transaction's or a commitment.
+    pub const CHAIN_SPEC: HashDomain = HashDomain("huxplex:chain-spec:v1");
+
     /// Every registered domain, in registration order. The tests sweep it, as G1-T2 sweeps the
     /// signing contexts, and pin its order, so a domain is only ever appended.
     pub const ALL: &'static [HashDomain] = &[
@@ -63,6 +71,7 @@ impl HashDomain {
         HashDomain::SPENDER_BINDING,
         HashDomain::BUILTIN_LOGIC,
         HashDomain::PROGRAM_HASH,
+        HashDomain::CHAIN_SPEC,
     ];
 
     pub const fn as_str(self) -> &'static str {

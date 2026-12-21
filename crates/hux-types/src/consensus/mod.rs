@@ -30,11 +30,17 @@
 pub mod block;
 pub mod resource;
 pub mod transaction;
+pub mod validator;
 pub mod vote;
 
 pub use block::{Block, BlockHeader, CausalStamp, tx_root};
 pub use resource::Resource;
 pub use transaction::{LogicProof, OutputsMismatch, Transaction, TxBody, TxWeight};
+pub use validator::{
+    ChainName, ChainSpec, ChainSpecFault, MAX_CHAIN_NAME_LEN, MAX_CHAIN_SPEC_LEN,
+    MAX_REGISTRATION_LEN, MAX_VALIDATORS, MAX_VOTE_KEYS, RegistrationError, RegistrationFault,
+    RegistrationTerms, ValidatorRegistration,
+};
 pub use vote::{QuorumCertificate, Vote, VotePhase};
 
 use serde::{Deserialize, Serialize};
@@ -72,10 +78,23 @@ id32!(
     BlockId
 );
 id32!(
-    /// A validator, as consensus names it. **Opaque at G2b**: 32 bytes on the wire. How it is
-    /// derived is validator registration's question (G6) — see the G2b plan, decision D5.
+    /// A validator, as consensus names it: 32 bytes on the wire, frozen at G2b. Derived since G6
+    /// as `SHAKE-256(identity_pk)[..32]` ([`ValidatorId::from_identity_key`], ADR-0026 §3).
     ValidatorId
 );
+
+impl BlockId {
+    /// **`nil`**: the all-zero id, what a `Prepare` or `Commit` vote names when it votes for no
+    /// block (ADR-0026 §1, Tendermint's `nil`). Reserved: no block may have this id, and no
+    /// `PrePrepare` may propose it. A real header hashes to it with probability 2⁻²⁵⁶; the rule is
+    /// stated anyway, so that case is defined rather than assumed away.
+    pub const NIL: BlockId = BlockId([0; 32]);
+
+    /// Whether this is [`BlockId::NIL`].
+    pub fn is_nil(&self) -> bool {
+        *self == BlockId::NIL
+    }
+}
 
 /// Codec-level size bounds, checked before any decoding work. Sanity bounds against memory
 /// exhaustion, **not** policy limits: per-transaction and per-block limits are `TxWeight`

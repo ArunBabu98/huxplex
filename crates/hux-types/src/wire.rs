@@ -163,6 +163,50 @@ pub mod suite {
     pub fn quorum_cert<'de, D: Deserializer<'de>>(d: D) -> Result<AlgoSuite, D::Error> {
         with_role(d, SigRole::QuorumCert)
     }
+
+    /// The long-lived identity role: what a `ValidatorRegistration` is signed under (G6 · S1).
+    pub fn identity<'de, D: Deserializer<'de>>(d: D) -> Result<AlgoSuite, D::Error> {
+        with_role(d, SigRole::Identity)
+    }
+}
+
+/// A [`PublicKey`] as [`WirePublicKey`] (G6 · S1: a registration's identity key).
+pub mod public_key {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(key: &PublicKey, s: S) -> Result<S::Ok, S::Error> {
+        (key.scheme.as_u16(), &key.bytes).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PublicKey, D::Error> {
+        WirePublicKey::deserialize(d).map(|w| w.0)
+    }
+}
+
+/// A sequence of [`PublicKey`]s, each as [`WirePublicKey`] (G6 · S1: a registration's vote keys).
+pub mod public_keys {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(keys: &[PublicKey], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(keys.iter().map(|key| (key.scheme.as_u16(), &key.bytes)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PublicKey>, D::Error> {
+        Vec::<WirePublicKey>::deserialize(d).map(|v| v.into_iter().map(|w| w.0).collect())
+    }
+}
+
+/// A [`Network`] as [`WireNetwork`] (G6 · S1: the network a chain spec runs on).
+pub mod network {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(network: &Network, s: S) -> Result<S::Ok, S::Error> {
+        WireNetwork(*network).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Network, D::Error> {
+        WireNetwork::deserialize(d).map(|w| w.0)
+    }
 }
 
 /// A [`Signature`] as [`WireSignature`].
