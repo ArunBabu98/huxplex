@@ -37,6 +37,16 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     verification with a named refusal for each rule.
   - `hux-state`: `GenesisConfig::chain_spec` and the chain-spec marker. A genesis without one
     is unchanged, and so are the G3 and G4 pins.
+- **S2, the signer** (2026-12-21):
+  - `hux-crypto`: `derive_mldsa_seed_at`, deriving vote keys per chain at
+    `m/44'/931931'/1'/{c}'/{e}'`. Account 0 is the original path, byte for byte.
+  - A new crate, `hux-signer`: a guard that never signs two blocks at one
+    `(height, round, phase)`, answering in plan D21's order. It runs on its own redb log, and
+    each signature is stored durably before it is returned. Each key signs at most 50,000
+    times, and a key is retired once signing moves past its epoch. `hux-signer` and
+    `hux-consensus` may not depend on each other.
+  - G6-T3's signer half: a SIGKILL loop at random instants, with no equivocation and no lost
+    acknowledgement across 450 kills locally.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
