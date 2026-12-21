@@ -158,6 +158,13 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         Ok(())
     }
 
+    /// Creates genesis's chain-spec marker ([`crate::logic::chain_spec_marker`]). Only
+    /// [`crate::ledger::Ledger::genesis`] calls this, after the allocations: the marker skips
+    /// D8, which would refuse it, as it refuses one in any allocation or transaction output.
+    pub(crate) fn mark_chain_spec(&mut self, marker: Resource) -> Result<(), StoreError> {
+        self.create(marker.commitment(), marker)
+    }
+
     /// The changes to commit, with no block (the ledger attaches one). Their base is the roots
     /// and tip this overlay was opened on, so a store that has moved since refuses them.
     ///

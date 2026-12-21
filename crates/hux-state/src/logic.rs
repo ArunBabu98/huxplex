@@ -39,7 +39,25 @@
 //! ([`crate::stf::run_programs`]). One may be created only while its program is live, which,
 //! code being never consumed, means for good: every live resource stays spendable (D8).
 //!
+//! # The chain-spec marker (G6 · S1)
+//!
+//! Genesis may commit a chain spec's id, the hash of the validator set and its key schedule
+//! ([ADR-0026], first amendment), as one more resource in one canonical form:
+//!
+//! ```text
+//! ChainSpecMarker(id) = Resource { suite, logic_ref: CHAIN_SPEC_LOGIC_V1, label: id, quantity: 0,
+//!                                  data: [], nonce: 0, ephemeral: false }
+//! CHAIN_SPEC_LOGIC_V1 = H(builtin-logic, "chain-spec")
+//! ```
+//!
+//! Its commitment enters the genesis `state_root`, so two chain specs give two genesis blocks.
+//! It needs no rule of its own to stay put: its `logic_ref` is a builtin hash, never a code
+//! resource's commitment, so no program is deployed under it. A transaction output carrying it
+//! is `OutputProgramUnavailable`, and an input spending it is `ProgramNotDeployed`. Only
+//! [`Ledger::genesis`](crate::ledger::Ledger::genesis) creates one.
+//!
 //! [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
+//! [ADR-0026]: ../../../../docs/adr/0026-g6-consensus-foundations.md
 
 use std::sync::OnceLock;
 
@@ -72,6 +90,27 @@ pub fn signature_logic() -> Hash32 {
 pub fn code_logic() -> Hash32 {
     static REF: OnceLock<Hash32> = OnceLock::new();
     *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"code"))
+}
+
+/// `CHAIN_SPEC_LOGIC_V1 = H(builtin-logic, "chain-spec")`: the `logic_ref` of the chain-spec
+/// marker (see the [module documentation](self)).
+pub fn chain_spec_logic() -> Hash32 {
+    static REF: OnceLock<Hash32> = OnceLock::new();
+    *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"chain-spec"))
+}
+
+/// The chain-spec marker for the spec whose id is `spec_id`, in `suite` (a `Transaction`-role
+/// descriptor, as every resource's): the one canonical form.
+pub fn chain_spec_marker(suite: AlgoSuite, spec_id: Hash32) -> Resource {
+    Resource {
+        suite,
+        logic_ref: chain_spec_logic(),
+        label: spec_id,
+        quantity: 0,
+        data: Vec::new(),
+        nonce: 0,
+        ephemeral: false,
+    }
 }
 
 /// The code resource that deploys `program` in `suite`: the one canonical form (see the
