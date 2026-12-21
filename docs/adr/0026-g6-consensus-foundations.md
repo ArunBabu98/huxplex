@@ -1,7 +1,8 @@
 # ADR-0026: G6 consensus foundations — Tendermint over the frozen phases, a core we own, validator identity and vote-key epochs, an unconditional signer, evidence before stake
 
 - Status: **Accepted** by the owner, 2026-12-21, as proposed (proposed 2026-12-18). The owner
-  chose the core we own (§2) without spike S0. Amends
+  chose the core we own (§2) without spike S0. Amended once, 2026-12-21, without moving a
+  decision: a registration names its chain, and the genesis marker ([below](#amendment--2026-12-21-a-registration-names-its-chain-and-the-genesis-marker)). Amends
   [ADR-0004](0004-consensus-selection.md) (the v1 commit rule; the DAG mempool deferred) and
   [ADR-0014](0014-validator-key-management.md) (the `QuorumCert` key: its identity, epochs and
   cap). Closes the [G2b plan](../18-implementation-plan/05-g2b-consensus-encoding.md)'s open
@@ -303,6 +304,41 @@ it. Timeouts are local timers, never consensus data.
 - ➖ Slashing in v1 is evidence without penalty. The v1-scope box stays half-met until staking.
 - ➖ Two ML-DSA signatures per gossiped vote (the vote's and the transport envelope's). This is
   measured by G6-T5, not hidden.
+
+## Amendment — 2026-12-21: a registration names its chain, and the genesis marker
+
+G6 · S1 found two things §3 and §6 leave open. Neither moves a decision.
+
+**Votes do not name their chain.** A vote is signed under `huxplex-{network}:block:{phase}:v1`
+over a body that names height, round, phase, block and voter, and nothing else (frozen at G2b).
+Two chains on the same network, such as two testnet devnets, share every context string. If one
+validator's vote keys were registered on both, its votes on one chain would verify on the other.
+Most would be harmless, because a `BlockId` is chain-specific once genesis differs. But a `nil`
+vote's `BlockId` is the all-zero one on every chain. Replayed onto the other chain, it would count
+toward that chain's `nil` quorums, and next to the validator's real vote at the same
+`(height, round, phase)` it would look like a double-sign that the validator never made. The
+frozen layouts leave one defence: **a vote key signs for one chain only**. So:
+
+- a `ValidatorRegistration` names its **chain** (a short ASCII name, `[a-z0-9-]`, 1–64 bytes)
+  and its **`epoch_heights`**. The identity key thereby signs exactly which key may sign which
+  heights on which chain, and a registration cannot be moved into another chain's spec;
+- a chain spec refuses a vote key that appears twice, whether in one registration or across two;
+- **keys are derived per chain**: `QuorumCert` keys at `m/44'/931931'/1'/{c}'/{e}'`, where `c`
+  is the chain's index in the operator's configuration (the first chain is `0`, which is §3's
+  path unchanged). The keygen arrives with the signer (S2). Reusing a seed's keys across chains
+  is then an operator error the tooling does not make, and the residual risk is custody, as for
+  any key.
+
+**"Committed in the genesis state" needs a mechanism.** The genesis header's layout and the
+state root's formula are frozen (G2b, G3 D6), so the chain spec's id cannot get a field of its
+own. It goes into the state instead: genesis creates one **chain-spec marker**, a resource with
+`logic_ref = H(builtin-logic, "chain-spec")`, `label` = the chain spec's id
+(`H(chain-spec, Codec(ChainSpec))`, BLAKE3 in a new hash domain), quantity `0`, no data, nonce
+`0`. Its commitment is in the genesis `state_root`, so a node with a different spec computes a
+different genesis `BlockId` and cannot join. No transaction can create or consume a marker: its
+`logic_ref` names no deployed program, so the ledger's existing rules already refuse both. Only
+genesis adds one. A genesis without a chain spec adds none, so every existing genesis and the
+G3 and G4 pins are unchanged.
 
 ## Links
 
