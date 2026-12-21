@@ -24,6 +24,19 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     signatures, and keeps the lock.
   - Slashing in v1 is evidence (`DoubleSign`) without stake; "conflicting commit" is removed.
   - The validator set is static; blocks are fetched by request; time is advisory.
+  - First amendment (2026-12-21): a registration names its chain and epoch length, a chain spec
+    refuses a vote key that appears twice, and vote keys are derived per chain, so a `nil` vote
+    cannot replay between two chains on one network. Genesis commits the chain spec through a
+    marker resource.
+- **S1, identity and the validator set** (2026-12-21):
+  - `hux-types`: `ValidatorId = SHAKE-256(identity_pk)[..32]`; `ValidatorRegistration`, signed
+    by the SLH-DSA identity key; `ChainSpec`; `Evidence::DoubleSign`; `BlockId::NIL`; the hash
+    domain `huxplex:chain-spec:v1`. Golden vectors for each.
+  - A new crate, `hux-consensus`, pure by construction: the verified `ValidatorSet` (key per
+    epoch, quorum `⌊2n/3⌋ + 1`, round-robin leader) and vote, certificate and evidence
+    verification with a named refusal for each rule.
+  - `hux-state`: `GenesisConfig::chain_spec` and the chain-spec marker. A genesis without one
+    is unchanged, and so are the G3 and G4 pins.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the

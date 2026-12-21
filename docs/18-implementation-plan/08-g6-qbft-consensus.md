@@ -22,7 +22,8 @@
 >
 > **Status: 🟡 in progress.** Plan written 2026-12-18. ADR-0026 accepted by the owner
 > 2026-12-21, as proposed; the owner chose the core we own without the spike, so S0 is not run.
-> S1 started 2026-12-21.
+> Amended once the same day, during S1 (a registration names its chain; the genesis marker).
+> **S1 done 2026-12-21**; S2 next.
 
 ## Why this gate is load-bearing
 
@@ -46,6 +47,7 @@ in between.
 ```
 crates/hux-types/src/consensus/validator.rs  # NEW — ValidatorId derivation, ValidatorRegistration (D3)  (S1)
 crates/hux-types/src/consensus/evidence.rs   # NEW — Evidence::DoubleSign, canonical, golden (D5)        (S1)
+crates/hux-state/src/{logic,ledger}.rs       # the chain-spec marker; GenesisConfig::chain_spec          (S1)
 crates/hux-types/src/consensus/proposal.rs   # NEW — the proposal envelope: PrePrepare, header, POL (D1) (S5)
 crates/hux-consensus/                        # NEW — layering: hux-consensus → hux-types → hux-crypto
 ├── src/set.rs                               # the validator set, epochs, quorum, leader(h, r) (D3, D6)  (S1)
@@ -106,7 +108,7 @@ are open to the owner's review with ADR-0026.
 | Task | What | Done when |
 |---|---|---|
 | **S0** *(not run: the owner chose the core we own, 2026-12-21)* | **Spike: own core vs Malachite's** (D2). Both driven on the frozen types through the same simulator scenarios, for one height with a round change | A report like [07a](07a-g4-vm-spike.md): lines of code on the consensus path, what had to be wrapped, test reach, dependencies, maintenance; a recommendation |
-| **S1** | **Identity and the validator set** (D3, D6): `ValidatorId` derivation; `ValidatorRegistration` (canonical, golden); the chain spec and its genesis commitment; epochs; quorum; `leader(h, r)`; QC and vote verification against the set at a height | A wrong-epoch key, a non-member, a duplicate signer, a short quorum, a mixed-phase QC and a wrong network are each refused by name; registration signed and checked with SLH-DSA |
+| **S1** ✅ | **Identity and the validator set** (D3, D6): `ValidatorId` derivation; `ValidatorRegistration` (canonical, golden); the chain spec and its genesis commitment; epochs; quorum; `leader(h, r)`; QC and vote verification against the set at a height | A wrong-epoch key, a non-member, a duplicate signer, a short quorum, a mixed-phase QC and a wrong network are each refused by name; registration signed and checked with SLH-DSA ✅ 2026-12-21, in four commits after the [first amendment](../adr/0026-g6-consensus-foundations.md#amendment--2026-12-21-a-registration-names-its-chain-and-the-genesis-marker) (`c487ad8`): **`hux-types`** (`a7ed71f`): `ValidatorId::from_identity_key`, `ValidatorRegistration` (naming its chain and `epoch_heights`), `ChainSpec` (no shared vote key or transport id), `BlockId::NIL`, the hash domain `huxplex:chain-spec:v1`; **`Evidence::DoubleSign`** (`9496c98`), moved here from S3 because its verification is the set's; **`hux-consensus`** (`d208e30`): `ValidatorSet` (registrations verified with SLH-DSA once; key per epoch; quorum ⌊2n/3⌋ + 1; `leader(h, r)`), one signature check shared by votes, certificate signers and evidence, `Verified*` types only verification builds; **the genesis marker** in `hux-state` (`23cab06`), with `GenesisConfig::chain_spec`. Each refusal in this row is a named test in `hux-consensus/tests/validator_set.rs`; quorum intersection is checked for every `n` ≤ 256. Golden: `registration_v1`, `chain_spec_v1` (+ id), `validator_v1.id`, `evidence_v1`. 11 mutants (2 in `hux-types`, 8 in `hux-consensus`, 1 in `hux-state`), all caught; one needed the fail-closed test it now has. Workspace: 530 passed · 0 failed · 62 ignored locally |
 | **S2** | **The signer** (D4): `hux-signer`, its store, the guard, idempotent re-sign, the per-key cap, epoch retirement | Property tests over random request sequences: never two signatures for one `(height, round, phase)` with different content. A SIGKILL loop at random instants (G3-T5's harness), each restart refusing a conflicting vote: **G6-T3's signer half** |
 | **S3** | **The core** (D1, D9): `machine.rs`, `keeper.rs`, `evidence.rs`; the lock derived from signed votes | One unit test per rule of the paper's Algorithm 1, named after the rule; round skip on `f + 1` from a higher round; `nil` handling; the zero-id refusal |
 | **S4** | **The simulator** (D15): G6-T1 and G6-T2 in simulation; liveness after GST; the 64-height replay pin (D20) | Thousands of seeds per CI run with no violation; **mutation-checked**: an off-by-one quorum, a dropped lock check, a proof-of-lock accepted at `2f` votes, a prevote without the ledger's verdict, and an ignored round skip are each caught |
