@@ -200,7 +200,7 @@ on our safety path. If the owner prefers evidence to argument, the plan offers a
   22,500 signatures at one round per height, leaving room for 2.2 rounds per height on average);
   `K = 64` (about a week at one-second blocks). The chain halts when `K` runs out, by design,
   rather than reuse a key.
-- **The signer enforces the bound itself:** it refuses a 50,000th signature under one vote key.
+- **The signer enforces the bound itself:** it refuses any signature past the 50,000th under one vote key (§4 rule 4).
   That costs this validator its liveness, not the chain's safety, and it is the order security
   requires.
 - **Custody:** the offline machine derives the epoch keys and exports their secrets to the
