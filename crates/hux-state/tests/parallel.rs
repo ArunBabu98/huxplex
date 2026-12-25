@@ -247,11 +247,18 @@ fn apply_counts_every_check_the_memo_did_not_answer() {
     );
 }
 
-/// **G4-T5 — measured speedup, reported, and ≥ 1.0×.** A block at the weight limits: one-input,
-/// two-output ML-DSA transfers, every tenth a spend through `sig_lock` (a program that verifies
-/// an ML-DSA witness). Each validation is timed three times, best kept, sequential and parallel
-/// interleaved. Full-size in release (G4 · S10's gate runs it so); a sixteenth in debug, where
-/// building the block alone would take minutes.
+/// **G4-T5 — measured speedup, reported, and ≥ 1.0× in release.** A block at the weight limits:
+/// one-input, two-output ML-DSA transfers, every tenth a spend through `sig_lock` (a program that
+/// verifies an ML-DSA witness). Each validation is timed three times, best kept, sequential and
+/// parallel interleaved. Full-size in release, where `scripts/g4-gate.sh` runs it on every
+/// architecture of the matrix (G4 · S10) and the speedup is **asserted**; a sixteenth in debug,
+/// where building the block alone would take minutes, and the speedup is **reported only**.
+///
+/// Why not assert in debug: since G6 · S4 (plan D23) ML-DSA is optimised in test builds, so a
+/// debug run measures little parallelisable work (a sixteenth of the block, cheap signatures)
+/// against the parallel path's fixed phases, and a 2-core runner measured 0.89×. Before that, the
+/// debug margin (~3×) came mostly from unoptimised signature checks. Release measures the real
+/// thing (1.54–1.57× on arm64 at the change).
 #[test]
 fn g4_t5_parallel_validation_is_at_least_as_fast() {
     let scale: u128 = if cfg!(debug_assertions) { 16 } else { 1 };
@@ -401,8 +408,10 @@ fn g4_t5_parallel_validation_is_at_least_as_fast() {
         std::env::consts::ARCH,
     );
     assert!(programs > 0);
-    assert!(
-        speedup >= 1.0,
-        "parallel validation was slower: {speedup:.2}×"
-    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            speedup >= 1.0,
+            "parallel validation was slower: {speedup:.2}×"
+        );
+    }
 }
