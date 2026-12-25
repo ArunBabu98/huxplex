@@ -588,9 +588,9 @@ fn a_double_vote_is_reported_once_and_never_counted() {
     };
     assert_eq!((double.voter(), double.round()), (v(1), 0));
     assert_eq!(
-        feed(&mut core, [vote(1, H, 0, PREVOTE, B)]),
-        vec![],
-        "reported once per slot"
+        core.handle(vote(1, H, 0, PREVOTE, B)),
+        Err(Ignored::ReportedConflict),
+        "reported once per slot, and a later conflict says it changed nothing"
     );
     // Position 1's nil was not counted: two nil prevotes are not a quorum for nil, though
     // three voters prevoted something.

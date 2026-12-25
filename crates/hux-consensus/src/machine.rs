@@ -139,6 +139,9 @@ pub enum Ignored {
     ProposalAsVote,
     #[error("a message seen before")]
     Duplicate,
+    /// Not counted, and the voter's conflict at this slot is already reported: nothing changes.
+    #[error("another conflicting message for a slot whose conflict was already reported")]
+    ReportedConflict,
     #[error(
         "below the voter's highest future round, which is all that is kept above the current round"
     )]
@@ -613,10 +616,12 @@ impl Core {
             Added::New | Added::Upgraded => Ok(()),
             Added::Duplicate => Err(Ignored::Duplicate),
             Added::Stale => Err(Ignored::Stale),
-            Added::Conflict(evidence) => {
-                out.extend(evidence.map(|evidence| Output::Evidence(*evidence)));
+            // The first conflict at a slot is evidence; a later one changes nothing.
+            Added::Conflict(Some(evidence)) => {
+                out.push(Output::Evidence(*evidence));
                 Ok(())
             }
+            Added::Conflict(None) => Err(Ignored::ReportedConflict),
         }
     }
 
