@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 /// Block/Tx Propagation: huxplex/shard/{shard_id}/blocks
 ///                       huxplex/shard/{shard_id}/mempool
 /// Intent overlay:       huxplex/intents
+/// Consensus (G6 · S5):  huxplex/consensus — proposals, votes and evidence (plan D7, D24)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GossipTopic(pub String);
 
@@ -21,11 +22,16 @@ impl GossipTopic {
         GossipTopic("huxplex/intents".to_string())
     }
 
+    /// The consensus topic: proposal envelopes, votes and evidence, network-wide (G6 · S5).
+    pub fn consensus() -> Self {
+        GossipTopic("huxplex/consensus".to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Accepts exactly the canonical topic strings — the three shapes above, with `shard_id` a
+    /// Accepts exactly the canonical topic strings — the four shapes above, with `shard_id` a
     /// `u16` in plain decimal (no sign, no leading zeros).
     ///
     /// Fails closed. Each topic string becomes part of a signature context, so a non-canonical
@@ -34,6 +40,9 @@ impl GossipTopic {
     pub fn parse(s: &str) -> Option<Self> {
         if s == "huxplex/intents" {
             return Some(Self::intents());
+        }
+        if s == "huxplex/consensus" {
+            return Some(Self::consensus());
         }
         let rest = s.strip_prefix("huxplex/shard/")?;
         let (id, kind) = rest.split_once('/')?;

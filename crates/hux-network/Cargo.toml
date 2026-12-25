@@ -13,11 +13,12 @@ workspace = true
 [dependencies]
 hux-crypto.workspace = true
 hux-types.workspace = true
+hux-consensus.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 rand.workspace = true
-libp2p = { version = "0.57", default-features = false, features = ["gossipsub", "kad", "tokio", "macros"] }
+libp2p = { version = "0.57", default-features = false, features = ["gossipsub", "kad", "request-response", "tokio", "macros"] }
 rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "std"] }
 x509-cert = "0.2.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
@@ -25,5 +26,7 @@ futures = "0.3"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "futures-io"] }
 
 [dev-dependencies]
+# The catch-up test (G6 · S5) applies a real ledger chain; downward in the layering.
+hux-state.workspace = true
 rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "test-util"] }

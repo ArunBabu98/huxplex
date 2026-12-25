@@ -16,6 +16,11 @@
 //!   A stored record is replaced only by one that [`DhtEntry::supersedes`] it — a higher `seq` —
 //!   so a publisher's old record cannot be replayed over its new one; a lookup returns the
 //!   highest-`seq` valid record any peer holds.
+//! - **Blocks.** The block protocol ([`crate::block`], G6 · S5) moves block bodies and committed
+//!   batches by request. An inbound request becomes [`NodeEvent::BlockRequest`], answered with
+//!   [`NodeHandle::respond`]; a request this node sends is [`NodeHandle::request_blocks`]. A
+//!   response that does not decode costs the peer [`Offence::BadBlockResponse`]; one that decodes
+//!   but does not check is reported by the application with [`NodeHandle::penalize`].
 //! - **Identity.** Comes only from the transport, which yields no connection before mutual TLS
 //!   authentication. GossipSub runs anonymous: its own signing would need a libp2p key, and every
 //!   envelope already carries an ML-DSA signature.
@@ -32,6 +37,8 @@
 //! | The peer table | disconnected peers forgotten after `PeerPolicy::forget_after` |
 //! | A peer GossipSub has graylisted | banned and disconnected at once, not left connected and silenced |
 //! | Dial configs, accepted connections | see `transport::quic` and `transport::p2p` |
+//! | Block-protocol messages | a request ≤ 64 B, a response ≤ `MAX_BLOCK_RESPONSE_LEN`, [`crate::block::MAX_CONCURRENT_STREAMS`] streams per connection |
+//! | Inbound block requests awaiting an answer | [`MAX_PENDING_BLOCK_REQUESTS`]; beyond it a request is dropped, and its stream times out |
 //!
 //! The command channel is unbounded: only the local application can write to it.
 
@@ -44,7 +51,10 @@ use std::{
 
 use futures::StreamExt;
 use hux_crypto::{context::Network, hash::shake::shake256_32, signature::Keypair};
-use hux_types::codec::Codec;
+use hux_types::{
+    codec::Codec,
+    consensus::{BlockRequest, BlockResponse},
+};
 use libp2p::{
     Multiaddr, StreamProtocol, Swarm,
     allow_block_list::{self, BlockedPeers},
@@ -59,11 +69,16 @@ use libp2p::{
         StoreInserts,
         store::{MemoryStore, RecordStore},
     },
+    request_response::{
+        self, InboundRequestId, OutboundFailure, OutboundRequestId, ProtocolSupport,
+        ResponseChannel,
+    },
     swarm::{NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    block::{self, BlockCodec},
     message::{DhtEntry, GossipMessage, MAX_ENVELOPE_LEN},
     peer::PeerId,
     peers::{Offence, PeerPolicy, PeerState, PeerTable, Verdict},
@@ -140,7 +155,21 @@ pub enum NodeEvent {
         from: PeerId,
         offence: Offence,
     },
+    /// A peer asks for blocks. Answer with [`NodeHandle::respond`] and this `id`; an unanswered
+    /// request times out on the peer's side.
+    BlockRequest {
+        peer: PeerId,
+        request: BlockRequest,
+        id: InboundId,
+    },
 }
+
+/// Names an inbound block request until it is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InboundId(InboundRequestId);
+
+/// Inbound block requests held for the application at once.
+pub const MAX_PENDING_BLOCK_REQUESTS: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -154,6 +183,10 @@ pub enum NodeError {
     Publish(String),
     #[error("DHT operation failed: {0}")]
     Dht(String),
+    #[error("block request failed: {0}")]
+    Request(String),
+    #[error("no block request with that id is waiting (answered, timed out or dropped)")]
+    UnknownRequest,
     #[error("the node has stopped")]
     Stopped,
 }
@@ -166,6 +199,17 @@ enum Command {
     ConnectedPeers(oneshot::Sender<Vec<PeerId>>),
     RoutingTable(oneshot::Sender<Vec<PeerId>>),
     PeerState(PeerId, oneshot::Sender<PeerState>),
+    RequestBlocks(
+        PeerId,
+        BlockRequest,
+        oneshot::Sender<Result<BlockResponse, NodeError>>,
+    ),
+    Respond(
+        InboundId,
+        BlockResponse,
+        oneshot::Sender<Result<(), NodeError>>,
+    ),
+    Penalize(PeerId, Offence),
 }
 
 #[derive(NetworkBehaviour)]
@@ -174,6 +218,7 @@ struct Behaviour {
     blocked: allow_block_list::Behaviour<BlockedPeers>,
     gossipsub: gossipsub::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
+    blocks: request_response::Behaviour<BlockCodec>,
 }
 
 /// A running node: a [`NodeHandle`] for commands, plus the event stream.
@@ -222,6 +267,11 @@ impl Node {
             blocked: allow_block_list::Behaviour::default(),
             gossipsub: gossipsub_behaviour(network, &config.topics, config.heartbeat)?,
             kad: kad_behaviour(local, network),
+            blocks: request_response::Behaviour::with_codec(
+                BlockCodec,
+                [(block::protocol(network), ProtocolSupport::Full)],
+                block::config(),
+            ),
         };
         let mut swarm = Swarm::new(
             transport.boxed(),
@@ -265,6 +315,8 @@ impl Node {
             events: event_tx,
             pending_gets: HashMap::new(),
             pending_puts: HashMap::new(),
+            pending_requests: HashMap::new(),
+            inbound: HashMap::new(),
         };
         for (peer, addr) in config.bootstrap {
             driver.dial(peer, addr);
@@ -341,6 +393,31 @@ impl NodeHandle {
 
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeError> {
         self.request(|tx| Command::PeerState(peer, tx)).await
+    }
+
+    /// Asks `peer` for blocks on the block protocol and waits for its answer, at most
+    /// [`block::REQUEST_TIMEOUT`]. The response has decoded; whether it checks is the caller's.
+    pub async fn request_blocks(
+        &self,
+        peer: PeerId,
+        request: BlockRequest,
+    ) -> Result<BlockResponse, NodeError> {
+        self.request(|tx| Command::RequestBlocks(peer, request, tx))
+            .await?
+    }
+
+    /// Answers the inbound block request `id`.
+    pub async fn respond(&self, id: InboundId, response: BlockResponse) -> Result<(), NodeError> {
+        self.request(|tx| Command::Respond(id, response, tx))
+            .await?
+    }
+
+    /// Scores an offence against `peer` that the application found: a block response that
+    /// decoded but did not check, a consensus message the pipeline refused.
+    pub fn penalize(&self, peer: PeerId, offence: Offence) -> Result<(), NodeError> {
+        self.commands
+            .send(Command::Penalize(peer, offence))
+            .map_err(|_| NodeError::Stopped)
     }
 
     async fn request<T>(
@@ -442,6 +519,10 @@ struct Driver {
     events: mpsc::Sender<NodeEvent>,
     pending_gets: HashMap<QueryId, PendingGet>,
     pending_puts: HashMap<QueryId, oneshot::Sender<Result<(), NodeError>>>,
+    /// Block requests this node sent, awaiting their responses.
+    pending_requests: HashMap<OutboundRequestId, oneshot::Sender<Result<BlockResponse, NodeError>>>,
+    /// Block requests peers sent, awaiting the application's answer.
+    inbound: HashMap<InboundId, ResponseChannel<BlockResponse>>,
 }
 
 impl Driver {
@@ -561,6 +642,27 @@ impl Driver {
             Command::PeerState(peer, reply) => {
                 let _ = reply.send(self.peers.state(&peer));
             }
+            Command::RequestBlocks(peer, request, reply) => {
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .blocks
+                    .send_request(&peer.to_libp2p(), request);
+                self.pending_requests.insert(id, reply);
+            }
+            Command::Respond(id, response, reply) => {
+                let result = match self.inbound.remove(&id) {
+                    Some(channel) => self
+                        .swarm
+                        .behaviour_mut()
+                        .blocks
+                        .send_response(channel, response)
+                        .map_err(|_| NodeError::Request("the requester has gone".into())),
+                    None => Err(NodeError::UnknownRequest),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Penalize(peer, offence) => self.penalize(peer, offence),
         }
     }
 
@@ -667,7 +769,66 @@ impl Driver {
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(event)) => self.gossip_event(event),
             SwarmEvent::Behaviour(BehaviourEvent::Kad(event)) => self.kad_event(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Blocks(event)) => self.block_event(event),
             _ => {}
+        }
+    }
+
+    fn block_event(&mut self, event: request_response::Event<BlockRequest, BlockResponse>) {
+        match event {
+            request_response::Event::Message { peer, message, .. } => {
+                let Some(peer) = PeerId::from_libp2p(&peer) else {
+                    return;
+                };
+                match message {
+                    request_response::Message::Request {
+                        request_id,
+                        request,
+                        channel,
+                    } => {
+                        // A banned peer is not served, and the held requests are bounded: a
+                        // dropped channel fails the peer's stream, nothing more.
+                        if !self.peers.may_process(&peer)
+                            || self.inbound.len() >= MAX_PENDING_BLOCK_REQUESTS
+                        {
+                            return;
+                        }
+                        let id = InboundId(request_id);
+                        self.inbound.insert(id, channel);
+                        self.emit(NodeEvent::BlockRequest { peer, request, id });
+                    }
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        if let Some(reply) = self.pending_requests.remove(&request_id) {
+                            let _ = reply.send(Ok(response));
+                        }
+                    }
+                }
+            }
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                // Bytes that did not decode, or ran past their bound, are the peer's fault; a
+                // timeout or a closed connection may not be.
+                if let OutboundFailure::Io(e) = &error
+                    && e.kind() == std::io::ErrorKind::InvalidData
+                    && let Some(peer) = PeerId::from_libp2p(&peer)
+                {
+                    self.penalize(peer, Offence::BadBlockResponse);
+                }
+                if let Some(reply) = self.pending_requests.remove(&request_id) {
+                    let _ = reply.send(Err(NodeError::Request(error.to_string())));
+                }
+            }
+            request_response::Event::InboundFailure { request_id, .. } => {
+                self.inbound.remove(&InboundId(request_id));
+            }
+            request_response::Event::ResponseSent { .. } => {}
         }
     }
 
