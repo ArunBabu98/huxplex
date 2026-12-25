@@ -29,6 +29,7 @@
 
 pub mod block;
 pub mod evidence;
+pub mod message;
 pub mod resource;
 pub mod transaction;
 pub mod validator;
@@ -36,6 +37,11 @@ pub mod vote;
 
 pub use block::{Block, BlockHeader, CausalStamp, tx_root};
 pub use evidence::{DoubleSign, Evidence, EvidenceFault, MAX_EVIDENCE_LEN};
+pub use message::{
+    BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage, EnvelopeFault,
+    MAX_BLOCK_REQUEST_LEN, MAX_BLOCK_RESPONSE_LEN, MAX_COMMITTED_BATCH, MAX_CONSENSUS_MESSAGE_LEN,
+    ProposalEnvelope,
+};
 pub use resource::Resource;
 pub use transaction::{LogicProof, OutputsMismatch, Transaction, TxBody, TxWeight};
 pub use validator::{
