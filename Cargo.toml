@@ -90,3 +90,13 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.keccak]
 opt-level = 3
+# ML-DSA-44 (libcrux) signs every consensus vote. Unoptimised it costs ~9 ms to sign and ~2 ms to
+# verify, which makes G6's simulator (thousands of seeds, hundreds of votes each; plan S4, D23)
+# take tens of minutes. The same dev/test-only optimisation as the hash-based schemes; release
+# unaffected.
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+[profile.dev.package.libcrux-intrinsics]
+opt-level = 3
