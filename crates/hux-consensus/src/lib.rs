@@ -13,6 +13,10 @@
 //! |---|---|
 //! | S1 · the validator set from the chain spec: membership, key epochs, quorum, `leader(h, r)` | [`set`] |
 //! | S1 · votes, certificates and evidence verified against the set, each refusal named | [`qc`] |
+//! | S3 · proposals verified against the set: the leader, the proof-of-lock | [`qc`] |
+//! | S3 · the core: Algorithm 1 for one height, the lock derived from this validator's votes | [`machine`] |
+//! | S3 · every message of a height, tallied, with a bound on future rounds | `keeper` |
+//! | S3 · double-sign detection, once per slot | `evidence` |
 //!
 //! # Pure by construction
 //!
@@ -27,11 +31,15 @@
 //! `hux-consensus → hux-types → hux-crypto`. It must not depend on `hux-signer`, which holds the
 //! keys, nor on any store, socket or runtime. `hux-node` is where they meet.
 
+mod evidence;
+mod keeper;
+pub mod machine;
 pub mod qc;
 pub mod set;
 
+pub use machine::{Core, CoreError, Decision, Ignored, Input, Output, Step, Timeout, VoteRequest};
 pub use qc::{
-    EvidenceRefusal, QcRefusal, VerifiedEvidence, VerifiedQc, VerifiedVote, VoteRefusal,
-    verify_evidence, verify_qc, verify_vote,
+    EvidenceRefusal, ProposalRefusal, QcRefusal, VerifiedEvidence, VerifiedProposal, VerifiedQc,
+    VerifiedVote, VoteRefusal, verify_evidence, verify_proposal, verify_qc, verify_vote,
 };
 pub use set::{KeyRefusal, SetError, ValidatorSet};
