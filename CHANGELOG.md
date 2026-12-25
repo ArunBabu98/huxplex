@@ -70,6 +70,18 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     says `Ignored::ReportedConflict`.
   - ML-DSA (libcrux) is optimised in dev and test builds, as SLH-DSA already was; release builds
     are unchanged.
+- **S5, messages and the network** (2026-12-26):
+  - Plan D24 records the wire layouts, the consensus topic, where each D10 step runs, and where
+    catch-up's checks live.
+  - `hux-types`: `ProposalEnvelope`, `ConsensusMessage`, `BlockRequest` and `BlockResponse`,
+    with golden vectors and fuzz targets.
+  - `hux-consensus`: the D10 message pipeline, each refusal named (G6-T4 in the pipeline), and
+    the checks catch-up applies to a batch of committed blocks.
+  - `hux-network`: the `huxplex/consensus` gossip topic; the block protocol
+    (`/huxplex/{network}/block/1.0.0`, libp2p request-response); catch-up through
+    `GetCommitted`, tested with a node 100 heights behind; a penalty for a bad block response.
+  - G4-T5 asserts its speedup in release only (its gate script); the debug run reports it.
+  - Two leftover debug prints in `hux-network`'s node are removed.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
