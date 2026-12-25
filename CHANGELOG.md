@@ -47,6 +47,16 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     `hux-consensus` may not depend on each other.
   - G6-T3's signer half: a SIGKILL loop at random instants, with no equivocation and no lost
     acknowledgement across 450 kills locally.
+- **S3, the core** (2026-12-26):
+  - Plan D22 records how the core holds Algorithm 1: one core per height, the lock derived from
+    the validator's own signed votes, a bound on messages from future rounds, and the round skip
+    in the form that bound allows.
+  - `hux-consensus`: `verify_proposal`, which checks the leader and the proof-of-lock, each
+    refusal named; and `Core`, Tendermint's Algorithm 1 for one height as a pure state machine,
+    each transition naming its line. Double signs become `Evidence::DoubleSign`, reported once
+    per slot.
+  - The core's rule loop has an asserted bound on its passes, so a broken rule panics by name
+    instead of looping.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
