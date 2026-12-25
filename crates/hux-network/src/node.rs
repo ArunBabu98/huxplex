@@ -612,15 +612,6 @@ impl Driver {
 
     fn swarm_event(&mut self, event: SwarmEvent<BehaviourEvent>) {
         let now = Instant::now();
-        match &event {
-            SwarmEvent::ConnectionEstablished { peer_id, .. }
-            | SwarmEvent::ConnectionClosed { peer_id, .. } => eprintln!(
-                "DBG {} conn event {:?}",
-                &self.swarm.local_peer_id().to_string()[..12],
-                (peer_id.to_string(), std::mem::discriminant(&event))
-            ),
-            _ => {}
-        }
         match event {
             SwarmEvent::Dialing {
                 peer_id: Some(peer),
@@ -690,12 +681,6 @@ impl Driver {
                 let Some(source) = PeerId::from_libp2p(&propagation_source) else {
                     return;
                 };
-                eprintln!(
-                    "DBG gossip from {} state {:?} topic {}",
-                    &source.to_hex()[..8],
-                    self.peers.state(&source),
-                    message.topic
-                );
                 let (acceptance, verdict) = if !self.peers.may_process(&source) {
                     (MessageAcceptance::Ignore, None)
                 } else {
