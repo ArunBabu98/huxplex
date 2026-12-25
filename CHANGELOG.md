@@ -57,6 +57,19 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     per slot.
   - The core's rule loop has an asserted bound on its passes, so a broken rule panics by name
     instead of looping.
+- **S4, the simulator** (2026-12-26):
+  - Plan D23 records how the simulator is built without a ledger, what it checks after every
+    event, and how D20's replay pin is split between S4 and S7.
+  - `hux-consensus` tests: a deterministic simulator running real cores, keys, verification and
+    certificates over a seeded network in virtual time, with Byzantine nodes running D15's seven
+    strategies and two more (an amnesia attack and a nil voter). It covers G6-T1 and G6-T2 in
+    simulation, with about 4,800 runs per CI run. It checks agreement, validity, no honest double
+    sign, no honest vote for a refused block, round synchronisation and liveness after GST.
+  - A 64-height simulated chain is pinned by each height's round, block, signers and time.
+  - The simulator found that the core answered a repeated conflict with an empty success; it now
+    says `Ignored::ReportedConflict`.
+  - ML-DSA (libcrux) is optimised in dev and test builds, as SLH-DSA already was; release builds
+    are unchanged.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
