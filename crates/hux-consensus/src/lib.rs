@@ -17,6 +17,7 @@
 //! | S3 · the core: Algorithm 1 for one height, the lock derived from this validator's votes | [`machine`] |
 //! | S3 · every message of a height, tallied, with a bound on future rounds | `keeper` |
 //! | S3 · double-sign detection, once per slot | `evidence` |
+//! | S5 · the D10 message pipeline: bytes in, a verified message or a named refusal out | [`pipeline`] |
 //!
 //! # Pure by construction
 //!
@@ -34,10 +35,12 @@
 mod evidence;
 mod keeper;
 pub mod machine;
+pub mod pipeline;
 pub mod qc;
 pub mod set;
 
 pub use machine::{Core, CoreError, Decision, Ignored, Input, Output, Step, Timeout, VoteRequest};
+pub use pipeline::{Checked, Pipeline, Refusal};
 pub use qc::{
     EvidenceRefusal, ProposalRefusal, QcRefusal, VerifiedEvidence, VerifiedProposal, VerifiedQc,
     VerifiedVote, VoteRefusal, verify_evidence, verify_proposal, verify_qc, verify_vote,

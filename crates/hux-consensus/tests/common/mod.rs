@@ -1,5 +1,6 @@
-//! The S3 tests' shared fixture: four validators (`n = 4`, `f = 1`, quorum 3) with real
-//! SLH-DSA registrations and ML-DSA vote keys, and helpers that sign and verify their messages.
+//! The S3 and S5 tests' shared fixture: four validators (`n = 4`, `f = 1`, quorum 3) with real
+//! SLH-DSA registrations and ML-DSA vote keys for two epochs (heights `0 ..= 99` and
+//! `100 ..= 199`), and helpers that sign and verify their messages.
 //!
 //! Validators are named by their **position** in the set (`ValidatorId` order, D6), so
 //! `leader(h, r)` is position `(h + r) mod 4`.
@@ -35,6 +36,7 @@ pub const B: BlockId = BlockId([0xBB; 32]);
 pub const C: BlockId = BlockId([0xCC; 32]);
 pub const NIL: BlockId = BlockId::NIL;
 
+#[allow(unused_imports)] // Each test binary uses its own part of the fixture.
 pub use VotePhase::{Commit as PRECOMMIT, Prepare as PREVOTE};
 
 pub fn vote_suite() -> AlgoSuite {
@@ -45,9 +47,14 @@ fn identity(seed: u8) -> Keypair {
     Keypair::generate_from_seed(SignatureSchemeId::SlhDsa128s, &[seed; 48]).unwrap()
 }
 
-fn vote_keypair(seed: u8) -> Keypair {
-    Keypair::generate(SignatureSchemeId::Dilithium2, [seed ^ 0x5A; 32]).unwrap()
+/// The vote key validator `seed` registered for `epoch` (0 or 1).
+fn vote_keypair(seed: u8, epoch: u64) -> Keypair {
+    let tweak = if epoch == 0 { 0x5A } else { 0xA5 };
+    Keypair::generate(SignatureSchemeId::Dilithium2, [seed ^ tweak; 32]).unwrap()
 }
+
+/// Key epochs each validator registers.
+pub const EPOCHS: u64 = 2;
 
 struct Fixture {
     set: Arc<ValidatorSet>,
@@ -66,7 +73,9 @@ fn fixture() -> &'static Fixture {
                     epoch_heights: EPOCH,
                     transport: [seed; 32],
                     vote_suite: vote_suite(),
-                    vote_keys: vec![vote_keypair(seed).public_key().clone()],
+                    vote_keys: (0..EPOCHS)
+                        .map(|e| vote_keypair(seed, e).public_key().clone())
+                        .collect(),
                 };
                 ValidatorRegistration::sign(&identity(seed), NET, terms).unwrap()
             })
@@ -116,7 +125,7 @@ pub fn signed(i: usize, h: u64, r: u32, phase: VotePhase, block: BlockId) -> Vot
     signed_on(NET, i, h, r, phase, block)
 }
 
-/// Validator `i`'s vote, signed with its key on `network`.
+/// Validator `i`'s vote, signed on `network` with its key for the height's epoch.
 pub fn signed_on(
     network: Network,
     i: usize,
@@ -125,8 +134,22 @@ pub fn signed_on(
     phase: VotePhase,
     block: BlockId,
 ) -> Vote {
+    signed_with(network, (h / EPOCH).min(EPOCHS - 1), i, h, r, phase, block)
+}
+
+/// Validator `i`'s vote, signed on `network` with the key it registered for `epoch`, whatever
+/// the height: a vote replayed into another epoch.
+pub fn signed_with(
+    network: Network,
+    epoch: u64,
+    i: usize,
+    h: u64,
+    r: u32,
+    phase: VotePhase,
+    block: BlockId,
+) -> Vote {
     Vote::sign(
-        &vote_keypair(fixture().seeds[i]),
+        &vote_keypair(fixture().seeds[i], epoch),
         vote_suite(),
         network,
         h,

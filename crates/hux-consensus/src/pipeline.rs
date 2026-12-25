@@ -1,0 +1,296 @@
+//! The message pipeline — **G6 · S5**
+//! ([plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D10, D24; **G6-T4**).
+//!
+//! Every consensus message a node receives passes through [`Pipeline::check`] before the core
+//! sees it: bytes in, a [`Checked`] message or a named [`Refusal`] out. The steps run in D10's
+//! order, cheapest first, and each refuses by its own name, so G6-T4 can test them one by one:
+//!
+//! | Step | Refusal |
+//! |---|---|
+//! | 1–2 · canonical, bounded decode; a `QuorumCert` suite | [`Refusal::Undecodable`] (the decoder itself refuses another role, so a relabelled role never decodes) |
+//! | — · a message seen before | [`Refusal::Duplicate`], before any signature work |
+//! | 3 · the voter is in the set | [`Refusal::NotMember`] |
+//! | 4 · the height is in the node's window, `current − 1 ..= current + 1` | [`Refusal::OutsideWindow`] |
+//! | 5 · the voter registered a key for the height's epoch | [`Refusal::NoKeyForEpoch`] |
+//! | — · the vote's suite is the one it registered | [`Refusal::WrongSuite`] |
+//! | 6 · the signature verifies under that key, the vote's own phase and the network | [`Refusal::BadSignature`] |
+//! | 7 · an envelope: the round's leader, a fresh block built by its signer, the proof-of-lock | [`Refusal::NotLeader`], [`Refusal::WrongProposer`], [`Refusal::Proposal`] |
+//!
+//! A `PrePrepare` travels only inside an envelope ([`Refusal::LoneProposal`]), and a lone
+//! `PrePrepare` for `nil` is refused at the envelope's decode. Evidence is checked by its two
+//! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]).
+//!
+//! # Duplicates and conflicts
+//!
+//! The pipeline remembers what it let through, by content, and drops a second copy before any
+//! signature work: re-gossip costs a lookup, not an ML-DSA verification. A **conflicting** vote
+//! (same voter and slot, another block) is not a duplicate: it is verified and passed on, so the
+//! core keeps the first and reports the pair as evidence (D5). The memory forgets heights below
+//! `current − 1` and is emptied if it ever holds [`SEEN_CAP`] entries, which costs only
+//! re-verification.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use hux_types::{
+    codec::{Codec, CodecError},
+    consensus::{
+        BlockHeader, BlockId, ConsensusMessage, Evidence, ProposalEnvelope, ValidatorId, Vote,
+        VotePhase,
+    },
+};
+
+use crate::{
+    qc::{
+        EvidenceRefusal, ProposalRefusal, VerifiedEvidence, VerifiedProposal, VerifiedVote,
+        VoteRefusal, verify_evidence, verify_proposal, verify_vote,
+    },
+    set::ValidatorSet,
+};
+
+/// The most messages the duplicate memory holds before it is emptied.
+pub const SEEN_CAP: usize = 100_000;
+
+/// Why a message does not reach the core: D10's steps, each by name.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("not a canonical, bounded consensus message with a QuorumCert suite: {0}")]
+    Undecodable(CodecError),
+    #[error("a message already let through")]
+    Duplicate,
+    #[error("{0:?} is not in the validator set")]
+    NotMember(ValidatorId),
+    #[error("height {height} is outside the window around {current}")]
+    OutsideWindow { height: u64, current: u64 },
+    #[error("{voter:?} registered no key for epoch {epoch}")]
+    NoKeyForEpoch { voter: ValidatorId, epoch: u64 },
+    #[error("{voter:?}'s vote is under a suite it did not register")]
+    WrongSuite { voter: ValidatorId },
+    #[error(
+        "{voter:?}'s signature does not verify under its key, the vote's phase and the network"
+    )]
+    BadSignature { voter: ValidatorId },
+    #[error("a PrePrepare travels only in a proposal envelope")]
+    LoneProposal,
+    #[error("round {round}'s leader is {leader:?}, not {signer:?}")]
+    NotLeader {
+        round: u32,
+        signer: ValidatorId,
+        leader: ValidatorId,
+    },
+    #[error("a fresh block must be built by the leader that proposes it, not {proposer:?}")]
+    WrongProposer { proposer: ValidatorId },
+    #[error("the proposal: {0}")]
+    Proposal(ProposalRefusal),
+    #[error("the evidence: {0}")]
+    Evidence(EvidenceRefusal),
+}
+
+/// A message that passed every step, ready for the core (or, for evidence, for the node's store).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// A proposal, and the header of the block it proposes (its id is the proposal's block).
+    Proposal {
+        proposal: VerifiedProposal,
+        header: BlockHeader,
+    },
+    Vote(VerifiedVote),
+    Evidence(VerifiedEvidence),
+}
+
+/// What the duplicate memory remembers of a message: its height, then everything that makes it
+/// the same message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Vote {
+        height: u64,
+        round: u32,
+        phase: u8,
+        voter: ValidatorId,
+        block: BlockId,
+    },
+    Proposal {
+        height: u64,
+        round: u32,
+        block: BlockId,
+        valid_round: Option<u32>,
+    },
+    Evidence {
+        height: u64,
+        round: u32,
+        phase: u8,
+        offender: ValidatorId,
+        blocks: (BlockId, BlockId),
+    },
+}
+
+impl Seen {
+    fn height(&self) -> u64 {
+        match self {
+            Seen::Vote { height, .. }
+            | Seen::Proposal { height, .. }
+            | Seen::Evidence { height, .. } => *height,
+        }
+    }
+
+    fn vote(v: &Vote) -> Self {
+        Seen::Vote {
+            height: v.height,
+            round: v.round,
+            phase: u8::from(v.phase),
+            voter: v.voter,
+            block: v.block_id,
+        }
+    }
+}
+
+/// D10's pipeline for one validator set. See the module documentation.
+#[derive(Debug)]
+pub struct Pipeline {
+    set: Arc<ValidatorSet>,
+    seen: BTreeSet<Seen>,
+}
+
+impl Pipeline {
+    pub fn new(set: Arc<ValidatorSet>) -> Self {
+        Pipeline {
+            set,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    /// Checks a message received while the node is at height `current`.
+    pub fn check(&mut self, current: u64, bytes: &[u8]) -> Result<Checked, Refusal> {
+        self.forget_below(current.saturating_sub(1));
+        let message = ConsensusMessage::decode(bytes).map_err(Refusal::Undecodable)?;
+        let (seen, checked) = match message {
+            ConsensusMessage::Vote(vote) => {
+                let seen = Seen::vote(&vote);
+                self.fresh(&seen)?;
+                (seen, Checked::Vote(self.vote(current, vote)?))
+            }
+            ConsensusMessage::Proposal(envelope) => {
+                let p = envelope.pre_prepare();
+                let seen = Seen::Proposal {
+                    height: p.height,
+                    round: p.round,
+                    block: p.block_id,
+                    valid_round: envelope.valid_round(),
+                };
+                self.fresh(&seen)?;
+                (seen, self.proposal(current, envelope)?)
+            }
+            ConsensusMessage::Evidence(evidence) => {
+                let Evidence::DoubleSign(double) = &evidence;
+                let (a, b) = double.votes();
+                let seen = Seen::Evidence {
+                    height: a.height,
+                    round: a.round,
+                    phase: u8::from(a.phase),
+                    offender: a.voter,
+                    blocks: (a.block_id, b.block_id),
+                };
+                self.fresh(&seen)?;
+                (seen, Checked::Evidence(self.evidence(current, evidence)?))
+            }
+        };
+        if self.seen.len() >= SEEN_CAP {
+            self.seen.clear();
+        }
+        self.seen.insert(seen);
+        Ok(checked)
+    }
+
+    /// Forgets messages below `height`: the window has moved past them.
+    fn forget_below(&mut self, height: u64) {
+        self.seen.retain(|s| s.height() >= height);
+    }
+
+    fn fresh(&self, seen: &Seen) -> Result<(), Refusal> {
+        if self.seen.contains(seen) {
+            return Err(Refusal::Duplicate);
+        }
+        Ok(())
+    }
+
+    /// Steps 3–4 for a voter at a height.
+    fn member_in_window(
+        &self,
+        current: u64,
+        voter: ValidatorId,
+        height: u64,
+    ) -> Result<(), Refusal> {
+        if !self.set.contains(&voter) {
+            return Err(Refusal::NotMember(voter));
+        }
+        if height + 1 < current || height > current + 1 {
+            return Err(Refusal::OutsideWindow { height, current });
+        }
+        Ok(())
+    }
+
+    fn vote(&self, current: u64, vote: Vote) -> Result<VerifiedVote, Refusal> {
+        if vote.phase == VotePhase::PrePrepare {
+            return Err(Refusal::LoneProposal);
+        }
+        self.member_in_window(current, vote.voter, vote.height)?;
+        verify_vote(&self.set, vote).map_err(signature_refusal)
+    }
+
+    fn proposal(&self, current: u64, envelope: ProposalEnvelope) -> Result<Checked, Refusal> {
+        let (pre_prepare, valid_round, proof, header) = envelope.into_parts();
+        let (signer, height, round) = (pre_prepare.voter, pre_prepare.height, pre_prepare.round);
+        self.member_in_window(current, signer, height)?;
+        // D1: a fresh block is built by the leader that proposes it; a re-proposed one keeps the
+        // header an earlier round's leader built.
+        if valid_round.is_none() && header.proposer != signer {
+            return Err(Refusal::WrongProposer {
+                proposer: header.proposer,
+            });
+        }
+        let proposal =
+            verify_proposal(&self.set, pre_prepare, valid_round, proof).map_err(|refusal| {
+                match refusal {
+                    ProposalRefusal::NotLeader {
+                        round,
+                        signer,
+                        leader,
+                    } => Refusal::NotLeader {
+                        round,
+                        signer,
+                        leader,
+                    },
+                    // The leader's own signature fails by the same names a vote's does.
+                    ProposalRefusal::Signature(vote) => signature_refusal(vote),
+                    other => Refusal::Proposal(other),
+                }
+            })?;
+        debug_assert_eq!((proposal.height(), proposal.round()), (height, round));
+        Ok(Checked::Proposal { proposal, header })
+    }
+
+    fn evidence(&self, current: u64, evidence: Evidence) -> Result<VerifiedEvidence, Refusal> {
+        let offender = evidence.offender();
+        if !self.set.contains(&offender) {
+            return Err(Refusal::NotMember(offender));
+        }
+        if evidence.height() > current + 1 {
+            return Err(Refusal::OutsideWindow {
+                height: evidence.height(),
+                current,
+            });
+        }
+        verify_evidence(&self.set, evidence).map_err(Refusal::Evidence)
+    }
+}
+
+/// Steps 5–6 (and a vote's protocol rule), by their pipeline names.
+fn signature_refusal(refusal: VoteRefusal) -> Refusal {
+    match refusal {
+        VoteRefusal::NotMember(voter) => Refusal::NotMember(voter),
+        VoteRefusal::NoKeyForEpoch { voter, epoch } => Refusal::NoKeyForEpoch { voter, epoch },
+        VoteRefusal::WrongSuite { voter } => Refusal::WrongSuite { voter },
+        VoteRefusal::BadSignature { voter } => Refusal::BadSignature { voter },
+        // A lone PrePrepare is refused before this, and an envelope's nil is refused at decode.
+        VoteRefusal::NilProposal => Refusal::LoneProposal,
+    }
+}
