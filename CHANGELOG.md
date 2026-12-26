@@ -89,6 +89,16 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     (first seen wins). It holds at most 8,192 transactions or 64 MiB, offers transactions first
     in, first out within the block limits, and re-checks every pooled transaction after each
     commit, evicting one whose input the block spent.
+- **S7, the node** (2026-12-26):
+  - Plan D26 records how the node joins its parts, starts, recovers and catches up.
+  - `hux-node` gains the consensus store (the last decision, own proposals, evidence; a decision
+    is written before the ledger applies it), the engine (the core, ledger, signer, mempool and
+    message pipeline joined without I/O, on a clock it is given) and the driver over the network.
+  - Block 1 carries a genesis certificate: each validator signs a `Commit` for genesis at height
+    0, and a quorum of those certifies it, so every block follows one rule.
+  - One validator alone, and four over real QUIC, produce and finalize blocks with transactions;
+    four finalize 100 heights; a restarted node resumes at its tip and rejoins. A 64-height chain
+    over real ledgers is pinned by its block ids and state roots (D20).
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
