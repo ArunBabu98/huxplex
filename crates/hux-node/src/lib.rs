@@ -18,7 +18,9 @@ pub mod mempool;
 pub mod node;
 pub mod store;
 
-pub use engine::{ApplyError, Effect, Engine, EngineConfig, EngineError, Now, Status, Timeouts};
+pub use engine::{
+    ApplyError, Effect, Engine, EngineConfig, EngineError, Now, Status, Timeouts, refusal_kind,
+};
 pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
 pub use node::{NodeFault, Parts, Validator, ValidatorConfig};
 pub use store::{ConsensusStore, ConsensusStoreError};

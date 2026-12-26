@@ -21,12 +21,12 @@
 
 mod common;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
 use hux_consensus::verify_qc;
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
-use hux_network::peers::Offence;
+use hux_network::{peer::PeerId, peers::Offence};
 use hux_node::{ConsensusStore, Effect, Engine, Now};
 use hux_state::{
     ledger::{Ledger, Proposal},
@@ -655,6 +655,70 @@ fn a_node_behind_asks_to_catch_up() {
         catch_ups(&mut verdict),
         vec![Effect::CatchUp { peer: third }]
     );
+}
+
+/// G6-T1 found a node left behind for good: its one catch-up asked a Byzantine peer, which
+/// answered with nothing, and every later message from the height ahead was a duplicate that
+/// could not ask again (D29).
+#[test]
+fn a_catch_up_that_brings_nothing_is_asked_again_of_the_next_peer() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let catch_ups = |verdict: &mut Verdict| -> Vec<PeerId> {
+        verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::CatchUp { peer } => Some(peer),
+                _ => None,
+            })
+            .collect()
+    };
+    let at = |mono: Duration| Now {
+        mono,
+        wall_ms: NOW.wall_ms,
+    };
+    // f + 1 validators at the next height: the first catch-up, of the peer that delivered the
+    // second message.
+    let ahead = [others[0], others[1]];
+    for &v in &ahead {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 2, 0, VotePhase::Prepare, BlockId([5; 32]));
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    assert_eq!(catch_ups(&mut verdict), vec![chain.keys[ahead[1]].peer]);
+    // It brought nothing. Before the interval, nothing is asked; after it, each of the two
+    // peers in turn, and then the first again: one peer cannot hold the node back.
+    verdict.engine.caught_up(NOW).unwrap();
+    let interval = common::FAST.catch_up;
+    verdict.engine.tick(at(interval / 2)).unwrap();
+    assert!(
+        catch_ups(&mut verdict).is_empty(),
+        "asked before the interval"
+    );
+    assert_eq!(verdict.engine.next_deadline().min(interval), interval);
+    let mut asked = Vec::new();
+    for turn in 1..=3u32 {
+        let now = at(interval * turn);
+        verdict.engine.tick(now).unwrap();
+        let peers = catch_ups(&mut verdict);
+        assert_eq!(peers.len(), 1, "one catch-up per interval");
+        asked.push(peers[0]);
+        verdict.engine.caught_up(now).unwrap();
+    }
+    let expected: BTreeSet<_> = ahead.iter().map(|&v| chain.keys[v].peer).collect();
+    assert_eq!(
+        asked[..2].iter().copied().collect::<BTreeSet<_>>(),
+        expected
+    );
+    assert_eq!(asked[2], asked[0], "the turn comes round again");
 }
 
 #[test]

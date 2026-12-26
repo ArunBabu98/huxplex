@@ -4,6 +4,9 @@
 
 #![allow(dead_code)]
 
+pub mod adversary;
+pub mod live;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,

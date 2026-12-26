@@ -30,7 +30,7 @@ use hux_network::{
     message::GossipMessage,
     node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle},
     peer::PeerId,
-    peers::Offence,
+    peers::{Offence, PeerState},
     sync::catch_up,
     topic::GossipTopic,
     transport::socket::DatagramFilter,
@@ -114,6 +114,7 @@ pub struct Parts<S: StateStore, V: VoteSigner> {
 pub struct Validator<S: StateStore, V: VoteSigner> {
     peer_id: PeerId,
     listen_addr: SocketAddr,
+    node: NodeHandle,
     commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<Status>,
     task: JoinHandle<Result<Parts<S, V>, NodeFault>>,
@@ -161,6 +162,7 @@ where
 
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(engine.status());
+        let driver_node = handle.clone();
         let driver = Driver {
             engine,
             node: handle,
@@ -173,6 +175,7 @@ where
         Ok(Validator {
             peer_id,
             listen_addr,
+            node: driver_node,
             commands,
             status,
             task,
@@ -212,6 +215,19 @@ where
         rx.await
             .map_err(|_| NodeFault::Lost)?
             .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+
+    /// What this node's peer table says of `peer`: whether it is connected, or banned.
+    pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeFault> {
+        Ok(self.node.peer_state(peer).await?)
+    }
+
+    /// Crashes the validator: its task is cancelled where it stands, and nothing graceful
+    /// runs. Its stores close as they are dropped, holding what they last committed, which is
+    /// what a restart opens (G6-T3).
+    pub async fn abort(self) {
+        self.task.abort();
+        let _ = self.task.await;
     }
 
     /// Stops the validator and gives back its stores and signer. A fault that stopped it

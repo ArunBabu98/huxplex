@@ -46,6 +46,13 @@
 //! message refused above the pipeline's window, it asks its driver to catch up with the peer that
 //! delivered it ([`Effect::CatchUp`]); the driver applies the committed blocks through
 //! [`Engine::apply_committed`] and resumes the engine with [`Engine::caught_up`].
+//!
+//! A catch-up can end with nothing: the peer may be Byzantine and answer with no blocks, or be
+//! out of reach. While `f + 1` validators are still known to be ahead, the engine asks again
+//! every `catch_up` interval, each time the next of the peers that delivered their messages and
+//! then their registered transport peers, so one such peer delays it by a turn, never stops it.
+//! Without this a node could stay behind for good: every later message from the height ahead
+//! is a duplicate, refused before it could ask again (plan D29, found by G6-T1).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -185,8 +192,12 @@ pub struct Status {
     pub evidence: usize,
     /// Consensus messages the pipeline refused, duplicates and window misses included.
     pub refused: u64,
+    /// The same refusals by kind ([`refusal_kind`]'s names): what G6-T4 counts.
+    pub refused_by: BTreeMap<&'static str, u64>,
     /// Votes the signer did not sign when asked (a refusal, a missing key).
     pub unsigned: u64,
+    /// The last proposal this validator signed while running: `(height, round, block)`.
+    pub proposed: Option<(u64, u32, BlockId)>,
 }
 
 /// Why the engine stopped. Each is a fault of this node, not of a peer: a store or signer
@@ -269,9 +280,13 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     next_rebroadcast: Duration,
     catching_up: bool,
     last_catch_up: Option<Duration>,
+    /// How many catch-ups the retry has asked for since the tip last moved: which peer is next.
+    catch_up_turn: usize,
     effects: Vec<Effect>,
     refused: u64,
+    refused_by: BTreeMap<&'static str, u64>,
     unsigned: u64,
+    proposed: Option<(u64, u32, BlockId)>,
     evidence: usize,
     /// Set when the engine failed inside a call that cannot return the error (a catch-up's
     /// apply); the driver checks it and stops.
@@ -385,8 +400,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             next_rebroadcast: now.mono + timeouts.rebroadcast,
             catching_up: false,
             last_catch_up: None,
+            catch_up_turn: 0,
             effects: Vec::new(),
             refused: 0,
+            refused_by: BTreeMap::new(),
+            proposed: None,
             unsigned: 0,
             evidence: 0,
             fault: None,
@@ -457,7 +475,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             mempool: self.mempool.len(),
             evidence: self.evidence,
             refused: self.refused,
+            refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
+            proposed: self.proposed,
         }
     }
 
@@ -476,6 +496,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         if let Some(start) = self.start_at {
             next = next.min(start);
+        }
+        if let Some(retry) = self.catch_up_retry_at() {
+            next = next.min(retry);
         }
         next
     }
@@ -501,6 +524,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.rebroadcast()?;
             self.next_rebroadcast = now.mono + self.timeouts.rebroadcast;
         }
+        if self
+            .catch_up_retry_at()
+            .is_some_and(|retry| retry <= now.mono)
+        {
+            let peers = self.catch_up_peers();
+            if peers.is_empty() {
+                // No one to ask (not reachable while a validator is ahead): wait an interval, so
+                // the deadline does not stay in the past.
+                self.last_catch_up = Some(now.mono);
+            } else {
+                let peer = peers[self.catch_up_turn % peers.len()];
+                self.catch_up_turn += 1;
+                self.want_catch_up(now, peer);
+            }
+        }
         Ok(())
     }
 
@@ -517,6 +555,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             Ok(checked) => self.accept(now, Some(relay), checked),
             Err(refusal) => {
                 self.refused += 1;
+                *self.refused_by.entry(refusal_kind(&refusal)).or_default() += 1;
                 match refusal {
                     PipelineRefusal::Duplicate => {}
                     PipelineRefusal::OutsideWindow { height, current } => {
@@ -711,6 +750,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.sources.clear();
         self.awaiting.clear();
         self.ahead.clear();
+        self.catch_up_turn = 0;
         self.timers.clear();
         let height = self.height();
         self.buffered
@@ -1011,6 +1051,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let Some(vote) = self.sign(request)? else {
             return Ok(None);
         };
+        self.proposed = Some((vote.height, vote.round, vote.block_id));
         let envelope = ProposalEnvelope::new(vote, valid_round, proof, block.header)
             .map_err(|e| EngineError::Inconsistent(format!("an own envelope: {e}")))?;
         self.store.save_proposal(&envelope)?;
@@ -1112,6 +1153,33 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(())
     }
 
+    /// When the next catch-up is due while `f + 1` validators are known to be ahead and none is
+    /// running: `catch_up` after the last one (D29).
+    fn catch_up_retry_at(&self) -> Option<Duration> {
+        (self.ahead.len() > self.set.max_faulty() && !self.catching_up).then(|| {
+            self.last_catch_up
+                .map_or(Duration::ZERO, |last| last + self.timeouts.catch_up)
+        })
+    }
+
+    /// The peers a retried catch-up asks, in turn: those that delivered the messages of the
+    /// validators ahead, then those validators' registered transport peers, never this node's.
+    fn catch_up_peers(&self) -> Vec<PeerId> {
+        let me = self.set.registration(&self.me).map(|r| r.terms().transport);
+        let registered = self.ahead.keys().filter_map(|id| {
+            self.set.registration(id).map(|r| PeerId {
+                id: r.terms().transport,
+            })
+        });
+        let mut peers: Vec<PeerId> = Vec::new();
+        for peer in self.ahead.values().copied().chain(registered) {
+            if Some(peer.id) != me && !peers.contains(&peer) {
+                peers.push(peer);
+            }
+        }
+        peers
+    }
+
     fn want_catch_up(&mut self, now: Now, peer: PeerId) {
         let rested = self
             .last_catch_up
@@ -1125,6 +1193,24 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
 
     fn penalize(&mut self, peer: PeerId, offence: Offence) {
         self.effects.push(Effect::Penalize { peer, offence });
+    }
+}
+
+/// A stable name for each kind of pipeline refusal, as [`Status::refused_by`] counts them.
+pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
+    match refusal {
+        PipelineRefusal::Undecodable(_) => "undecodable",
+        PipelineRefusal::Duplicate => "duplicate",
+        PipelineRefusal::NotMember(_) => "not_member",
+        PipelineRefusal::OutsideWindow { .. } => "outside_window",
+        PipelineRefusal::NoKeyForEpoch { .. } => "no_key_for_epoch",
+        PipelineRefusal::WrongSuite { .. } => "wrong_suite",
+        PipelineRefusal::BadSignature { .. } => "bad_signature",
+        PipelineRefusal::LoneProposal => "lone_proposal",
+        PipelineRefusal::NotLeader { .. } => "not_leader",
+        PipelineRefusal::WrongProposer { .. } => "wrong_proposer",
+        PipelineRefusal::Proposal(_) => "proposal",
+        PipelineRefusal::Evidence(_) => "evidence",
     }
 }
 
