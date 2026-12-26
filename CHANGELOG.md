@@ -119,6 +119,32 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       decided with. Safe by quorum intersection; at most two messages per voter and slot.
   - The validator's status counts refusals by kind and names its last proposal; `Validator`
     gains `abort` (a crash in-process) and `peer_state`.
+- **S9, what post-quantum signatures cost** (2026-12-26):
+  - Plan D31 (the three choices taken by the owner, as recommended) records how G6-T5 is
+    measured and checked.
+  - `hux-node`: `metrics` — a `Meter` with per-height cost records (the last 1,024 heights)
+    and an OpenMetrics text renderer of our own, with no new dependency. Bytes come as all bytes
+    with ML-DSA signatures and public keys as two series beside them, raw bytes only:
+    - per committed block: witnesses, the parent certificate, and owner keys in outputs;
+    - per height, consensus gossip received and published apart: the envelope's signature and
+      key, and the signatures inside the message.
+  - Verification is timed where it is spent, with a count beside each site: `envelope`,
+    `vote`, `certificate` and `witness`. Each height's wall time is reported against it.
+    `Validator::metrics` gives the text and the records.
+  - `hux-network`: a delivered gossip message carries the time its envelope's signature check
+    took (`NodeEvent::Gossip::verified_in`).
+  - `hux-state`: `Validation` reports the witness verifications of a block check and their CPU
+    time, and `Ledger::apply_block_on` reports those of an apply, which checks the block again.
+  - **G6-T5** (`hux-node/tests/gate.rs`): four validators with transactions and an observing
+    peer.
+    - Each validator's per-height block figures sum to a recount over the blocks in its own
+      ledger.
+    - Its published traffic equals what the observer recounts, with its own decoding, of the
+      messages that validator authored.
+    - The gate prints each validator's table and OpenMetrics text.
+  - Deterministic tests beside it recount every decided block and every check of it (including
+    recovery and catch-up), and every signature in each kind of consensus message; a validator
+    alone, whose every publish is refused, counts nothing as published.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
