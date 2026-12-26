@@ -3,7 +3,7 @@
 //!
 //! | Gate test | The fault | What must hold | Test |
 //! |---|---|---|---|
-//! | G6-T1 | one validator of four two-faced: block to one half, `nil` to the other; two blocks as leader | agreement; the chain moves; every honest node keeps evidence naming it, and only it | `g6_t1_a_two_faced_validator_cannot_split_the_chain` |
+//! | G6-T1 | one validator of four two-faced: block to one half, `nil` to the other; two blocks as leader | agreement; the chain moves; every honest node keeps evidence naming it, and only it, and records no invalid proposal (D34) | `g6_t1_a_two_faced_validator_cannot_split_the_chain` |
 //! | G6-T2 | a 2 \| 2 partition | no tip moves while it lasts; after it heals the chain goes on and agrees | `g6_t2_a_partition_stalls_the_chain_and_healing_resumes_it` |
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
@@ -167,6 +167,12 @@ async fn g6_t1_a_two_faced_validator_cannot_split_the_chain() {
             offenders,
             BTreeSet::from([adversary.id]),
             "evidence names the adversary and only it"
+        );
+        // Its two blocks are valid: equivocation is evidence, never an invalid proposal (D34).
+        assert_eq!(
+            node.invalid_proposals().await.unwrap(),
+            Vec::new(),
+            "a valid block is never recorded as an invalid proposal"
         );
     }
     assert!(

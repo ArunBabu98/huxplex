@@ -13,6 +13,7 @@
 //! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
 //! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
 //! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
 //! | a refused message costs its gossip author, by what was wrong; a repeat costs nothing | `refusals_cost_the_author_not_the_relay` |
@@ -438,6 +439,52 @@ fn a_block_the_ledger_refuses_gets_a_nil_prevote() {
     block.header.state_root = [0xEE; 32];
     verdict.propose(&block);
     assert_eq!(verdict.deliver(block.id(), block), Some(BlockId([0; 32])));
+}
+
+#[test]
+fn d34_an_invalid_proposal_is_recorded_with_why() {
+    // A valid block: nothing recorded.
+    let mut verdict = Verdict::new();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+    assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
+    assert_eq!(verdict.engine.status().invalid_proposals, 0);
+
+    // A short parent certificate, then a root the ledger refuses: each recorded, with why.
+    for (short, why) in [(true, "the parent certificate"), (false, "the ledger")] {
+        let mut verdict = Verdict::new();
+        let mut block = verdict.block(verdict.genesis_certificate(if short { 2 } else { 3 }));
+        if !short {
+            block.header.state_root = [0xEE; 32];
+        }
+        verdict.propose(&block);
+        assert_eq!(
+            verdict.deliver(block.id(), block.clone()),
+            Some(BlockId::NIL)
+        );
+        let records = verdict.engine.invalid_proposals().unwrap();
+        assert_eq!(records.len(), 1, "{why}");
+        let record = &records[0];
+        assert_eq!(record.header, block.header);
+        let leader = &verdict.chain.keys[verdict.leader];
+        assert_eq!(
+            (
+                record.pre_prepare.voter,
+                record.pre_prepare.height,
+                record.pre_prepare.round
+            ),
+            (leader.id, 1, 0),
+            "the record names the leader's slot"
+        );
+        assert_eq!(record.pre_prepare.phase, VotePhase::PrePrepare);
+        assert!(
+            record.reason.starts_with(why),
+            "the reason says what was wrong: {:?}",
+            record.reason
+        );
+        assert_eq!(verdict.engine.status().invalid_proposals, 1);
+    }
 }
 
 #[test]

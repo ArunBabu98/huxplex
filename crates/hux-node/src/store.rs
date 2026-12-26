@@ -2,7 +2,8 @@
 //! D13, D26).
 //!
 //! What a validator must not forget across a crash, besides what the ledger's store and the
-//! signer's log keep: the last decision, the proposals it made, and the evidence it saw. Its own
+//! signer's log keep: the last decision, the proposals it made, the evidence it saw, and the
+//! invalid proposals it refused (D34). Its own
 //! redb file beside the ledger's (D13), so neither store's format changes for the other.
 //!
 //! # What is written when (D26)
@@ -13,6 +14,7 @@
 //! | before the signer signs an own `PrePrepare` | [`ConsensusStore::save_block`]: the proposed block | a restarted proposer still holds the block its signature names |
 //! | after it signs | [`ConsensusStore::save_proposal`]: the envelope | a restarted proposer re-broadcasts the **same** proposal (G6-T3) |
 //! | evidence detected or received | [`ConsensusStore::save_evidence`] | evidence is persisted and exported (D5) |
+//! | a proposed block judged invalid | [`ConsensusStore::save_invalid_proposal`]: the leader's `PrePrepare`, the header and why | invalid proposals are recorded locally (D5, D34) |
 //!
 //! Blocks fetched from other validators are not kept: they can be fetched again, and losing
 //! them costs liveness only.
@@ -28,6 +30,7 @@
 //! | `blocks` | `(height u64, block id [u8; 32])` | an own proposed block, canonical |
 //! | `proposals` | `(height u64, round u32)` | an own proposal envelope, as its canonical `ConsensusMessage` |
 //! | `evidence` | `(height u64, round u32, phase u8, offender [u8; 32])` | the evidence, canonical |
+//! | `invalid_proposals` | `(height u64, round u32)`, the leader's slot | the `PrePrepare` and the header, each canonical, and the reason as UTF-8 |
 //! | `meta` | `"format"`, `"network"`, `"chain_spec"` | [`FORMAT`]; the network's wire code, 1 B; the chain spec's id, 32 B |
 //!
 //! A store belongs to one network and one chain spec, and opening it for another is refused
@@ -41,8 +44,8 @@ use hux_crypto::context::Network;
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockId, CommittedBlock, ConsensusMessage, Evidence, Hash32, ProposalEnvelope,
-        QuorumCertificate,
+        Block, BlockHeader, BlockId, CommittedBlock, ConsensusMessage, Evidence, Hash32,
+        ProposalEnvelope, QuorumCertificate, Vote, VotePhase,
     },
 };
 use redb::{Database, Durability, ReadableTable, backends::InMemoryBackend};
@@ -63,11 +66,36 @@ pub mod tables {
     /// Evidence by the offender's slot: `(height, round, phase code, offender)`.
     pub const EVIDENCE: TableDefinition<(u64, u32, u8, [u8; 32]), &[u8]> =
         TableDefinition::new("evidence");
+    /// A row of [`INVALID_PROPOSALS`]: the canonical `PrePrepare`, the canonical header, and the
+    /// reason as UTF-8.
+    pub type InvalidProposalRow = (&'static [u8], &'static [u8], &'static str);
+    /// Invalid proposals by the leader's slot, `(height, round)`: the `PrePrepare`, the header
+    /// and the reason (D34).
+    pub const INVALID_PROPOSALS: TableDefinition<(u64, u32), InvalidProposalRow> =
+        TableDefinition::new("invalid_proposals");
     /// The format, the network and the chain spec.
     pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 }
 
-use tables::{BLOCKS, EVIDENCE, META, PROPOSALS, TIP};
+use tables::{BLOCKS, EVIDENCE, INVALID_PROPOSALS, META, PROPOSALS, TIP};
+
+/// A proposal this validator refused as invalid, recorded locally (D5, D34).
+///
+/// The leader's signed `PrePrepare` makes the record attributable: it proves that the leader of
+/// `(height, round)` proposed the block the header describes. It is **not** evidence another node
+/// can check with the validator set alone, as a double sign is: whether a block is valid depends
+/// on the ledger's state at its height, so the record is kept for this operator and the research
+/// data, never gossiped and never slashed (ADR-0026 §5). The body is not kept: a block may be
+/// 16 MiB, and the header names it by `BlockId` and `tx_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidProposal {
+    /// The leader's signed `PrePrepare` for the block.
+    pub pre_prepare: Vote,
+    /// The proposed block's header: its id is the `PrePrepare`'s block.
+    pub header: BlockHeader,
+    /// Why the block was judged invalid, as the engine described it.
+    pub reason: String,
+}
 
 const TIP_KEY: &str = "tip";
 const META_FORMAT: &str = "format";
@@ -147,6 +175,7 @@ impl ConsensusStore {
                     txn.open_table(BLOCKS).map_err(backend)?;
                     txn.open_table(PROPOSALS).map_err(backend)?;
                     txn.open_table(EVIDENCE).map_err(backend)?;
+                    txn.open_table(INVALID_PROPOSALS).map_err(backend)?;
                 }
                 txn.commit().map_err(backend)?;
             }
@@ -353,4 +382,90 @@ impl ConsensusStore {
         }
         Ok(kept)
     }
+
+    /// Records `proposal` under its leader's slot, `(height, round)`. Returns whether it is
+    /// new: the first record per slot is kept, so a leader that equivocates with many invalid
+    /// blocks in one round costs one row, and the rows grow only with rounds actually held.
+    ///
+    /// Refuses, as [`ConsensusStoreError::Corrupt`], a record that is not what the engine
+    /// records: a `PrePrepare` whose block is the header's.
+    pub fn save_invalid_proposal(
+        &mut self,
+        proposal: &InvalidProposal,
+    ) -> Result<bool, ConsensusStoreError> {
+        check_invalid_proposal(proposal)?;
+        let vote = &proposal.pre_prepare;
+        let key = (vote.height, vote.round);
+        let (pre_prepare, header) = (vote.encode(), proposal.header.encode());
+        let txn = self.begin_write()?;
+        let new = {
+            let mut table = txn.open_table(INVALID_PROPOSALS).map_err(backend)?;
+            if table.get(key).map_err(backend)?.is_some() {
+                false
+            } else {
+                table
+                    .insert(
+                        key,
+                        (
+                            pre_prepare.as_slice(),
+                            header.as_slice(),
+                            proposal.reason.as_str(),
+                        ),
+                    )
+                    .map_err(backend)?;
+                true
+            }
+        };
+        if new {
+            txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
+        }
+        Ok(new)
+    }
+
+    /// Every invalid proposal recorded, in slot order. A row that does not decode, or whose
+    /// `PrePrepare` is not for its slot or its header, is refused as corrupt.
+    pub fn invalid_proposals(&self) -> Result<Vec<InvalidProposal>, ConsensusStoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(INVALID_PROPOSALS).map_err(backend)?;
+        let mut kept = Vec::new();
+        for row in table.iter().map_err(backend)? {
+            let (key, value) = row.map_err(backend)?;
+            let (height, round) = key.value();
+            let (pre_prepare, header, reason) = value.value();
+            let corrupt = |what: &str| {
+                ConsensusStoreError::Corrupt(format!(
+                    "the invalid proposal at ({height}, {round}): {what}"
+                ))
+            };
+            let proposal = InvalidProposal {
+                pre_prepare: Vote::decode(pre_prepare).map_err(|e| corrupt(&e.to_string()))?,
+                header: BlockHeader::decode(header).map_err(|e| corrupt(&e.to_string()))?,
+                reason: reason.to_owned(),
+            };
+            check_invalid_proposal(&proposal).map_err(|e| corrupt(&e.to_string()))?;
+            if (proposal.pre_prepare.height, proposal.pre_prepare.round) != (height, round) {
+                return Err(corrupt("stored under another slot"));
+            }
+            kept.push(proposal);
+        }
+        Ok(kept)
+    }
+}
+
+/// What every recorded invalid proposal is: a `PrePrepare` for the block its header describes.
+fn check_invalid_proposal(proposal: &InvalidProposal) -> Result<(), ConsensusStoreError> {
+    let vote = &proposal.pre_prepare;
+    if vote.phase != VotePhase::PrePrepare {
+        return Err(ConsensusStoreError::Corrupt(
+            "an invalid proposal's vote is not a PrePrepare".into(),
+        ));
+    }
+    if vote.block_id != proposal.header.id() || vote.height != proposal.header.height {
+        return Err(ConsensusStoreError::Corrupt(
+            "an invalid proposal's PrePrepare is not for its header".into(),
+        ));
+    }
+    Ok(())
 }

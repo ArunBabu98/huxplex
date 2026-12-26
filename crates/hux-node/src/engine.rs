@@ -39,6 +39,12 @@
 //! *names* the tip), and the ledger's `check_block` accepts it. A body fetched for a header must
 //! have the header's id and `tx_root`; one that does not costs the peer that sent it.
 //!
+//! A block judged invalid gets a `nil` prevote from the core, and is recorded locally (D5, D34):
+//! the leader's `PrePrepare` that proposed it, its header and why, under the leader's slot in the
+//! consensus store ([`InvalidProposal`]). The record is for this operator and the research data,
+//! never gossiped: whether a block is valid depends on the ledger, so no other node could check it
+//! with the validator set alone, as it can a double sign.
+//!
 //! # Gossip and a node behind (D26, D11)
 //!
 //! Every `rebroadcast` interval the engine re-publishes its own messages at the current height
@@ -92,7 +98,7 @@ use hux_types::{
 use crate::{
     mempool::{Caps, Mempool, Refusal as MempoolRefusal},
     metrics::{Meter, Site, Verifications},
-    store::{ConsensusStore, ConsensusStoreError},
+    store::{ConsensusStore, ConsensusStoreError, InvalidProposal},
 };
 
 /// Checked messages held for the next height at most. Beyond it a message is dropped: its
@@ -200,6 +206,8 @@ pub struct Status {
     pub mempool: usize,
     /// Evidence kept.
     pub evidence: usize,
+    /// Invalid proposals recorded (D34).
+    pub invalid_proposals: usize,
     /// Consensus messages the pipeline refused, duplicates and window misses included.
     pub refused: u64,
     /// The same refusals by kind ([`refusal_kind`]'s names): what G6-T4 counts.
@@ -278,6 +286,9 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     candidates: BTreeMap<BlockId, Block>,
     /// Where to fetch the current height's bodies from, learnt from envelopes.
     sources: BTreeMap<BlockId, Sources>,
+    /// The first `PrePrepare` and header seen for each block proposed at the current height:
+    /// what an invalid proposal's record is made of (D34). Kept beside `sources`, and as many.
+    proposals: BTreeMap<BlockId, (Vote, BlockHeader)>,
     /// Blocks the core asked to validate whose bodies are not held yet.
     awaiting: BTreeSet<BlockId>,
     /// Checked messages for a height the core has not started, with who delivered them.
@@ -298,6 +309,7 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     unsigned: u64,
     proposed: Option<(u64, u32, BlockId)>,
     evidence: usize,
+    invalid_proposals: usize,
     /// Set when the engine failed inside a call that cannot return the error (a catch-up's
     /// apply); the driver checks it and stops.
     fault: Option<String>,
@@ -409,6 +421,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             value_wanted: None,
             candidates: BTreeMap::new(),
             sources: BTreeMap::new(),
+            proposals: BTreeMap::new(),
             awaiting: BTreeSet::new(),
             buffered: Vec::new(),
             ahead: BTreeMap::new(),
@@ -424,10 +437,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             proposed: None,
             unsigned: 0,
             evidence: 0,
+            invalid_proposals: 0,
             fault: None,
             meter,
         };
         engine.evidence = engine.store.evidence()?.len();
+        engine.invalid_proposals = engine.store.invalid_proposals()?.len();
         if engine.tip_commit.is_none() && engine.tip.height == 0 {
             engine.sign_genesis(now)?;
         }
@@ -488,6 +503,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(self.store.evidence()?)
     }
 
+    /// The invalid proposals recorded, in slot order (D34).
+    pub fn invalid_proposals(&self) -> Result<Vec<InvalidProposal>, EngineError> {
+        Ok(self.store.invalid_proposals()?)
+    }
+
     /// A failure inside [`Self::apply_committed`], which cannot stop the catch-up loop itself.
     pub fn fault(&self) -> Option<&str> {
         self.fault.as_deref()
@@ -502,6 +522,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             certified: self.tip_commit.is_some(),
             mempool: self.mempool.len(),
             evidence: self.evidence,
+            invalid_proposals: self.invalid_proposals,
             refused: self.refused,
             refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
@@ -786,6 +807,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.core = None;
         self.candidates.clear();
         self.sources.clear();
+        self.proposals.clear();
         self.awaiting.clear();
         self.ahead.clear();
         self.catch_up_turn = 0;
@@ -841,6 +863,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let input = match checked {
             Checked::Proposal { proposal, header } => {
                 self.learn_sources(relay, &header);
+                self.proposals
+                    .entry(header.id())
+                    .or_insert_with(|| (proposal.vote().clone(), header));
                 Input::Proposal(proposal)
             }
             Checked::Vote(vote) => Input::Vote(vote),
@@ -1118,26 +1143,67 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// Whether `block` is a valid value for the current height (the module documentation's
-    /// rules). Adopts its parent certificate as the tip's if that is still missing.
+    /// rules), recording it if not (D34). Adopts its parent certificate as the tip's if that is
+    /// still missing.
     fn judge(&mut self, block: &Block) -> Result<bool, EngineError> {
-        if block.header.height != self.height() || !self.set.contains(&block.header.proposer) {
-            return Ok(false);
+        match self.assess(block)? {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                self.record_invalid(block.id(), reason)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Records the proposal of `id` as invalid for `reason`, if an envelope for it was seen at
+    /// this height; the first record per leader's slot is kept (D34). An own block judged
+    /// invalid has no envelope from another validator and is not recorded: that is this node's
+    /// fault, not a leader's.
+    fn record_invalid(&mut self, id: BlockId, reason: String) -> Result<(), EngineError> {
+        let Some((pre_prepare, header)) = self.proposals.get(&id) else {
+            return Ok(());
+        };
+        let record = InvalidProposal {
+            pre_prepare: pre_prepare.clone(),
+            header: header.clone(),
+            reason,
+        };
+        if self.store.save_invalid_proposal(&record)? {
+            self.invalid_proposals += 1;
+        }
+        Ok(())
+    }
+
+    /// The module documentation's rules for a valid block: `Ok(Ok(()))` if `block` is valid,
+    /// `Ok(Err(reason))` if not, and an error only for this node's own failures. Adopts the
+    /// block's parent certificate as the tip's if that is still missing.
+    fn assess(&mut self, block: &Block) -> Result<Result<(), String>, EngineError> {
+        if block.header.height != self.height() {
+            return Ok(Err(format!(
+                "the block is for height {}, not {}",
+                block.header.height,
+                self.height()
+            )));
+        }
+        if !self.set.contains(&block.header.proposer) {
+            return Ok(Err("the block's proposer is not a validator".into()));
         }
         let Some(parent) = block.qc.clone() else {
-            return Ok(false);
+            return Ok(Err("the block carries no parent certificate".into()));
         };
         // Its signatures and quorum here; that it names the tip is the ledger's check 3.
         let start = Instant::now();
         let parent = verify_qc(&self.set, parent, VotePhase::Commit);
         self.meter.judged(block.id(), start.elapsed());
-        let Ok(parent) = parent else {
-            return Ok(false);
+        let parent = match parent {
+            Ok(parent) => parent,
+            Err(e) => return Ok(Err(format!("the parent certificate: {e}"))),
         };
         let (checked, validation) = self.ledger.check_block_on(block, self.ledger.workers());
         self.meter.checked(block.id(), &validation);
         match checked {
             Ok(_) => {}
-            Err(BlockError::Invalid(_)) => return Ok(false),
+            Err(BlockError::Invalid(why)) => return Ok(Err(format!("the ledger: {why}"))),
             Err(BlockError::Store(e)) => return Err(e.into()),
         }
         if self.tip_commit.is_none() {
@@ -1152,7 +1218,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.tip_commit = Some(commit);
             self.tip_votes.clear();
         }
-        Ok(true)
+        Ok(Ok(()))
     }
 
     /// The pipeline's check of a consensus message at the current height, timed for the meter

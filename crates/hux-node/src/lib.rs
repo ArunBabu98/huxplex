@@ -26,4 +26,4 @@ pub use engine::{
 pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
 pub use metrics::{BlockCost, Bytes, HeightCost, Meter, Report, Site, Verifications};
 pub use node::{NodeFault, Parts, Validator, ValidatorConfig};
-pub use store::{ConsensusStore, ConsensusStoreError};
+pub use store::{ConsensusStore, ConsensusStoreError, InvalidProposal};

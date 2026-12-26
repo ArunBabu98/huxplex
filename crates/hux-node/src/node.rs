@@ -53,7 +53,7 @@ use crate::{
     engine::{Effect, Engine, EngineConfig, EngineError, Now, Status},
     mempool::Refusal,
     metrics::{Bytes, Report, envelope_bytes},
-    store::ConsensusStore,
+    store::{ConsensusStore, InvalidProposal},
 };
 
 /// How a validator joins the network, besides its engine's configuration.
@@ -105,6 +105,7 @@ pub enum NodeFault {
 enum Command {
     Submit(Vec<u8>, oneshot::Sender<Result<TxId, Refusal>>),
     Evidence(oneshot::Sender<Result<Vec<Evidence>, String>>),
+    InvalidProposals(oneshot::Sender<Result<Vec<InvalidProposal>, String>>),
     Metrics(oneshot::Sender<Report>),
     Stop,
 }
@@ -223,6 +224,18 @@ where
             .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
     }
 
+    /// The invalid proposals the validator recorded, in slot order (D34): kept locally, never
+    /// gossiped.
+    pub async fn invalid_proposals(&self) -> Result<Vec<InvalidProposal>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::InvalidProposals(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await
+            .map_err(|_| NodeFault::Lost)?
+            .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+
     /// What verifying has cost this validator: the OpenMetrics text and the per-height records
     /// (S9, D31).
     pub async fn metrics(&self) -> Result<Report, NodeFault> {
@@ -319,6 +332,10 @@ where
                     }
                     Some(Command::Evidence(reply)) => {
                         let _ = reply.send(self.engine.evidence().map_err(|e| e.to_string()));
+                    }
+                    Some(Command::InvalidProposals(reply)) => {
+                        let _ = reply
+                            .send(self.engine.invalid_proposals().map_err(|e| e.to_string()));
                     }
                     Some(Command::Metrics(reply)) => {
                         let _ = reply.send(self.engine.meter().report());

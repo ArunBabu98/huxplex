@@ -9,6 +9,7 @@
 //! | a decision drops own blocks and proposals at or below its height | `a_decision_drops_what_it_settles` |
 //! | own proposals come back by height, in round order | `proposals_come_back_in_round_order` |
 //! | evidence is kept once per slot | `evidence_is_kept_once_per_slot` |
+//! | an invalid proposal is kept once per leader's slot, survives a reopen, and must be a `PrePrepare` for its header (D34) | `d34_an_invalid_proposal_is_kept_once_per_slot` |
 
 mod common;
 
@@ -17,7 +18,7 @@ use hux_crypto::{
     context::Network,
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
-use hux_node::{ConsensusStore, ConsensusStoreError};
+use hux_node::{ConsensusStore, ConsensusStoreError, InvalidProposal};
 use hux_state::ledger::Proposal;
 use hux_types::consensus::{
     Block, BlockId, CommittedBlock, DoubleSign, Evidence, ProposalEnvelope, QuorumCertificate,
@@ -249,4 +250,53 @@ fn evidence_is_kept_once_per_slot() {
     assert!(!store.save_evidence(&other).unwrap());
     drop(store);
     assert_eq!(fixture.open().evidence().unwrap(), vec![evidence]);
+}
+
+#[test]
+fn d34_an_invalid_proposal_is_kept_once_per_slot() {
+    let fixture = Fixture::new("invalid");
+    let record = |block: &Block, round: u32, reason: &str| InvalidProposal {
+        pre_prepare: fixture.envelope(block, round).pre_prepare().clone(),
+        header: block.header.clone(),
+        reason: reason.into(),
+    };
+    let (first, second) = (fixture.block_at(5), fixture.block_at(6));
+    let kept = [
+        record(&first, 2, "the ledger: a bad root"),
+        record(&second, 0, "no parent"),
+    ];
+    let mut store = fixture.open();
+    // Saved out of slot order; read back in it.
+    assert!(store.save_invalid_proposal(&kept[1]).unwrap());
+    assert!(store.save_invalid_proposal(&kept[0]).unwrap());
+    // Another block in a kept slot is not kept: the first record per slot stays.
+    let mut other = fixture.block_at(5);
+    other.header.timestamp += 1;
+    assert!(
+        !store
+            .save_invalid_proposal(&record(&other, 2, "another"))
+            .unwrap()
+    );
+    // A vote that is not a PrePrepare, or not for the header, is not a record.
+    let mut prevote = kept[0].clone();
+    prevote.pre_prepare.phase = VotePhase::Prepare;
+    let mut elsewhere = kept[0].clone();
+    elsewhere.header = second.header.clone();
+    for wrong in [prevote, elsewhere] {
+        assert!(matches!(
+            store.save_invalid_proposal(&wrong),
+            Err(ConsensusStoreError::Corrupt(_))
+        ));
+    }
+    // A decision does not settle a record: it is kept past its height, as evidence is.
+    store
+        .set_tip(&CommittedBlock {
+            block: fixture.block_at(9),
+            commit: Fixture::certificate(&fixture.chain, 9, 0, VotePhase::Commit, BlockId([9; 32])),
+        })
+        .unwrap();
+    drop(store);
+    let store = fixture.open();
+    // In slot order: (5, 2), then (6, 0).
+    assert_eq!(store.invalid_proposals().unwrap(), kept.to_vec());
 }
