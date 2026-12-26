@@ -32,7 +32,7 @@ use std::{
 use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
 use hux_network::{
     message::GossipMessage,
-    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle},
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport},
     peer::PeerId,
     peers::{Offence, PeerState},
     sync::catch_up,
@@ -249,6 +249,12 @@ where
     /// What this node's peer table says of `peer`: whether it is connected, or banned.
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeFault> {
         Ok(self.node.peer_state(peer).await?)
+    }
+
+    /// What this node's network knows of `peer`: its state, connections and GossipSub's view
+    /// ([`hux_network::node::PeerReport`]), for diagnosis.
+    pub async fn peer_report(&self, peer: PeerId) -> Result<PeerReport, NodeFault> {
+        Ok(self.node.peer_report(peer).await?)
     }
 
     /// Crashes the validator: its task is cancelled where it stands, and nothing graceful

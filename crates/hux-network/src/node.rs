@@ -31,7 +31,7 @@
 //!
 //! | What | Bound |
 //! |---|---|
-//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, two per peer (`connection_limits`); see also *Reconnection* below |
+//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, [`MAX_CONNECTIONS_PER_PEER`] per peer (`connection_limits`); see also *Reconnection* below |
 //! | Dials driven by discovery | only while fewer than [`NodeConfig::target_peers`] are connected |
 //! | Events awaiting the application | [`NodeConfig::event_buffer`]; beyond it events are **dropped**, never queued |
 //! | The peer table | disconnected peers forgotten after `PeerPolicy::forget_after` |
@@ -61,7 +61,14 @@
 //!   same peer means that one is stale: every connection to the peer is closed, so the next
 //!   connection is the first on both sides;
 //! - if the oldest connection to a peer closes while younger ones stay open, they never carried
-//!   the subscriptions, and the same happens: so no connection that missed them outlives it.
+//!   the subscriptions, and the same happens: so no connection that missed them outlives it;
+//! - a connection to or from a peer that the per-peer limit refuses, while this node holds
+//!   [`MAX_CONNECTIONS_PER_PEER`] connections to it and the oldest is older than
+//!   [`REPLACE_AFTER`], is the first rule's case hidden by the limit, and the same happens (plan
+//!   D35). A peer that crashed while holding two connections here, as a simultaneous dial
+//!   leaves it, would otherwise be refused until both dead connections time out: no new
+//!   connection is ever established for the first rule to see. The G6 soak found it, a
+//!   restarted validator heard by no one for longer than a cycle.
 //!
 //! The peer is then found again as it was first: Kademlia's periodic bootstrap, every 5 s on
 //! both sides, dials the peers in its table that are not connected.
@@ -97,7 +104,9 @@ use libp2p::{
         self, InboundRequestId, OutboundFailure, OutboundRequestId, ProtocolSupport,
         ResponseChannel,
     },
-    swarm::{ConnectionId, NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
+    swarm::{
+        ConnectionId, DialError, ListenError, NetworkBehaviour, SwarmEvent, dial_opts::DialOpts,
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -140,8 +149,28 @@ pub struct NodeConfig {
     pub event_buffer: usize,
 }
 
+/// What a node knows of one peer ([`NodeHandle::peer_report`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerReport {
+    /// The peer table's state.
+    pub state: PeerState,
+    /// How long ago each established connection to the peer was established, oldest first.
+    pub connection_ages: Vec<Duration>,
+    /// GossipSub's score for the peer, `None` if GossipSub does not know it.
+    pub gossip_score: Option<f64>,
+    /// The topics GossipSub knows the peer subscribes to: empty for a connected peer means its
+    /// subscriptions never arrived (see *Reconnection*).
+    pub subscribed: Vec<String>,
+    /// The topics whose mesh, on this node, holds the peer.
+    pub mesh: Vec<String>,
+}
+
 /// Connections allowed to sit in the TLS handshake at once.
 pub const MAX_PENDING_INCOMING: u32 = 64;
+
+/// Connections established to one peer at most: two, not one, because simultaneous dials in
+/// both directions are normal between peers (see *Reconnection* for what a full peer means).
+pub const MAX_CONNECTIONS_PER_PEER: u32 = 2;
 
 /// How much younger than the oldest open connection to a peer a new one must be for the oldest
 /// to count as stale (see *Reconnection*). The two connections of a simultaneous dial complete
@@ -232,6 +261,8 @@ enum Command {
     ConnectedPeers(oneshot::Sender<Vec<PeerId>>),
     RoutingTable(oneshot::Sender<Vec<PeerId>>),
     PeerState(PeerId, oneshot::Sender<PeerState>),
+    Connections(PeerId, oneshot::Sender<usize>),
+    PeerReport(PeerId, oneshot::Sender<PeerReport>),
     RequestBlocks(
         PeerId,
         BlockRequest,
@@ -296,8 +327,7 @@ impl Node {
         let limits = ConnectionLimits::default()
             .with_max_established(Some(config.max_peers))
             .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
-            // Two, not one: simultaneous dials in both directions are normal between peers.
-            .with_max_established_per_peer(Some(2));
+            .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER));
         let behaviour = Behaviour {
             limits: connection_limits::Behaviour::new(limits),
             blocked: allow_block_list::Behaviour::default(),
@@ -449,6 +479,20 @@ impl NodeHandle {
 
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeError> {
         self.request(|tx| Command::PeerState(peer, tx)).await
+    }
+
+    /// What this node knows of `peer`: its peer-table state, its connections' ages, and
+    /// GossipSub's view (score, subscriptions, mesh). For diagnosis: a test's stall report, or
+    /// an operator asking why a connected peer is not heard.
+    pub async fn peer_report(&self, peer: PeerId) -> Result<PeerReport, NodeError> {
+        self.request(|tx| Command::PeerReport(peer, tx)).await
+    }
+
+    /// How many connections to `peer` are established now: at most
+    /// [`MAX_CONNECTIONS_PER_PEER`]. What a test or an operator reads to see a simultaneous dial,
+    /// or a dead connection still held (see *Reconnection*).
+    pub async fn connections(&self, peer: PeerId) -> Result<usize, NodeError> {
+        self.request(|tx| Command::Connections(peer, tx)).await
     }
 
     /// Asks `peer` for blocks on the block protocol and waits for its answer, at most
@@ -707,6 +751,13 @@ impl Driver {
             Command::PeerState(peer, reply) => {
                 let _ = reply.send(self.peers.state(&peer));
             }
+            Command::Connections(peer, reply) => {
+                let open = self.connections.get(&peer.to_libp2p()).map_or(0, Vec::len);
+                let _ = reply.send(open);
+            }
+            Command::PeerReport(peer, reply) => {
+                let _ = reply.send(self.peer_report(peer));
+            }
             Command::RequestBlocks(peer, request, reply) => {
                 let id = self
                     .swarm
@@ -768,6 +819,58 @@ impl Driver {
     /// *Reconnection*).
     fn start_over(&mut self, peer: libp2p::PeerId) {
         let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// What this node knows of `peer`, from its own tables and GossipSub's.
+    fn peer_report(&self, peer: PeerId) -> PeerReport {
+        let remote = peer.to_libp2p();
+        let now = Instant::now();
+        let gossipsub = &self.swarm.behaviour().gossipsub;
+        let mut subscribed: Vec<String> = gossipsub
+            .all_peers()
+            .filter(|(p, _)| **p == remote)
+            .flat_map(|(_, topics)| topics.into_iter().map(|t| t.as_str().to_owned()))
+            .collect();
+        subscribed.sort();
+        let mut mesh: Vec<String> = gossipsub
+            .topics()
+            .filter(|topic| gossipsub.mesh_peers(topic).any(|p| *p == remote))
+            .map(|topic| topic.as_str().to_owned())
+            .collect();
+        mesh.sort();
+        PeerReport {
+            state: self.peers.state(&peer),
+            connection_ages: self
+                .connections
+                .get(&remote)
+                .map(|open| open.iter().map(|(_, at)| now.duration_since(*at)).collect())
+                .unwrap_or_default(),
+            gossip_score: gossipsub.peer_score(&remote),
+            subscribed,
+            mesh,
+        }
+    }
+
+    /// A connection to or from `peer` was refused by a behaviour. If this node is full for the
+    /// peer, holding [`MAX_CONNECTIONS_PER_PEER`] connections to it the oldest of which is older
+    /// than [`REPLACE_AFTER`], the refusal is the per-peer limit hiding a lost connection, and
+    /// the node starts over with the peer (*Reconnection*, the third rule; plan D35).
+    ///
+    /// Inbound, the peer is authenticated before the limit is checked, so no one can make a
+    /// node drop another's connections. A banned peer holds no connections, so its refusals
+    /// change nothing.
+    fn refused(&mut self, peer: libp2p::PeerId, now: Instant) {
+        let Some(open) = self.connections.get(&peer) else {
+            return;
+        };
+        let full = open.len() >= MAX_CONNECTIONS_PER_PEER as usize;
+        if full
+            && open
+                .first()
+                .is_some_and(|(_, at)| now.duration_since(*at) > REPLACE_AFTER)
+        {
+            self.start_over(peer);
+        }
     }
 
     fn penalize(&mut self, peer: PeerId, offence: Offence) {
@@ -847,10 +950,19 @@ impl Driver {
                     self.emit(NodeEvent::PeerDisconnected(peer));
                 }
             }
+            SwarmEvent::IncomingConnectionError {
+                peer_id: Some(peer),
+                error: ListenError::Denied { .. },
+                ..
+            } => self.refused(peer, now),
             SwarmEvent::OutgoingConnectionError {
                 peer_id: Some(peer),
+                error,
                 ..
             } => {
+                if let DialError::Denied { .. } = error {
+                    self.refused(peer, now);
+                }
                 if let Some(peer) = PeerId::from_libp2p(&peer) {
                     if !self.swarm.is_connected(&peer.to_libp2p()) {
                         self.peers.disconnected(peer, true, now);
