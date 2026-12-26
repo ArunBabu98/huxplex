@@ -25,7 +25,7 @@ prose, not a normative requirement.
 | [01 — Data model & encoding](01-data-model-and-encoding.md) | Canonical types, postcard codec, versioning, determinism rules | 🟢 implemented: the `Codec` and wire types (G2a), the consensus types frozen with golden vectors (G2b), `tx_root` and weight accounting (G3) |
 | [02 — Cryptography](02-cryptography-spec.md) | ML-DSA-44 / ML-KEM-768 / HKDF / SHAKE / BIP32, the **context-string registry**, key sizes, test vectors | 🟢 mostly implemented — this spec is derived from `src/crypto` and `src/network` |
 | [03 — HRM state transition](03-hrm-state-transition.md) | Resources, nullifiers, validity predicates, the transition function, parallel validation | 🟢 implemented for a single shard: signature logic (G3, `crates/hux-state`, CI run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)), program logic and parallel validation (G4, CI run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)) |
-| [04 — Consensus](04-consensus-spec.md) | Q-BFT messages, phases, the block-phase context strings, slashing conditions | 🟡 specified, unbuilt |
+| [04 — Consensus](04-consensus-spec.md) | Validator identity and vote keys, the messages, verification, the Tendermint core over the frozen phases, the signer, the node, evidence | 🟢 implemented (G6, `crates/hux-consensus`, `hux-signer`, `hux-node`; written from the code); closes with the CI run on the matrix |
 | [05 — Network wire protocol](05-network-wire-protocol.md) | Handshake sequence, peer lifecycle, gossip/DHT framing | 🟢 implemented (G5, `crates/hux-network`, closed 2026-10-08) |
 | [06 — v1 scope contract](06-v1-scope.md) | The frozen "Definition of Done" for v1 — what is in, what is explicitly out | 🟡 the anti-scope-creep contract |
 | [07 — Connector protocol (HCP/1)](07-connector-protocol.md) | How the substrate and agents cause and observe effects in external systems: sessions, authorization envelopes, evidence classes, event streams, profiles | 🟡 specified, unbuilt — **Phase 3–4, explicitly out of v1** |
@@ -44,6 +44,7 @@ that justify it. The specs most relevant ADRs:
 - [ADR-0014](../adr/0014-validator-key-management.md) — validator keys
 - [ADR-0024](../adr/0024-g3-ledger-foundations.md) — the G3 ledger: outputs, the sparse Merkle set, transparent v1
 - [ADR-0025](../adr/0025-g4-huxvm-foundations.md) — HuxVM: the engine, gas, programs as resources, parallel validation
+- [ADR-0026](../adr/0026-g6-consensus-foundations.md) — G6 consensus: Tendermint over the frozen phases, vote-key epochs, the signer
 
 ## Change control
 

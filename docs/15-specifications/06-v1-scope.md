@@ -33,6 +33,16 @@ A v1 release is "done" when **all** of these are true and tested:
 > below say so. G4 also measures the parallel-execution speedup the metrics box and exit
 > criterion 3 need (G4-T5), but exporting metrics is G7's, so that box stays open.
 >
+> **G6 builds consensus** (Tendermint over the frozen phases, [ADR-0026](../adr/0026-g6-consensus-foundations.md),
+> [04 — Consensus](04-consensus-spec.md)), done locally 2026-12-26 and closing in CI. Closed, it
+> ticks two boxes: the three-phase commit and the round-robin leader. It half-meets two more and
+> says so below: the signer guard and slashing (the guard and double-sign evidence are built; no
+> stake moves; invalid proposals are recorded locally, not as evidence), and key custody (the signer, its guard
+> and vote-key epochs are built; the signer is in-process). It meters the PQ signature overhead
+> and block time and renders them as OpenMetrics text (G6-T5), but serving them is G7's, so the
+> metrics box stays open. Four validators finalize blocks on real QUIC in-process; a devnet of
+> separate processes is G7's.
+>
 > The count is of boxes, not effort. The remaining boxes are G6's and G7's, among them
 > consensus, the largest and riskiest gate, so 11 of 21 overstates how far through v1 the work
 > is.
@@ -68,12 +78,23 @@ A v1 release is "done" when **all** of these are true and tested:
       is 0 because transactions carry no causal stamp
 
 ### Consensus & networking
-- [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md))
-- [ ] Anti-double-sign signer guard + slashing for double-sign and causal regression
-- [ ] Round-robin / classical-randomness leader (LB-VRF deferred)
+- [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md)):
+      **built at G6**, Tendermint over the frozen `PrePrepare`, `Prepare` and `Commit` phases, a
+      `Commit` QC per decision carried by the next block (G6-T1, T2, T4); ticked when G6 closes
+      in CI
+- [ ] Anti-double-sign signer guard + slashing for double-sign and causal regression: **half-met
+      at G6**. The guard is built and unconditional across a crash (`hux-signer`, G6-T3), and
+      double-sign evidence is detected, verified, gossiped and persisted. No stake moves (v1 has
+      no staking), and a causal regression is an invalid proposal, refused by every honest
+      validator and recorded locally, which no other node can check without the parent state
+      ([04 §10](04-consensus-spec.md))
+- [ ] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
+      `leader(h, r) = validators[(h + r) mod n]`; ticked when G6 closes in CI
 - [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
       ([05](05-network-wire-protocol.md)): G5, CI 2026-10-08
-- [ ] 3–5 nodes produce and finalize blocks on a local devnet
+- [ ] 3–5 nodes produce and finalize blocks on a local devnet: four validators finalize blocks
+      with transactions on real QUIC in one process (G6, `hux-node/tests/cluster.rs`, the soak);
+      a devnet of separate processes is G7's
 
 ### Economy (minimal, on-chain but simple)
 - [ ] Basic staking with HUX; slashing wired to the conditions above
@@ -82,10 +103,15 @@ A v1 release is "done" when **all** of these are true and tested:
       ([ADR-0007](../adr/0007-sentience-framing.md)) — it MUST NOT affect consensus
 
 ### Operability & research output
-- [ ] Validator key custody per [ADR-0014](../adr/0014-validator-key-management.md)
+- [ ] Validator key custody per [ADR-0014](../adr/0014-validator-key-management.md): **half-met
+      at G6** for the `QuorumCert` key: vote keys in height-scheduled epochs authorized by one
+      offline registration, derived per chain, held only by the signer, capped at 50,000
+      signatures and deleted when their epoch passes ([04 §2, §8](04-consensus-spec.md)). The
+      signer runs in the node's process; a remote signer is later
 - [ ] Metrics export: PQ signature overhead, block time, parallel-execution speedup, state growth.
-      The speedup is measured by G4-T5 and printed in CI on every architecture; exporting it is
-      G7's
+      The speedup is measured by G4-T5 and printed in CI on every architecture; the PQ signature
+      overhead and block time are metered per height by G6 and rendered as OpenMetrics text
+      (G6-T5); serving them is G7's
 - [ ] Basic governance parameter voting (param changes only)
 
 ## 3. Explicitly OUT of scope for v1

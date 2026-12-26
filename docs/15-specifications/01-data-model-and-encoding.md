@@ -10,7 +10,9 @@
 > wire types (G2a, `crates/hux-types`, 2026-10-07); 🟢 the consensus types (G2b, closed in CI
 > 2026-12-15); `Transaction.outputs` added at G3 · S1 (2026-12-15); 🟢 `tx_root` (§3.3) and
 > `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); 🟢 `wasm_gas` as program
-> gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)).
+> gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)); 🟢 the G6 types
+> (§3.6: registrations, the chain spec, gossip, evidence, the block protocol) built at G6, each
+> pinned by a golden vector; `ValidatorId` derived (§3).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -62,9 +64,9 @@ stated width; `[u8; 32]` is 32 raw bytes; `len ‖ …` is a varint count. Plan 
 | `suite: SuiteId` (u8) | `suite: (role: u32, version: u16)`, role **checked at decode** | rule 7; ADR-0011 rule 3′ — D2 |
 | bare `BLAKE3-256(Codec(x))` | BLAKE3 `derive_key` mode, one registered domain per hash | one byte string, two types, two unrelated hashes — D1 |
 | `proofs: [LogicProof]` beside `witnesses` | a signature proof **references** a witness by index | otherwise `TxId` covers signatures through `proofs` — D3 |
-| `proposer: PeerId`, `voter: PeerId` | `ValidatorId` — opaque 32 bytes; derivation left to G6 | a transport `PeerId` is the wrong key's identity — D5 |
+| `proposer: PeerId`, `voter: PeerId` | `ValidatorId` — 32 bytes, `SHAKE-256(identity_pk)[..32]` over the validator's SLH-DSA identity key (derived at G6, [04 §2.1](04-consensus-spec.md)) | a transport `PeerId` is the wrong key's identity — D5 |
 | `vclock: Map<ShardId\|NodeId, u64>` | `BTreeMap<ShardId, u64>` | a single-shard v1 can populate a shard key; `NodeId` was undefined |
-| `qc: QuorumCertificate` | `Option<QuorumCertificate>`, certifying the **parent** | genesis has no parent; HotStuff-2 shape (ADR-0004) — D5 |
+| `qc: QuorumCertificate` | `Option<QuorumCertificate>`, certifying the **parent** | genesis has no parent — D5. At G6 it is Tendermint's *LastCommit*: the parent's `Commit` QC, present from block 1 on, block 1 carrying the genesis certificate ([04 §3.1](04-consensus-spec.md), [ADR-0026](../adr/0026-g6-consensus-foundations.md)) |
 | `created: [Resource]` (transaction-model) | `created` commitments in the body **and** `outputs: [Resource]` after the witnesses | the body stays commitment-only (shielding-ready); the ledger still gets what it must check and store — G3 · S1, [ADR-0024](../adr/0024-g3-ledger-foundations.md) §1 |
 
 ### 3.1 HRM Resource
@@ -179,7 +181,33 @@ CausalStamp = vclock: len ‖ (shard: u16 ‖ counter: u64)…   // keys strictl
             ‖ hlc: u64
 ```
 A decoded vector clock with unsorted or repeated keys is refused as non-canonical (§1 rule 5).
-Causal regression is a slashing condition ([04-consensus-spec](04-consensus-spec.md)).
+A proposal whose stamp regresses is an invalid proposal: honest validators prevote `nil` on it,
+and each records it locally; v1 slashes nothing ([04 §10](04-consensus-spec.md)).
+
+### 3.6 The G6 consensus types
+
+Built at G6 in `hux_types::consensus` (`validator.rs`, `message.rs`, `evidence.rs`). Each is
+encoded through the `Codec` under the rules of §1, decoded canonically with a size bound, and
+checked for shape at decode, so a malformed value never exists in memory. Their byte layouts and
+the reason for each field are normative in [04-consensus-spec](04-consensus-spec.md), which this
+section does not repeat:
+
+| Type | Layout | Golden vector (`crates/hux-types/tests/consensus/`) |
+|---|---|---|
+| `ChainName` | [04 §2.3](04-consensus-spec.md) | inside `registration_v1.hex` |
+| `ValidatorRegistration` | [04 §2.3](04-consensus-spec.md) | `registration_v1.hex` |
+| `ChainSpec` | [04 §2.3](04-consensus-spec.md) | `chain_spec_v1.hex` |
+| `ProposalEnvelope`, `ConsensusMessage` | [04 §3.2](04-consensus-spec.md) | `consensus_proposal_v1.hex`, `consensus_vote_v1.hex`, `consensus_evidence_v1.hex` |
+| `Evidence` (`DoubleSign`) | [04 §3.2](04-consensus-spec.md) | `evidence_v1.hex` |
+| `BlockRequest`, `BlockResponse` | [04 §3.2](04-consensus-spec.md) | `block_request_{get,committed}_v1.hex`, `block_response_{block,none,committed}_v1.hex` |
+
+Kind codes in the tagged types are explicit and `0` is never a kind, as in `LogicProof`.
+
+**The chain-spec id and marker.** `ChainSpecId = BLAKE3-derive_key("huxplex:chain-spec:v1",
+Codec(ChainSpec))`. Genesis commits to it through one marker resource (§3.1) whose `logic_ref`
+is `H("huxplex:builtin-logic:v1", "chain-spec")`, whose `label` is the id, with quantity 0, no
+data and nonce 0. Its commitment enters the genesis `state_root`, so two specs give two genesis
+`BlockId`s ([04 §2.3](04-consensus-spec.md)). No transaction can create or consume it.
 
 ## 4. Common scalar types
 

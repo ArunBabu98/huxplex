@@ -1,124 +1,479 @@
-# 04 — Consensus Specification (Q-BFT)
+# 04 — Consensus Specification (Q-BFT v1: Tendermint)
 
-> Normative (🟡 specified, unbuilt). Defines the Q-BFT messages, phase machine, quorum rules, and
-> slashing conditions. Justified by [ADR-0004](../adr/0004-consensus-selection.md) (HotStuff-
-> derived, PQ-authenticated BFT over a DAG mempool). Signatures and contexts are from the
-> [cryptography spec](02-cryptography-spec.md); types from
-> [01-data-model-and-encoding](01-data-model-and-encoding.md).
+> **Normative, 🟢 built at G6** (2026-12-26), written from the code. Q-BFT v1 is Tendermint
+> ([Buchman, Kwon, Milosevic, arXiv:1807.04938](https://arxiv.org/abs/1807.04938), Algorithm 1)
+> over the phases frozen at G2b, decided by [ADR-0026](../adr/0026-g6-consensus-foundations.md),
+> which amends [ADR-0004](../adr/0004-consensus-selection.md) (the v1 commit rule; the DAG mempool
+> deferred) and [ADR-0014](../adr/0014-validator-key-management.md) (the `QuorumCert` key). The
+> decisions behind each section are the [G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md)'s
+> D1–D33, cited where they apply. Signatures and contexts are the
+> [cryptography spec](02-cryptography-spec.md)'s; layouts follow
+> [01-data-model-and-encoding](01-data-model-and-encoding.md); the ledger a block is checked by
+> is [03-hrm-state-transition](03-hrm-state-transition.md); the transport is
+> [05-network-wire-protocol](05-network-wire-protocol.md).
 >
-> Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
->
-> **Amended by [ADR-0026](../adr/0026-g6-consensus-foundations.md)** (accepted 2026-12-21): v1's
-> commit rule is Tendermint over the phases frozen here, `ValidatorId` comes from the identity
-> key, vote keys rotate in epochs, and §5's "conflicting commit" row is withdrawn. Where this text
-> and ADR-0026 differ, ADR-0026 governs. The spec is rewritten as built in G6's S11.
+> Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). **What is not built** is in
+> [§13](#13-what-v1-does-not-build), and nowhere else is it implied.
+
+| Part | Where |
+|---|---|
+| Layouts: `Vote`, `QuorumCertificate` (frozen at G2b), `ValidatorRegistration`, `ChainSpec`, `Evidence`, `ProposalEnvelope`, `ConsensusMessage`, `BlockRequest`, `BlockResponse` | [`hux-types/src/consensus/`](../../crates/hux-types/src/consensus/) (`vote.rs`, `validator.rs`, `evidence.rs`, `message.rs`); golden vectors in `hux-types/tests/consensus/` |
+| The validator set, verification of votes, certificates, proposals and evidence, the message pipeline, the core | [`hux-consensus/src/`](../../crates/hux-consensus/src/) (`set.rs`, `qc.rs`, `pipeline.rs`, `keeper.rs`, `machine.rs`) |
+| The signer and its guard | [`hux-signer/src/`](../../crates/hux-signer/src/) (`guard.rs`, `store.rs`, `keygen.rs`) |
+| The node: engine, driver, consensus store, mempool, metrics | [`hux-node/src/`](../../crates/hux-node/src/) (`engine.rs`, `node.rs`, `store.rs`, `mempool.rs`, `metrics.rs`) |
+| The consensus topic and the block protocol | [`hux-network/src/`](../../crates/hux-network/src/) (`block.rs`, `sync.rs`, `node.rs`) |
 
 ## 1. Model
 
-- **Validators.** A known set of `n` validators, each identified by `PeerId` and an ML-DSA-44
-  hot-signing key bound to an SLH-DSA identity ([ADR-0014](../adr/0014-validator-key-management.md)).
-- **Fault tolerance.** Byzantine threshold `f` with `n ≥ 3f + 1`; a **quorum** is `≥ 2f + 1`
-  validators (by stake weight in the staked deployment; by count on devnet).
-- **Authentication.** Every consensus message is ML-DSA-44–signed over a phase-specific context
-  (§3). There is no unauthenticated consensus traffic.
-- **Mempool.** A DAG mempool (Narwhal/Bullshark-style) disseminates transactions; the commit rule
-  is HotStuff-2/Jolteon-style (ADR-0004). v1 MAY start with a simpler linear mempool and a
-  classical-randomness leader fallback (ADR-0002 R-A3), upgrading later under agility.
+- **Validators.** A static set of `n` validators, `1 ≤ n ≤ 256`, fixed by the chain spec (§2.3)
+  and listed in `ValidatorId` order. The set changes only with a new chain spec (D6).
+- **Faults.** Byzantine threshold `f = ⌊(n − 1) / 3⌋`; a **quorum** is `⌊2n/3⌋ + 1` validators,
+  **by count** (v1 has no stake). `n = 4` tolerates one Byzantine validator.
+- **Timing.** Partial synchrony: before an unknown global stabilisation time (GST) messages may
+  be delayed, dropped, duplicated or reordered and the network partitioned; after it, every
+  message between honest validators arrives within a bound Δ. Safety holds always; liveness
+  after GST.
+- **Authentication.** Every consensus message is an ML-DSA-44 vote under its phase's context
+  (§3.1), carried in a transport envelope signed by the sending peer (§9.1). There is no
+  unauthenticated consensus traffic.
+- **Mempool.** Linear, one per node (§9.6). The DAG mempool of ADR-0004 is deferred (§13).
+- **Algorithm.** Tendermint, classic `n ≥ 3f + 1`, **no fast path** (D1). The core is ours: a
+  pure state machine transcribed from Algorithm 1, each transition citing its line (D2, §5).
 
-## 2. Phases (per height/round)
+## 2. Identity, keys and the validator set
 
-Q-BFT proceeds in three signed phases, mirroring the context strings already in the codebase:
+### 2.1 Who a validator is
 
+**`ValidatorId = SHAKE-256(identity_pk)[..32]`**, over the validator's SLH-DSA-128s `Identity`
+key, as `PeerId` is derived from the transport key (D3). It never changes when vote keys rotate.
+
+### 2.2 Which key signs a vote: epochs
+
+A vote carries no key index (frozen at G2b), so its key follows from chain data and its height:
+
+- vote keys are ML-DSA-44 `QuorumCert`-purpose keys, one per **key epoch**
+  `e = height / epoch_heights`; key `e` may sign heights `e · epoch_heights ..= (e + 1) ·
+  epoch_heights − 1` and no others;
+- they are derived at **`m/44'/931931'/1'/{c}'/{e}'`**, `c` the chain's index in the operator's
+  configuration (ADR-0026, first amendment), and imported into the signer as seeds, each checked
+  against the registered public key;
+- a registration lists **1 to 256** vote keys (`MAX_VOTE_KEYS`). When they run out the
+  validator can no longer vote: by design, rather than reuse a key past its budget. ADR-0026
+  suggested devnet values of `epoch_heights = 10,000` and 64 keys; both are chain-spec
+  parameters, not constants of the code;
+- the signer refuses a key's 50,001st signature (§8), under the sign-leakage bound ADR-0014
+  cites.
+
+### 2.3 Registration and the chain spec
+
+```text
+ChainName             = len ‖ bytes                          ([a-z0-9-], 1..=64 bytes)
+ValidatorRegistration = suite: (u32 role = Identity, u16 version)
+                      ‖ identity: (scheme: u16 ‖ len ‖ bytes)
+                      ‖ chain: ChainName ‖ epoch_heights: varint u64 (≥ 1)
+                      ‖ transport: [u8; 32]                          (the validator's PeerId)
+                      ‖ vote_suite: (u32 role = QuorumCert, u16 version)
+                      ‖ vote_keys: len ‖ (scheme: u16 ‖ len ‖ bytes)…   (1..=256, none twice)
+                      ‖ sig: (scheme: u16 ‖ len ‖ bytes)
+                        └─ every field but `sig`, signed by the identity key under
+                           huxplex-{network}:validator:registration:v1
+ChainSpec             = network: u8 ‖ chain: ChainName ‖ epoch_heights: varint u64
+                      ‖ validators: len ‖ ValidatorRegistration…  (1..=256, ascending by ValidatorId)
 ```
-PRE-PREPARE : leader proposes a block         -> sign ctx huxplex-mainnet:block:preprepare:v1
-PREPARE     : validators vote to prepare       -> sign ctx huxplex-mainnet:block:prepare:v1
-COMMIT      : validators vote to commit         -> sign ctx huxplex-mainnet:block:commit:v1
-```
 
-A **QuorumCertificate (QC)** for a phase is an aggregate of `≥ 2f+1` valid signatures over the
-same `(BlockId, height, round, phase)`. A block is **final** once a COMMIT QC exists for it (plus
-the pipeline rule from ADR-0004). Finality is irreversible; forks below a finalized block are
-invalid.
+- A registration names its **chain** and **`epoch_heights`**, so the identity key signs exactly
+  which key may sign which heights on which chain, and a registration cannot be moved into
+  another chain's spec. Votes name no chain, so without this a `nil` vote (the all-zero
+  `BlockId` on every chain) would replay onto another chain on the same network.
+- A chain spec refuses a vote key that appears twice, in one registration or across two, and a
+  registration whose chain or `epoch_heights` differs from the spec's. The network is the
+  spec's; a registration's signature is checked under that network's context.
+- Structure is checked whenever a registration or spec is built or decoded (one function each);
+  the SLH-DSA signature is checked by the validator set (`hux-consensus`), with a named refusal.
+- **Committed at genesis.** Genesis creates one **chain-spec marker**: a resource with
+  `logic_ref = H(builtin-logic, "chain-spec")`, `label = H(chain-spec, Codec(ChainSpec))`,
+  quantity 0, no data, nonce 0. Its commitment is in the genesis `state_root`, so a node with
+  another spec computes another genesis `BlockId` and cannot join. No transaction can create or
+  consume it.
 
-> Naming note: these strings currently use `mainnet` literally. Generalizing the phase contexts to
-> `huxplex-{network}:block:{phase}:v1` is the same follow-up flagged in
-> [crypto spec §5](02-cryptography-spec.md).
+### 2.4 The leader
+
+`leader(h, r) = validators[(h + r) mod n]`, computed as `((h mod n) + (r mod n)) mod n` (no
+overflow), over the spec's `ValidatorId` order (D6). LB-VRF election and PQ-SSLE remain targets
+(§13).
 
 ## 3. Messages
 
-✅ *Frozen 2026-10-08 at G2b* — `crates/hux-types/src/consensus/vote.rs`, golden encodings in
-`crates/hux-types/tests/consensus/`.
+### 3.1 Votes and certificates (frozen at G2b)
 
-```
+```text
 VotePhase         = code: u8   (1 PrePrepare, 2 Prepare, 3 Commit; 0 never)
 Vote              = suite: (role = QuorumCert, version) ‖ height: u64 ‖ round: u32 ‖ phase
-                  ‖ block_id: [u8; 32] ‖ voter: ValidatorId ([u8; 32]) ‖ sig
+                  ‖ block_id: [u8; 32] ‖ voter: ValidatorId ‖ sig
                     sig: ML-DSA-44 over every preceding field, under the context of the vote's
                     OWN phase: huxplex-{network}:block:{preprepare|prepare|commit}:v1
 QuorumCertificate = suite ‖ height ‖ round ‖ phase ‖ block_id
-                  ‖ signers: len ‖ ValidatorId…   // strictly ascending: sorted, no repeats
-                  ‖ sigs: len ‖ sig…              // same length; sigs[i] is signers[i]'s
+                  ‖ signers: len ‖ ValidatorId…   (strictly ascending)
+                  ‖ sigs: len ‖ sig…              (same length; sigs[i] is signers[i]'s)
 ```
 
-The phase is both inside the signed bytes and the selector of the context, so a vote relabelled
-to another phase cannot verify. Signers are sorted so a certificate over one set of votes has
-exactly one encoding. `ValidatorId` is opaque at G2b; how it is derived is validator
-registration's (G6) — see the G2b plan, decision D5. Aggregation remains future work: a QC is
-`(2f + 1) × 2,420 B` of signatures until then.
+Tendermint's messages map one to one (D1):
 
-A validator MUST verify, for every received vote: suite supported; signer ∈ validator set;
-signature valid under the correct phase context; `(height, round)` not stale; and the vote does
-not conflict with one it has already counted from that signer.
+| Algorithm 1 | Huxplex v1 |
+|---|---|
+| `⟨PROPOSAL, h, r, v, vr⟩` | a `PrePrepare` vote for `id(v)` signed by `leader(h, r)`, in a `ProposalEnvelope` (§3.2) with `v`'s header and, when `vr ≥ 0`, the **proof-of-lock**: a `Prepare` QC for `id(v)` at `vr` |
+| `⟨PREVOTE, h, r, id(v) \| nil⟩` | a `Prepare` vote |
+| `⟨PRECOMMIT, h, r, id(v) \| nil⟩` | a `Commit` vote |
+| decision on `2f + 1` precommits | the `Commit` QC, kept by every node and carried as the next block's `qc` |
 
-## 4. Leader election
+- **`nil` is the all-zero `BlockId`** (`BlockId::NIL`); a block whose id is zero is refused.
+- The phase is inside the signed bytes **and** selects the context, so a vote relabelled to
+  another phase cannot verify; the network is in the context, so a vote cannot cross networks.
+- A QC has one encoding per set of votes (signers sorted). A QC is `quorum × 2,420 B` of
+  signatures: no PQ aggregation is deployed (§13).
+- A block carries in `qc` the `Commit` QC of its **parent**, block 1 included: at start-up
+  each validator at genesis signs a `Commit` for the genesis `BlockId` at height 0, round 0, and
+  a quorum of those is the **genesis certificate** (D26). Nothing else is ever signed at height
+  0, so it cannot conflict.
 
-- v1 / devnet: round-robin or classical-randomness leader (ADR-0002 fallback).
-- Target: **LB-VRF**-based election with **PQ-SSLE** (single secret leader election) and epoch
-  rotation (system-overview). These are less mature (R-A3) and sit behind agility; the consensus
-  spec treats leader selection as a pluggable oracle returning a `PeerId` per `(height, round)`.
+### 3.2 Gossip and the block protocol (new at G6)
 
-## 5. Slashing conditions (NORMATIVE)
+```text
+ProposalEnvelope = pre_prepare: Vote ‖ valid_round: Option<u32>
+                 ‖ proof: Option<QuorumCertificate> ‖ header: BlockHeader
+ConsensusMessage = kind: u8 ‖ payload     1 = ProposalEnvelope, 2 = Vote, 3 = Evidence
+Evidence         = kind: u8 (1 = DoubleSign) ‖ first: Vote ‖ second: Vote
+                   (same voter, suite, height, round, phase; first.block_id < second.block_id)
+BlockRequest     = kind: u8 ‖ payload     1 = BlockId (GetBlock),
+                                          2 = from: u64 ‖ max: u8 (GetCommitted, 1..=64)
+BlockResponse    = kind: u8 ‖ payload     1 = Option<Block>,
+                                          2 = [Block ‖ commit: QuorumCertificate] (≤ 64)
+```
 
-A validator's stake is slashed (and identity penalized) for provable misbehavior. Each condition
-is a deterministic, on-chain-verifiable predicate over signed evidence:
+- Kind codes are explicit, never declaration order; `0` is never a kind.
+- **Decoding checks shape**: an envelope's vote is a `PrePrepare` and not for `nil`; its header
+  is the block the vote names (same id, same height); a valid round comes exactly with a proof;
+  evidence's two votes share voter, suite, height, round and phase, differ in block, and are in
+  `block_id` order (so one double-sign has one encoding, whoever saw it first); a batch asks for
+  and holds 1 to 64 blocks. Whether a leader, a signature or a certificate is right is §4's.
+- The envelope carries the block's **header**, not the block: a block may be 16 MiB of
+  transactions and a gossip envelope is at most 4 MiB (D7). Bodies move by request (§9.2).
+- Bounds: a consensus message ≤ 2 MiB (`MAX_CONSENSUS_MESSAGE_LEN`; a 256-signer proof-of-lock is
+  about 630 KB); a block request ≤ 64 B; a block response ≤ `MAX_BLOCK_LEN + MAX_QC_LEN + 1 KiB`.
 
-| Condition | Evidence | Severity |
+## 4. Verification
+
+### 4.1 The pipeline, in order
+
+Every consensus message a node receives passes `Pipeline::check` before the core sees it
+(D10, D24; `pipeline.rs`). The steps run cheapest first, each refusing by its own name, and
+G6-T4 tests them one by one:
+
+| Step | Refusal | Penalty to the envelope's author |
 |---|---|---|
-| **Double-sign / equivocation** | two validly-signed votes by the same validator for the same `(height, round, phase)` with different `block_id` | severe |
-| **Conflicting commit** | COMMIT votes for two different blocks at the same height | severe |
-| **Causal regression** | a proposed/voted stamp violating observed causality ([03 §4](03-hrm-state-transition.md)) | moderate |
-| **Invalid proposal** | a leader's PRE-PREPARE block fails the STF | moderate |
+| 1–2 · canonical, bounded decode; a `QuorumCert` suite (another role never decodes) | `Undecodable` | `Malformed` |
+| · a message let through before (by content) | `Duplicate` | none |
+| 3 · the voter is in the set | `NotMember` | `InvalidSignature` |
+| 4 · the height is in the window `current − 1 ..= current + 1` | `OutsideWindow` | none; above the window it triggers catch-up (§9.4) |
+| 5 · the voter registered a key for `epoch(height)` | `NoKeyForEpoch` | `InvalidSignature` |
+| · the vote's suite is the one it registered | `WrongSuite` | `InvalidSignature` |
+| 6 · the signature verifies under that key, the vote's own phase and the node's network | `BadSignature` | `InvalidSignature` |
+| 7 · an envelope: its `PrePrepare` is signed by `leader(h, r)`; a fresh block (`vr` absent) was built by its signer (`header.proposer`); a proof-of-lock is a valid `Prepare` QC (§4.2) for the same block at `vr < r` | `NotLeader`, `WrongProposer`, `Proposal` | `InvalidSignature` |
 
-Anti-double-sign is also enforced *preventively* at the signer via the high-water-mark guard
-([ADR-0014](../adr/0014-validator-key-management.md)) — slashing is the on-chain backstop, not the
-only defense.
+- A `PrePrepare` travels only inside an envelope (`LoneProposal`).
+- Evidence is checked by both signatures (§4.3), at any height up to `current + 1`
+  (`Evidence`).
+- Penalties cost the gossip envelope's author, never a relay; duplicates and window misses
+  cost nothing (D26).
+- The duplicate memory forgets heights below `current − 1` and empties itself at 100,000
+  entries (`SEEN_CAP`), which costs only re-verification.
+- A **conflicting** vote (same voter and slot, another block) is not a duplicate: it is verified
+  and passed on, so the core reports the pair as evidence and counts the first conflict (§5.4).
 
-## 6. Safety & liveness (argument sketch)
+### 4.2 Certificates
 
-- **Safety (no two conflicting finalized blocks):** a COMMIT QC needs `≥ 2f+1` signers; two
-  conflicting QCs at one height would require a validator in both quorums (quorum intersection ≥
-  `f+1`), i.e. ≥ 1 honest validator double-signing — contradiction, and that double-sign is
-  slashable evidence. Inherited from the HotStuff family (ADR-0004).
-- **Liveness (progress under partial synchrony):** after GST, a correct leader within a round
-  collects a quorum and drives PREPARE→COMMIT; round timeouts rotate the leader so a faulty leader
-  cannot stall progress indefinitely. PQ signature size affects *latency/bandwidth*, not the
-  safety argument — but is the binding performance constraint (risk #2), handled by DAG mempool +
-  signature aggregation research.
+`verify_qc` accepts a QC for an expected phase when: its suite is a supported `QuorumCert`
+suite; its signers are members, strictly ascending; there are at least `quorum` of them; and
+each signature verifies under that signer's key for `epoch(height)`, the QC's phase context and
+the node's network, over `(suite, height, round, phase, block_id, signer)`. A QC for `nil` is
+never a block's certificate.
 
-A full formal treatment (TLA+/Ivy or a written proof) is a Phase-0 deliverable, tracked in
-[11-research](../11-research/).
+### 4.3 Evidence
 
-## 7. Determinism
-All consensus checks are deterministic functions of signed messages and on-chain state. No
-wall-clock value is consensus-trusted; the HLC timestamp is advisory and bounded, never a tiebreak
-that honest nodes could disagree on.
+`verify_evidence` checks both votes as §4.1 steps 3, 5 and 6 would, under the same key. Valid
+double-sign evidence proves the voter signed two blocks at one `(height, round, phase)`.
 
----
+## 5. The core: Algorithm 1
 
-### Open Questions
-- Concrete commit rule: HotStuff-2 vs Jolteon vs Bullshark commit — pick and pin for v1
-  (ADR-0004 leaves the family chosen, the exact variant open).
-- ML-DSA signature **aggregation** for QCs — without it, a QC is `(2f+1) × 2420 B`; is that
-  tolerable at the v1 validator count, and what is the aggregation research path?
-- LB-VRF / PQ-SSLE maturity — what is the precise classical fallback for devnet, and the
-  migration trigger to the PQ construction?
+`hux-consensus/src/machine.rs`, with `keeper.rs` (the vote tally). The core is a pure function
+of its inputs: no clock, no I/O, no randomness (D2, D22).
+
+### 5.1 Boundary
+
+| In | Out |
+|---|---|
+| a verified proposal; a verified vote; `Timeout(height, round, step)`; `Verdict(block_id, valid)`; `Value(block)` | `Sign(vote)`; `Validate(block_id)`; `GetValue`; `Schedule(timeout)`; `Decide(decision)`; `Evidence` |
+
+Verified inputs are types only verification constructs. A signed vote counts only when it comes
+back as an input, as anyone's would.
+
+### 5.2 A height
+
+- **One core per height.** `Core::new(set, me, height, signed)` starts or resumes a height;
+  after `Decide` it takes no input, and the node starts the next height with a new core (line
+  53's reset, by construction). An input for another height is ignored with a named reason.
+- **Validity before voting (line 22, 28).** A validator prevotes a block only if the ledger
+  accepts it: its proposer is a member, its parent certificate passes `verify_qc` as a `Commit`
+  QC for the tip, and `check_block` accepts it on the parent state (D1, D26). Every committed
+  block is therefore already executed, and its `state_root` is the agreed post-state.
+- **Locks (lines 22–29, 36).** The lock is the highest-round non-`nil` `Commit` vote this
+  validator signed at the height; `validValue` is kept in memory only (losing it at a crash
+  costs liveness, not safety).
+- **Re-proposal (line 15).** A leader with a `validValue` re-proposes it with its round as `vr`
+  and the `Prepare` QC for it as proof; otherwise it asks the node for a value (`GetValue`). A
+  re-proposed block keeps its header, so its `proposer` may be an earlier round's leader.
+- **Decision (line 49).** A proposal and a quorum of `Commit` votes for it, at any round:
+  `Decide(height, block, commit QC)`.
+- **Round skip (line 55).** On `f + 1` validators seen in higher rounds, the core goes to the
+  `(f + 1)`-th highest of their rounds: at least one honest validator has reached it.
+- **One deviation, for liveness:** the proposer schedules `timeoutPropose` too (as CometBFT
+  does; line 18 schedules it only for the others), so a proposer whose node never returns a
+  value prevotes `nil` rather than wait for a round skip.
+
+### 5.3 Restart
+
+At a restart the core is given what the signer holds at the height (`signed_at`): the lock is
+recomputed from it, and round and step resume from the newest vote (ADR-0026 §4). A restart
+cannot forget a lock the signer remembers. A proposer that signed a proposal before a crash
+finds its block and envelope in the consensus store and re-broadcasts the **same** envelope
+(§9.5; G6-T3).
+
+### 5.4 Retention, conflicts and evidence
+
+- At rounds up to the current one, every voter's first vote per `(round, phase)` is kept, and
+  its **first conflicting** vote too, counted for the block it names (D30). A leader's second
+  proposal at a round is kept for line 49. Safe by quorum intersection, and bounded: at most two
+  messages per voter and slot. Without it, a two-faced validator could give one honest node a
+  decision the others could never see.
+- Above the current round, only each voter's highest round is kept, so a Byzantine validator
+  cannot fill memory with future rounds.
+- A voter's two different votes at one slot are reported once as `Evidence::DoubleSign`.
+
+## 6. Timing
+
+Timeouts are node configuration, local timers, never consensus data (D8, D9):
+
+| Timeout | Formula | Devnet (`Timeouts::DEVNET`) |
+|---|---|---|
+| propose | `propose + propose_delta × round` | 1 s + 0.5 s × round |
+| prevote, precommit | `vote + vote_delta × round` | 0.5 s + 0.25 s × round |
+| `timeout_commit` (after a decision, before the next height) | fixed | 1 s |
+| re-broadcast (§9.3) | fixed | 2 s |
+| catch-up retry (§9.4) | fixed | 1 s |
+| one catch-up request (§9.4, D36) | fixed | 10 s |
+
+- **Empty blocks are produced** (D14): after `timeout_commit` the leader proposes whatever the
+  mempool holds, possibly nothing.
+- **Time is advisory** (D8). `header.timestamp` and the causal stamp are checked only as the
+  ledger checks them, for non-regression against the parent. There is **no upper bound against
+  a local clock**: nothing in v1 consumes block time (no time locks in v1, owner's decision). A
+  proposer stamps `max(parent's, wall clock)` and advances shard 0's causal counter.
+
+## 7. Safety and liveness
+
+- **Safety.** Algorithm 1's argument: two `Commit` QCs for different blocks at one height would
+  need a validator in both quorums (they intersect in at least `f + 1`), so an honest validator
+  that signed against its lock or twice at one slot. The signer makes the second impossible
+  (§8), and the lock derived from the signer's log makes the first impossible across restarts.
+- **Liveness.** After GST, round synchronisation (line 55) brings honest validators to a common
+  round within a propose timeout, a re-broadcast interval and a message delay; a round decides
+  under an honest leader whose valid round is the highest among honest validators, and
+  round-robin reaches one within `n` rounds.
+- **How it is checked** (none of this is a proof; §13):
+  - a **deterministic simulator** (`hux-consensus/tests/sim/`, D15, D23): real cores, real
+    ML-DSA keys, virtual time, partitions, nine named Byzantine strategies; agreement, validity,
+    no honest double sign, no honest vote for a refused block, liveness and round
+    synchronisation after GST checked after **every** event, over seeded runs;
+  - a **fuzz target**, `consensus_sim` (D32): the same simulator with every choice taken from
+    the fuzzer's input;
+  - **live adversaries** on real QUIC (G6-T1 to G6-T4, D16, D27) and the **soak** (D18, D32):
+    four validators, an adversary rotating its strategy each minute, partitions and a
+    crash-restart each minute;
+  - a **replay pin** (D20): 64 heights over real ledgers, identical on the three architectures;
+  - **one test per line** of Algorithm 1 that the core implements (S3), each citing its line.
+- **Not yet done:** reading Malachite's Quint specification and the Tendermint TLA+
+  specification against the core, rule by rule, as the plan's risk table intends. The core
+  follows the paper's Algorithm 1 and cites its lines; the two specifications were references
+  for its design (D2), not checked against the code.
+
+## 8. The signer
+
+`hux-signer` is the only holder of vote keys (D4, D21). Consensus code asks it to sign; it never
+holds a key. A request is answered in this order, each refusal named:
+
+1. a slot `(height, round, phase)` already signed returns the **stored** vote if the block is
+   the same (a restarted node re-broadcasts without a second signature), and is refused as
+   conflicting if not;
+2. a slot at or below the high-water mark is refused (ADR-0014 rule 3);
+3. the slot's epoch must be registered, not retired, and imported;
+4. its key must have signed fewer than **50,000** times (`SIGNATURE_CAP`).
+
+Only then is the vote signed, and the signature leaves the signer only after the transaction
+recording it (the vote, the count, and the deletion of older epochs' seeds) has **committed**:
+write-ahead, so a crash at any instant leaves it unable to sign a conflicting vote. A key is
+**retired** once the signer has signed in a later epoch, and its seed deleted; importing a
+retired key is refused.
+
+**Store:** its own redb file, format `huxplex-signer/1`, each write one transaction with
+immediate durability. Tables: `votes` by slot (the last two heights signed; the newest is the
+high-water mark), `counts` per epoch, `keys` (seeds of imported, unretired epochs), `meta`
+(format, network, registration). A store is bound to one registration and network. In v1 the
+signer runs in the node's process, behind a trait (`sign`, `signed_at`); a remote signer is a
+later implementation of the same trait (§13). G6-T3 kills a signer process with SIGKILL at
+random points of a seeded stream of requests, and checks that no slot was ever answered with
+two votes, every acknowledged vote survived, and the counts are exact.
+
+## 9. The node
+
+### 9.1 Gossip
+
+One topic, **`huxplex/consensus`**, network-wide, carries proposals, votes and evidence, each in
+the transport's signed `GossipMessage` under `huxplex-{network}:gossip:huxplex/consensus:v1`
+(D24). A gossiped vote therefore carries two ML-DSA signatures: the vote's and the envelope's
+(measured by G6-T5).
+
+### 9.2 Block bodies
+
+A body is fetched by `GetBlock` on `/huxplex/{network}/block/1.0.0` (libp2p request-response,
+30 s request timeout), from the peer that relayed its envelope, then from the proposer's
+registered transport peer. A body whose id or `tx_root` is not the header's costs the sender
+`BadBlockResponse`. Fetched bodies are not persisted: they can be fetched again (D26).
+
+### 9.3 Re-broadcast
+
+Every re-broadcast interval a validator re-publishes its own messages at the current height and
+its `Commit` votes at the height below, the genesis vote included, and asks again for bodies
+still missing (D26). This makes the paper's gossip assumption true on a network whose GossipSub
+does not redeliver. Messages for the next height are buffered (at most 4,096,
+`MAX_BUFFERED`) and replayed into the next core.
+
+### 9.4 Catch-up
+
+A node more than one height behind syncs (D11): on verified messages from `f + 1` validators
+at a higher height, or a message refused above the window, it runs `GetCommitted(from, max ≤
+64)` with the peer that delivered it. Each batch is checked by `check_batch` (`hux-consensus/src/sync.rs`: at most the number
+asked; consecutive heights from the tip, each block following the one before it; each block's
+`Commit` QC verified and for that block; each block's parent certificate present, verified and
+for its parent) and applied through the ledger; a wrong answer costs the peer `BadBlockResponse`. While
+`f + 1` validators are still known to be ahead and nothing runs, it asks again every catch-up
+interval, each time the next of the peers that delivered their messages and then their
+registered transport peers, never its own (D29): a Byzantine or unreachable peer costs a turn,
+never liveness. A turn is bounded: each request waits at most `catch_up_request` (devnet 10 s),
+not the block protocol's 30 s, and a request that times out costs the peer nothing (D36). A
+node behind votes on nothing while it syncs, so this bound is what one silent peer can hold it
+for.
+
+### 9.5 Persistence and restart
+
+Three stores (D13, D26):
+
+- the **ledger's** (blocks and state, G3);
+- the **consensus store**, its own redb file, format `huxplex-consensus/1`, bound to a network
+  and a chain-spec id: `tip` (the last decision and its `Commit` QC), `blocks` and `proposals`
+  (this validator's own blocks and envelopes, by height and round), `evidence` (by the
+  offender's slot), `invalid_proposals` (by the leader's slot, D34), `meta`;
+- the **signer's** (§8).
+
+Write order: a decision is written to `tip` **before** the ledger applies its block, and at
+start-up a `tip` one height above the ledger's is applied first; an own proposal's block is
+stored **before** the signer signs its `PrePrepare`, and the envelope after. A crash at any
+instant leaves nothing to redo, or one block to re-apply.
+
+Stopping or crashing a validator stops its network node with it, whatever tasks it spawned
+still hold a handle (`NodeHandle::shutdown`, awaited by `Validator::abort` and
+`Validator::stop`; D33). Otherwise a node restarted on its key would share its identity with
+its own old swarm.
+
+A validator that crashes and restarts while its peers still hold its dead QUIC connection is
+heard again: a connection established more than 5 s after the oldest open one to the same peer
+replaces it, and a younger connection surviving the oldest is closed too, so the next connection
+carries GossipSub's subscriptions (D28). A new connection that the per-peer limit refuses, while
+the two connections held are older than 5 s, does the same (D35;
+[05-network-wire-protocol](05-network-wire-protocol.md) §3.1).
+
+### 9.6 The mempool
+
+Linear, in `hux-node` (D12, D25). Transactions arrive on `shard/0/mempool`, are checked with the
+STF's `validate` against the tip, deduplicated by `TxId` and capped (devnet: 8,192 transactions
+or 64 MiB; the newest is refused, nothing evicted to make room), kept first-in first-out, and
+re-checked after every commit. The proposer builds with `Ledger::propose` from
+`Mempool::select`, and proposes an empty block if the ledger refuses the selection.
+
+### 9.7 Metrics
+
+The node meters what post-quantum signatures cost (D17, D31; G6-T5): per committed height,
+ML-DSA signature and public-key bytes against all bytes, in the block and in the consensus
+traffic received and published, and verification time with a count at four sites (`envelope`,
+`vote`, `certificate`, `witness`) against the height's wall time; the last 1,024 heights and
+totals, rendered as OpenMetrics text (`Validator::metrics`).
+
+## 10. Misbehaviour and slashing (NORMATIVE; corrected at G6)
+
+| Condition | Evidence | v1 status |
+|---|---|---|
+| **Double-sign** | two valid votes by one validator for the same `(height, round, phase)` with different `block_id`s, `nil` included | ✅ `Evidence::DoubleSign`: detected by the core, verified with the set alone (§4.3), gossiped, persisted in the consensus store, exported (`Validator::evidence`). **No stake moves** (ADR-0026 §5) |
+| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression included) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
+| ~~Conflicting commit~~ | ~~`Commit` votes for two blocks at one height~~ | **Withdrawn** (ADR-0026 §5): an honest validator may precommit different blocks in different rounds after a newer proof-of-lock releases its lock. Its intent, *amnesia*, needs justification-carrying evidence: research |
+
+The signer's guard (§8) prevents double-signing before the fact; evidence is the record after
+it. Applying a penalty needs stake and a place for evidence in a block, which v1's frozen
+layouts do not have: the staking work's ADR.
+
+## 11. Determinism
+
+Every consensus check is a deterministic function of signed messages, the chain spec and the
+ledger's state. No wall-clock value is consensus data; timeouts are local. The D20 replay pins
+(64 simulated heights; 64 heights over real ledgers, by each block's id and state root) are the
+same constants on `x86_64`, `aarch64` Linux and `arm64` macOS.
+
+## 12. Parameters
+
+| Name | Value | Where |
+|---|---|---|
+| quorum | `⌊2n/3⌋ + 1` validators | `set.rs` |
+| validators | 1..=256 | `MAX_VALIDATORS` |
+| vote keys per registration | 1..=256 | `MAX_VOTE_KEYS` |
+| `epoch_heights` | ≥ 1, per chain spec | `ChainSpec` |
+| signatures per vote key | ≤ 50,000 | `SIGNATURE_CAP` |
+| pipeline window | `current − 1 ..= current + 1` | `pipeline.rs` |
+| duplicate memory | 100,000 messages | `SEEN_CAP` |
+| buffered next-height messages | 4,096 | `MAX_BUFFERED` |
+| committed blocks per catch-up request | 1..=64 | `MAX_COMMITTED_BATCH` |
+| consensus message | ≤ 2 MiB | `MAX_CONSENSUS_MESSAGE_LEN` |
+| block request timeout | 30 s; a catch-up request waits at most `Timeouts::catch_up_request` (D36) | `block::REQUEST_TIMEOUT` |
+| devnet timeouts | §6 | `Timeouts::DEVNET` |
+| devnet mempool | 8,192 transactions or 64 MiB | `Caps::DEVNET` |
+
+## 13. What v1 does not build
+
+- **Stake and penalties.** Evidence is recorded; nothing is slashed (§10).
+- **Amnesia evidence**, which needs justification-carrying messages: research.
+- **A dynamic validator set**: v1's set changes only with a new chain spec.
+- **Signature aggregation** for QCs: a QC is `quorum` separate ML-DSA signatures (R-A1).
+- **The DAG mempool and a 2-chain commit rule** (ADR-0004): a later consensus version, with its
+  own ADR.
+- **LB-VRF leader election and PQ-SSLE**: round-robin in v1.
+- **A remote signer process**: the trait is ready; v1's signer is in-process.
+- **Erasure-coded block propagation** (ADR-0020, reserved): bodies move by request.
+- **A written proof or model check** of the transcription: §7's tests are evidence, not proof;
+  the formal treatment is tracked in [11-research](../11-research/).
+
+### Open questions
+
+- Is `quorum × 2,420 B` per certificate tolerable at the validator counts v1 aims for? G6-T5
+  measures it (signatures were about 96 % of an empty block's bytes, 4 validators); G7 at
+  scale.
+- What aggregation or threshold construction replaces separate signatures, and when?
+- When does leader election move off round-robin, and to what?
+- Does the core match Malachite's Quint specification and the Tendermint TLA+ specification rule
+  for rule? Not yet read against the code (§7).

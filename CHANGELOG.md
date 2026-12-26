@@ -176,6 +176,35 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       that old node, and its peers sent part of its traffic there: a stalled chain with every
       connection up. `NodeHandle::shutdown` now stops a node whatever handles remain, and
       returns once its swarm is gone. `Validator::abort` and `Validator::stop` await it.
+- **S11, the specs as built, and what the 1-hour soak found** (2026-12-27):
+  - **The consensus spec, 04, is rewritten from the code** (🟢): identity, keys and epochs, the
+    messages, the verification pipeline, the core, timing, the signer, the node, the slashing
+    table corrected, parameters, and what v1 does not build. Specs 01, 02, 05 and 06 and the
+    completion docs say what G6 built. Spec 06 ticks nothing until G6 closes in CI; it will
+    then tick two boxes and leave two half-met.
+  - Not done: Malachite's Quint specification and the Tendermint TLA+ specification have not
+    been read against the core. Spec 04 says so.
+  - **D34** (`hux-node`): invalid proposals are recorded locally, as ADR-0026 promised. Each
+    validator keeps the leader's signed `PrePrepare`, the block's header and the reason, once
+    per `(height, round)`, in a new consensus-store table. They are exported by
+    `Validator::invalid_proposals` and never gossiped. The header is kept, not the body: a
+    16 MiB body would let a Byzantine leader fill every honest disk (the owner accepted this).
+  - Found by the 1-hour soak, each fixed with its own test:
+    - **D35** (`hux-network`): a validator that crashed while holding two connections to a peer,
+      as a simultaneous dial leaves it, was refused by that peer's per-peer limit until both dead
+      connections timed out; D28's replacement never ran, because a refused connection is never
+      established. A refusal at a peer held full by connections older than 5 s now starts over
+      with that peer.
+    - **D36** (`hux-node`, `hux-network`): a catch-up waited 30 s on each request, and a silent
+      Byzantine relay held a validator that was behind for that long, voting on nothing. Each
+      request now waits at most `Timeouts::catch_up_request` (10 s on the devnet), and a
+      timeout penalises no one.
+    - The soak's adversary stopped attacking while its sync peer was down: its sync blocked its
+      event loop. The sync now runs beside it.
+  - `NodeHandle::peer_report` and `Validator::peer_report`: a peer's connection ages and
+    GossipSub's view of it (score, subscriptions, mesh). The soak's stall report prints them.
+  - The 1-hour soak then passed: 60 cycles, 5,457 heights over 38 epochs, 10,006 pieces of
+    evidence, all naming the adversary.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
