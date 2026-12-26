@@ -6,6 +6,7 @@
 
 pub mod adversary;
 pub mod live;
+pub mod observer;
 
 use std::{
     collections::{BTreeMap, VecDeque},

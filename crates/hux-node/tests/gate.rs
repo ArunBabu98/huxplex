@@ -7,9 +7,11 @@
 //! | G6-T2 | a 2 \| 2 partition | no tip moves while it lasts; after it heals the chain goes on and agrees | `g6_t2_a_partition_stalls_the_chain_and_healing_resumes_it` |
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
+//! | G6-T5 | none: four validators with transactions, and an observing peer (S9, D31) | each validator's per-height block figures sum to a recount over its own ledger; what it published is what the observer recounts of it; every verification site is timed. Each validator's table and OpenMetrics text are printed | `g6_t5_the_cost_of_post_quantum_signatures_is_measured_and_recounted` |
 //!
 //! Tests wait on conditions, never on fixed sleeps, except where the property itself is about
 //! time passing: G6-T2's "no tip moves for 5 s". Deadlines are generous, for slow runners.
+//! G6-T5's tables print with `--nocapture`.
 
 mod common;
 
@@ -21,6 +23,7 @@ use common::{
     live::{
         Wire, addresses, assert_agree, disk_parts, highest, lowest_tip, memory_parts, reach, start,
     },
+    observer::{KEY, Observer, SIG, Tally},
     payment,
 };
 use hux_crypto::{
@@ -28,12 +31,15 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::PeerState};
-use hux_node::{Timeouts, Validator};
+use hux_node::{HeightCost, Site, Timeouts, Validator};
 use hux_signer::{LocalSigner, VoteSigner};
-use hux_state::store::{StateStore, memory::MemoryStore};
+use hux_state::{
+    logic::signature_logic,
+    store::{StateStore, memory::MemoryStore},
+};
 use hux_types::{
     codec::Codec,
-    consensus::{BlockId, Evidence, Vote, VotePhase},
+    consensus::{Block, BlockId, Evidence, Vote, VotePhase},
 };
 
 type Node = Validator<MemoryStore, LocalSigner>;
@@ -51,8 +57,8 @@ where
     }
 }
 
-/// Starts validators `which` of `chain` on memory stores, each dialling those started before it
-/// and every peer in `extra`, their datagrams through `wire`.
+/// Starts validators `which` of `chain` on memory stores, each dialling those started before
+/// it, their datagrams through `wire`.
 async fn honest(
     chain: &Chain,
     which: &[usize],
@@ -458,4 +464,261 @@ async fn g6_t4_forged_votes_are_refused_and_their_senders_banned() {
         injector.stop();
     }
     stop_and_agree(nodes, target).await;
+}
+
+// ─── G6-T5 ───────────────────────────────────────────────────────────────────────────────────
+
+/// A block recounted from its parts: all bytes, ML-DSA signatures, ML-DSA keys, and the witness
+/// verifications one check of it makes. Every input in G6-T5 is a coin of one owner spent with
+/// one witness, so a check verifies each witness once.
+struct BlockRecount {
+    total: u64,
+    signatures: u64,
+    keys: u64,
+    witness_per_check: u64,
+}
+
+fn recount_block(block: &Block) -> BlockRecount {
+    let witnesses: u64 = block.body.iter().map(|tx| tx.witnesses.len() as u64).sum();
+    BlockRecount {
+        total: block.encode().len() as u64,
+        signatures: witnesses + block.qc.as_ref().map_or(0, |qc| qc.sigs().len() as u64),
+        keys: block
+            .body
+            .iter()
+            .flat_map(|tx| &tx.outputs)
+            .filter(|output| output.logic_ref == signature_logic())
+            .count() as u64,
+        witness_per_check: witnesses,
+    }
+}
+
+/// Where a validator's published figures at `height` differ from the observer's recount of
+/// the messages it authored there: `None` if they agree. (Both are empty at a height the
+/// validator caught up on instead of voting.)
+fn published_differs(record: Option<&HeightCost>, tally: Tally) -> Option<String> {
+    let published = record.map(|r| r.published).unwrap_or_default();
+    let agree = published.total == tally.total
+        && (published.signatures, published.signature)
+            == (tally.signatures, tally.signatures * SIG)
+        && (published.keys, published.key) == (tally.keys, tally.keys * KEY);
+    (!agree).then(|| format!("reported {published:?}, recounted {tally:?}"))
+}
+
+/// A share of `total`, in percent.
+fn share(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        100.0 * part as f64 / total as f64
+    }
+}
+
+/// One validator's per-height table, as the gate prints it.
+fn table(name: &str, heights: &[HeightCost]) -> String {
+    let mut out = format!(
+        "G6-T5 · {name} · {}-{}\n\
+         {:>6} | {:>7} {:>6} {:>6} | {:>7} {:>6} {:>6} | {:>7} {:>6} {:>6} | {:>12} {:>12} {:>12} {:>12} | {:>8}\n",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        "height",
+        "block B",
+        "sig %",
+        "key %",
+        "recv B",
+        "sig %",
+        "key %",
+        "pub B",
+        "sig %",
+        "key %",
+        "envelope",
+        "vote",
+        "certificate",
+        "witness",
+        "wall ms",
+    );
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    for h in heights {
+        let block = h.block.as_ref().map(|b| b.bytes).unwrap_or_default();
+        let sites: Vec<String> = Site::ALL
+            .iter()
+            .map(|&site| {
+                let v = h.at(site);
+                format!("{}/{:.2}ms", v.count, ms(v.time))
+            })
+            .collect();
+        out += &format!(
+            "{:>6} | {:>7} {:>6.1} {:>6.1} | {:>7} {:>6.1} {:>6.1} | {:>7} {:>6.1} {:>6.1} | {:>12} {:>12} {:>12} {:>12} | {:>8}\n",
+            h.height,
+            block.total,
+            share(block.signature, block.total),
+            share(block.key, block.total),
+            h.received.total,
+            share(h.received.signature, h.received.total),
+            share(h.received.key, h.received.total),
+            h.published.total,
+            share(h.published.signature, h.published.total),
+            share(h.published.key, h.published.total),
+            sites[0],
+            sites[1],
+            sites[2],
+            sites[3],
+            h.wall.map_or("-".to_string(), |w| format!("{:.1}", ms(w))),
+        );
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g6_t5_the_cost_of_post_quantum_signatures_is_measured_and_recounted() {
+    /// The heights whose published traffic the observer recounts.
+    const WINDOW: u64 = 8;
+    let chain = Chain::new(4, "devnet-g6-t5");
+    let dirs: Vec<TempDir> = (0..4).map(|i| TempDir::new(&format!("t5-{i}"))).collect();
+    let wire = Wire::new();
+    let nodes = honest(&chain, &[0, 1, 2, 3], &dirs, |_| FAST, &wire).await;
+    let refs: Vec<&Node> = nodes.iter().collect();
+    let observer = Observer::start(88, addresses(&refs)).await;
+    let peers: Vec<PeerId> = nodes.iter().map(Validator::peer_id).collect();
+    observer.ready(&peers, Duration::from_secs(60)).await;
+
+    // The window opens two heights after the observer has heard every validator directly, so
+    // every message naming a height in it is published once the observer is in the mesh, and
+    // closes two heights before the tips stop being waited for, so no validator publishes for
+    // it any more (a validator re-broadcasts at its tip's height and the next only).
+    let from = highest(&refs) + 2;
+    let to = from + WINDOW - 1;
+    for node in &nodes {
+        reach(node, from, Duration::from_secs(60)).await;
+    }
+    for k in 0..12u64 {
+        let tx = payment(k).encode();
+        nodes[(k % 4) as usize].submit(tx).await.unwrap().unwrap();
+    }
+    for node in &nodes {
+        reach(node, to + 2, Duration::from_secs(120)).await;
+    }
+
+    // Published: what each validator reports, height by height, is what the observer recounts
+    // of the messages it authored. A delivery still in flight is waited for, not slept on.
+    for (i, node) in nodes.iter().enumerate() {
+        let author = node.peer_id();
+        let end = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let heights = node.metrics().await.unwrap().heights;
+            let differ: Vec<(u64, String)> = (from..=to)
+                .filter_map(|h| {
+                    let record = heights.iter().find(|r| r.height == h);
+                    published_differs(record, observer.tally(author, h)).map(|d| (h, d))
+                })
+                .collect();
+            if differ.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "validator {i}'s published traffic is not the observer's recount: {differ:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    // Not an empty comparison: every height's decision took a quorum's votes, each of which
+    // went out through its own validator's publish.
+    for h in from..=to {
+        let published = peers
+            .iter()
+            .filter(|&&p| observer.tally(p, h).envelopes > 0)
+            .count();
+        assert!(
+            published >= chain.set.quorum(),
+            "at height {h} only {published} validators were heard publishing"
+        );
+    }
+
+    // The block figures: every height a validator committed, recounted from its own ledger.
+    let mut reports = Vec::new();
+    for node in &nodes {
+        reports.push(node.metrics().await.unwrap());
+    }
+    observer.stop();
+    let mut ledgers = Vec::new();
+    for node in nodes {
+        ledgers.push(node.stop().await.expect("no node faulted").ledger);
+    }
+    let refs: Vec<_> = ledgers.iter().collect();
+    assert_agree(&refs, lowest_tip(&refs));
+
+    for (i, (report, ledger)) in reports.iter().zip(&ledgers).enumerate() {
+        let committed: Vec<&HeightCost> = report
+            .heights
+            .iter()
+            .filter(|r| r.block.is_some())
+            .collect();
+        let tip = committed.last().expect("a committed height").height;
+        assert_eq!(
+            committed.iter().map(|r| r.height).collect::<Vec<_>>(),
+            (1..=tip).collect::<Vec<_>>(),
+            "validator {i} reports every height it committed, once"
+        );
+        let (mut reported, mut recounted) = ([0u64; 6], [0u64; 6]);
+        for record in &committed {
+            let cost = record.block.as_ref().unwrap();
+            let block = ledger.store().block(record.height).unwrap().unwrap();
+            assert_eq!(
+                cost.id,
+                block.id(),
+                "validator {i}, height {}",
+                record.height
+            );
+            let again = recount_block(&block);
+            let checks = u64::from(cost.checks);
+            for (sum, figure) in reported.iter_mut().zip([
+                cost.bytes.total,
+                cost.bytes.signature,
+                cost.bytes.key,
+                cost.witness.count,
+                cost.certificate.count,
+                cost.bytes.signatures + cost.bytes.keys,
+            ]) {
+                *sum += figure;
+            }
+            for (sum, figure) in recounted.iter_mut().zip([
+                again.total,
+                again.signatures * SIG,
+                again.keys * KEY,
+                checks * again.witness_per_check,
+                u64::from(cost.judged),
+                again.signatures + again.keys,
+            ]) {
+                *sum += figure;
+            }
+            assert!(cost.checks >= 1, "validator {i}: every block is checked");
+        }
+        assert_eq!(
+            reported, recounted,
+            "validator {i}: [bytes, signature bytes, key bytes, witness verifications, \
+             certificate verifications, signatures and keys] reported against recounted"
+        );
+
+        // Every site was measured, and transactions put witnesses and keys in blocks.
+        for site in Site::ALL {
+            let made: u64 = report.heights.iter().map(|h| h.at(site).count).sum();
+            let time: Duration = report.heights.iter().map(|h| h.at(site).time).sum();
+            assert!(
+                made > 0 && time > Duration::ZERO,
+                "validator {i}: nothing measured at {}",
+                site.name()
+            );
+        }
+        assert!(
+            committed
+                .iter()
+                .any(|r| r.block.as_ref().unwrap().bytes.keys > 0)
+        );
+        assert!(report.heights.iter().any(|r| r.received.total > 0));
+
+        println!("{}", table(&format!("validator {i}"), &report.heights));
+        println!("{}", report.text);
+    }
 }

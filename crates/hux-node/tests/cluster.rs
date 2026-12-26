@@ -7,6 +7,7 @@
 //! | one validator produces and finalizes blocks alone (the action plan's intermediate milestone) | `g6_s7_a_validator_alone_finalizes_blocks_on_the_network` |
 //! | a 4-node cluster finalizes 100 heights with transactions | `g6_s7_four_nodes_finalize_100_heights_with_transactions` |
 //! | a restarted node resumes at its tip | `g6_s7_a_restarted_node_resumes_at_its_tip` |
+//! | (S9, D31) a validator alone, whose every publish fails, counts nothing as published | `g6_s9_a_validator_alone_counts_nothing_as_published` |
 //!
 //! Tests wait on conditions (a status reaching a height), never on fixed sleeps, with generous
 //! deadlines for slow runners (G5's lesson), and check agreement on the stopped validators'
@@ -18,7 +19,7 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use common::{Chain, FAST, TempDir, memory_ledger, payment};
 use hux_network::peer::PeerId;
-use hux_node::{Parts, Validator, ValidatorConfig};
+use hux_node::{Bytes, Parts, Site, Validator, ValidatorConfig};
 use hux_signer::LocalSigner;
 use hux_state::store::{StateStore, memory::MemoryStore};
 use hux_types::{codec::Codec, consensus::TxId};
@@ -114,6 +115,46 @@ async fn g6_s7_a_validator_alone_finalizes_blocks_on_the_network() {
     );
     let block = parts.ledger.store().block(admitted + 1).unwrap().unwrap();
     assert_eq!(block.body.len(), 1, "in the block after it was admitted");
+}
+
+/// Only what the network accepted is published (S9, D31): with no peer, every publish is refused,
+/// so a validator alone reports none, while it still decides, applies and verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g6_s9_a_validator_alone_counts_nothing_as_published() {
+    let chain = Chain::new(1, "devnet-s9-live-alone");
+    let dir = TempDir::new("alone-s9");
+    let node = start(&chain, 0, &dir, None, Vec::new()).await;
+    node.submit(payment(0).encode()).await.unwrap().unwrap();
+    reach(&node, 5, Duration::from_secs(60)).await;
+    let report = node.metrics().await.unwrap();
+    node.stop().await.unwrap();
+
+    let decided = report.heights.iter().filter(|h| h.block.is_some()).count();
+    assert!(decided >= 5, "it decided heights: {decided}");
+    for height in &report.heights {
+        assert_eq!(
+            height.published,
+            Bytes::default(),
+            "height {}",
+            height.height
+        );
+        // No peer, so no gossip received either.
+        assert_eq!(
+            height.received,
+            Bytes::default(),
+            "height {}",
+            height.height
+        );
+        assert_eq!(height.at(Site::Envelope).count, 0);
+    }
+    // Its own messages still go through the pipeline, and its blocks through the ledger.
+    let sum = |site| report.heights.iter().map(|h| h.at(site).count).sum::<u64>();
+    assert!(sum(Site::Vote) > 0 && sum(Site::Certificate) > 0 && sum(Site::Witness) > 0);
+    assert!(
+        report
+            .text
+            .contains("hux_bytes_total{scope=\"published\",part=\"all\"} 0\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

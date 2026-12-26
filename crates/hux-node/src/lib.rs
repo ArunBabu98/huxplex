@@ -12,9 +12,11 @@
 //! | S7 · the consensus store: the last decision, own proposals and evidence, across a crash (D13, D26) | [`store`] |
 //! | S7 · the engine: the parts joined without I/O, one height at a time (D26) | [`engine`] |
 //! | S7 · the network driver: an engine over `hux-network`'s node (D7, D11, D26) | [`node`] |
+//! | S9 · what post-quantum signatures cost: per-height records and OpenMetrics text (D17, D31) | [`metrics`] |
 
 pub mod engine;
 pub mod mempool;
+pub mod metrics;
 pub mod node;
 pub mod store;
 
@@ -22,5 +24,6 @@ pub use engine::{
     ApplyError, Effect, Engine, EngineConfig, EngineError, Now, Status, Timeouts, refusal_kind,
 };
 pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
+pub use metrics::{BlockCost, Bytes, HeightCost, Meter, Report, Site, Verifications};
 pub use node::{NodeFault, Parts, Validator, ValidatorConfig};
 pub use store::{ConsensusStore, ConsensusStoreError};

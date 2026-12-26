@@ -7,7 +7,8 @@
 //! as a [`Now`]) and answers with [`Effect`]s for its driver to carry out: publish, fetch a block,
 //! penalise a peer, catch up. It owns no socket, no runtime and no clock, so the same engine runs
 //! in a deterministic harness (virtual time, an in-process bus) and under the network driver
-//! ([`crate::node`]). It is to the node what the core is to Algorithm 1 (D26).
+//! ([`crate::node`]). It is to the node what the core is to Algorithm 1 (D26). (Its [`Meter`]
+//! reads a clock to measure what verifying costs, S9; nothing the engine decides reads it.)
 //!
 //! # A height
 //!
@@ -53,11 +54,19 @@
 //! then their registered transport peers, so one such peer delays it by a turn, never stops it.
 //! Without this a node could stay behind for good: every later message from the height ahead
 //! is a duplicate, refused before it could ask again (plan D29, found by G6-T1).
+//!
+//! # What verifying costs (S9, D31)
+//!
+//! The engine feeds its [`Meter`] where signatures are verified: the pipeline's checks of
+//! consensus messages (`vote`), a judged block's parent certificate (`certificate`), and every
+//! ledger check of a block, the judgement's and the apply's alike (`witness`); and, on each
+//! commit, the block itself. The driver adds the gossip it receives and publishes
+//! ([`Engine::meter_mut`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hux_consensus::{
@@ -82,6 +91,7 @@ use hux_types::{
 
 use crate::{
     mempool::{Caps, Mempool, Refusal as MempoolRefusal},
+    metrics::{Meter, Site, Verifications},
     store::{ConsensusStore, ConsensusStoreError},
 };
 
@@ -291,6 +301,8 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     /// Set when the engine failed inside a call that cannot return the error (a catch-up's
     /// apply); the driver checks it and stops.
     fault: Option<String>,
+    /// What verifying costs, per height (S9, D31).
+    meter: Meter,
 }
 
 impl<S: StateStore, V: VoteSigner> std::fmt::Debug for Engine<S, V> {
@@ -343,17 +355,22 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let mut tip = ledger
             .tip()?
             .ok_or_else(|| EngineError::Inconsistent("no tip after genesis".into()))?;
+        let mut meter = Meter::new(tip.height + 1);
 
         let mut tip_commit = None;
         if let Some(decided) = store.tip()? {
             let height = decided.block.header.height;
             if height == tip.height + 1 {
                 // Decided, written, and not yet applied when the node stopped.
-                ledger.apply_block(&decided.block).map_err(|e| {
+                let workers = ledger.workers();
+                let (applied, validation) = ledger.apply_block_on(&decided.block, workers);
+                meter.checked(decided.block.id(), &validation);
+                applied.map_err(|e| {
                     EngineError::Inconsistent(format!(
                         "the decided block {height} does not apply: {e}"
                     ))
                 })?;
+                meter.committed(&decided.block, false);
                 tip = decided.block.header.clone();
             }
             if decided.block.id() == tip.id() {
@@ -408,6 +425,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             unsigned: 0,
             evidence: 0,
             fault: None,
+            meter,
         };
         engine.evidence = engine.store.evidence()?.len();
         if engine.tip_commit.is_none() && engine.tip.height == 0 {
@@ -415,6 +433,16 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         engine.start_height(now)?;
         Ok(engine)
+    }
+
+    /// What verifying has cost, per height (S9, D31).
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    /// The meter, for the driver to add the gossip it receives and publishes.
+    pub fn meter_mut(&mut self) -> &mut Meter {
+        &mut self.meter
     }
 
     /// The effects produced since the last call, in order.
@@ -551,7 +579,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         relay: PeerId,
         bytes: &[u8],
     ) -> Result<(), EngineError> {
-        match self.pipeline.check(self.height(), bytes) {
+        match self.check(bytes) {
             Ok(checked) => self.accept(now, Some(relay), checked),
             Err(refusal) => {
                 self.refused += 1;
@@ -657,12 +685,16 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 entry.block.header.height
             )));
         }
-        match self.ledger.check_block(&entry.block) {
+        let (checked, validation) = self
+            .ledger
+            .check_block_on(&entry.block, self.ledger.workers());
+        self.meter.checked(entry.block.id(), &validation);
+        match checked {
             Ok(_) => {}
             Err(BlockError::Invalid(why)) => return Err(ApplyError::Refused(why.to_string())),
             Err(BlockError::Store(e)) => return Err(self.fail(e.to_string())),
         }
-        self.commit(entry.clone())
+        self.commit(entry.clone(), false)
             .map_err(|e| self.fail(e.to_string()))
     }
 
@@ -737,10 +769,16 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// Makes `decided` the tip: written to the consensus store, applied by the ledger, the
-    /// mempool re-checked, the height's state cleared (D26's order).
-    fn commit(&mut self, decided: CommittedBlock) -> Result<(), EngineError> {
+    /// mempool re-checked, the height's state cleared (D26's order). `by_core` says whether this
+    /// node's core decided it, or a catch-up brought it (for the meter's wall time).
+    fn commit(&mut self, decided: CommittedBlock, by_core: bool) -> Result<(), EngineError> {
         self.store.set_tip(&decided)?;
-        self.ledger.apply_block(&decided.block)?;
+        let (applied, validation) = self
+            .ledger
+            .apply_block_on(&decided.block, self.ledger.workers());
+        self.meter.checked(decided.block.id(), &validation);
+        applied?;
+        self.meter.committed(&decided.block, by_core);
         self.mempool.committed(&self.ledger, &decided.block)?;
         self.tip = decided.block.header;
         self.tip_commit = Some(decided.commit);
@@ -876,7 +914,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// Delivers an own message back through the pipeline, as anyone's would be, and on to the
     /// core. Gossip's echo of it is then a duplicate.
     fn deliver_own(&mut self, now: Now, bytes: &[u8]) -> Result<(), EngineError> {
-        match self.pipeline.check(self.height(), bytes) {
+        match self.check(bytes) {
             Ok(checked) => self.accept(now, None, checked),
             // A re-delivered message the pipeline has seen, or the genesis vote once the height
             // moved on: nothing new.
@@ -966,10 +1004,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                     .ok_or_else(|| {
                         EngineError::Inconsistent("decided a block whose body is not held".into())
                     })?;
-                self.commit(CommittedBlock {
-                    block,
-                    commit: decision.commit,
-                })?;
+                self.commit(
+                    CommittedBlock {
+                        block,
+                        commit: decision.commit,
+                    },
+                    true,
+                )?;
                 self.start_at = Some(now.mono + self.timeouts.commit);
             }
             Output::Evidence(evidence) => {
@@ -987,7 +1028,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// [`Self::deliver_own`] it returns the input instead of feeding it, for [`Self::run`]'s
     /// queue.
     fn own_input(&mut self, bytes: &[u8]) -> Result<Option<Input>, EngineError> {
-        match self.pipeline.check(self.height(), bytes) {
+        match self.check(bytes) {
             Ok(Checked::Vote(vote)) => Ok(Some(Input::Vote(vote))),
             Ok(Checked::Proposal { proposal, .. }) => Ok(Some(Input::Proposal(proposal))),
             Ok(Checked::Evidence(_)) => Ok(None),
@@ -1086,10 +1127,15 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(false);
         };
         // Its signatures and quorum here; that it names the tip is the ledger's check 3.
-        let Ok(parent) = verify_qc(&self.set, parent, VotePhase::Commit) else {
+        let start = Instant::now();
+        let parent = verify_qc(&self.set, parent, VotePhase::Commit);
+        self.meter.judged(block.id(), start.elapsed());
+        let Ok(parent) = parent else {
             return Ok(false);
         };
-        match self.ledger.check_block(block) {
+        let (checked, validation) = self.ledger.check_block_on(block, self.ledger.workers());
+        self.meter.checked(block.id(), &validation);
+        match checked {
             Ok(_) => {}
             Err(BlockError::Invalid(_)) => return Ok(false),
             Err(BlockError::Store(e)) => return Err(e.into()),
@@ -1107,6 +1153,33 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.tip_votes.clear();
         }
         Ok(true)
+    }
+
+    /// The pipeline's check of a consensus message at the current height, timed for the meter
+    /// when it reached the message's signatures: a message refused before them (undecodable, a
+    /// duplicate, a stranger's, outside the window, a lone `PrePrepare`, not the leader's or not
+    /// its builder's, under a key or suite not registered) cost no verification.
+    fn check(&mut self, bytes: &[u8]) -> Result<Checked, PipelineRefusal> {
+        let start = Instant::now();
+        let checked = self.pipeline.check(self.height(), bytes);
+        let took = start.elapsed();
+        let verified = matches!(
+            &checked,
+            Ok(_)
+                | Err(PipelineRefusal::BadSignature { .. }
+                    | PipelineRefusal::Proposal(_)
+                    | PipelineRefusal::Evidence(_))
+        );
+        if verified {
+            self.meter.verified(
+                Site::Vote,
+                Verifications {
+                    count: 1,
+                    time: took,
+                },
+            );
+        }
+        checked
     }
 
     fn fetch(&mut self, id: BlockId) {

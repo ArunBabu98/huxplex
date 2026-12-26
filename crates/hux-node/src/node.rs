@@ -16,6 +16,10 @@
 //! answered from [`Engine::answer`]. Time is `tokio::time`'s; the engine is ticked at its own
 //! next deadline.
 //!
+//! Every gossip envelope received, with the time `hux-network` took to verify it, and every
+//! consensus envelope published, once the network has accepted it, goes to the engine's
+//! [`crate::Meter`] (S9, D31); [`Validator::metrics`] reads it.
+//!
 //! A publish that fails (no peer subscribed yet, as for a validator alone) is not an error: the
 //! engine delivers its own messages to itself and re-broadcasts them (D26).
 
@@ -48,6 +52,7 @@ use zeroize::Zeroizing;
 use crate::{
     engine::{Effect, Engine, EngineConfig, EngineError, Now, Status},
     mempool::Refusal,
+    metrics::{Bytes, Report, envelope_bytes},
     store::ConsensusStore,
 };
 
@@ -100,6 +105,7 @@ pub enum NodeFault {
 enum Command {
     Submit(Vec<u8>, oneshot::Sender<Result<TxId, Refusal>>),
     Evidence(oneshot::Sender<Result<Vec<Evidence>, String>>),
+    Metrics(oneshot::Sender<Report>),
     Stop,
 }
 
@@ -217,6 +223,16 @@ where
             .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
     }
 
+    /// What verifying has cost this validator: the OpenMetrics text and the per-height records
+    /// (S9, D31).
+    pub async fn metrics(&self) -> Result<Report, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Metrics(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await.map_err(|_| NodeFault::Lost)
+    }
+
     /// What this node's peer table says of `peer`: whether it is connected, or banned.
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeFault> {
         Ok(self.node.peer_state(peer).await?)
@@ -252,6 +268,16 @@ fn now(origin: Instant) -> Now {
 /// A fetched body coming back to the driver's loop.
 type Fetched = (Option<PeerId>, BlockId, Option<Block>);
 
+/// A consensus envelope the network accepted, coming back to the driver's loop for the meter:
+/// the height it names and its bytes.
+type Published = (Option<u64>, Bytes);
+
+/// Where the tasks the driver spawns send their results.
+struct Returns {
+    fetched: mpsc::UnboundedSender<Fetched>,
+    published: mpsc::UnboundedSender<Published>,
+}
+
 struct Driver<S: StateStore, V: VoteSigner> {
     engine: Engine<S, V>,
     node: NodeHandle,
@@ -272,8 +298,13 @@ where
         mut commands: mpsc::UnboundedReceiver<Command>,
     ) -> Result<Parts<S, V>, NodeFault> {
         let (fetched_tx, mut fetched) = mpsc::unbounded_channel::<Fetched>();
+        let (published_tx, mut published) = mpsc::unbounded_channel::<Published>();
+        let returns = Returns {
+            fetched: fetched_tx,
+            published: published_tx,
+        };
         loop {
-            self.carry_out(&fetched_tx).await?;
+            self.carry_out(&returns).await?;
             self.status.send_replace(self.engine.status());
             let deadline = self.origin + self.engine.next_deadline();
             tokio::select! {
@@ -284,6 +315,9 @@ where
                     Some(Command::Evidence(reply)) => {
                         let _ = reply.send(self.engine.evidence().map_err(|e| e.to_string()));
                     }
+                    Some(Command::Metrics(reply)) => {
+                        let _ = reply.send(self.engine.meter().report());
+                    }
                     Some(Command::Stop) | None => break,
                 },
                 event = events.recv() => match event {
@@ -292,6 +326,9 @@ where
                 },
                 Some((from, id, block)) = fetched.recv() => {
                     self.engine.on_block(now(self.origin), from, id, block)?;
+                }
+                Some((height, bytes)) = published.recv() => {
+                    self.engine.meter_mut().published(height, bytes);
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     self.engine.tick(now(self.origin))?;
@@ -311,7 +348,9 @@ where
             NodeEvent::Gossip {
                 message,
                 propagated_by,
+                verified_in,
             } => {
+                self.engine.meter_mut().received(&message, verified_in);
                 if message.topic == GossipTopic::consensus() {
                     let author = PeerId::from_ml_dsa_pk(message.from.clone());
                     self.engine.on_consensus(
@@ -342,10 +381,7 @@ where
     }
 
     /// Carries out the engine's effects, until a catch-up leaves none.
-    async fn carry_out(
-        &mut self,
-        fetched: &mpsc::UnboundedSender<Fetched>,
-    ) -> Result<(), NodeFault> {
+    async fn carry_out(&mut self, returns: &Returns) -> Result<(), NodeFault> {
         loop {
             let effects = self.engine.take_effects();
             if effects.is_empty() {
@@ -354,13 +390,14 @@ where
             for effect in effects {
                 match effect {
                     Effect::PublishConsensus(payload) => {
-                        self.publish(GossipTopic::consensus(), payload)?;
+                        self.publish(GossipTopic::consensus(), payload, Some(&returns.published))?;
                     }
                     Effect::PublishTransaction(payload) => {
-                        self.publish(GossipTopic::shard_mempool(0), payload)?;
+                        self.publish(GossipTopic::shard_mempool(0), payload, None)?;
                     }
                     Effect::Fetch { block, from } => {
-                        tokio::spawn(fetch(self.node.clone(), block, from, fetched.clone()));
+                        let fetched = returns.fetched.clone();
+                        tokio::spawn(fetch(self.node.clone(), block, from, fetched));
                     }
                     Effect::Penalize { peer, offence } => {
                         // Only fails if the node has stopped, which the event stream reports.
@@ -383,14 +420,26 @@ where
         }
     }
 
-    /// Signs a gossip envelope for `payload` and publishes it in a task of its own.
-    fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<(), NodeFault> {
+    /// Signs a gossip envelope for `payload` and publishes it in a task of its own. With
+    /// `metered`, the envelope's bytes are sent there once the network accepts it.
+    fn publish(
+        &self,
+        topic: GossipTopic,
+        payload: Vec<u8>,
+        metered: Option<&mpsc::UnboundedSender<Published>>,
+    ) -> Result<(), NodeFault> {
         let message = GossipMessage::sign(&self.gossip_key, topic, self.network, payload)
             .map_err(|e| NodeFault::Key(e.to_string()))?;
+        let metered = metered.map(|tx| (tx.clone(), envelope_bytes(&message)));
         let node = self.node.clone();
         tokio::spawn(async move {
-            // No peer subscribed yet is not an error: the engine re-broadcasts (D26).
-            let _ = node.publish(message).await;
+            // No peer subscribed yet is not an error: the engine re-broadcasts (D26). Only what
+            // went out is counted as published.
+            if node.publish(message).await.is_ok()
+                && let Some((tx, published)) = metered
+            {
+                let _ = tx.send(published);
+            }
         });
         Ok(())
     }
