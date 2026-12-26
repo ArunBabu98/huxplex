@@ -67,6 +67,7 @@ pub const FAST: Timeouts = Timeouts {
     commit: Duration::from_millis(20),
     rebroadcast: Duration::from_millis(500),
     catch_up: Duration::from_millis(200),
+    catch_up_request: Duration::from_secs(2),
 };
 
 fn tx_suite() -> AlgoSuite {

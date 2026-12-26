@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`Effect::PublishConsensus`], [`Effect::PublishTransaction`] | signs a gossip envelope with the transport key, publishes it on `huxplex/consensus` or `huxplex/shard/0/mempool` |
 //! | [`Effect::Fetch`] | asks each peer in turn with `GetBlock`, in a task of its own, and hands the first body back |
-//! | [`Effect::CatchUp`] | runs S5's [`catch_up`] with the peer, applying each block through the engine, and stops processing other events meanwhile (D11: a node behind stops voting while it syncs) |
+//! | [`Effect::CatchUp`] | runs S5's [`catch_up`] with the peer, applying each block through the engine, and stops processing other events meanwhile (D11: a node behind stops voting while it syncs); each request waits at most `Timeouts::catch_up_request` (D36) |
 //! | [`Effect::Penalize`] | scores the offence in the node's peer table |
 //!
 //! Gossip on the consensus topic goes to [`Engine::on_consensus`] with the envelope's author and
@@ -434,10 +434,11 @@ where
                     Effect::CatchUp { peer } => {
                         let set = self.engine.set().clone();
                         let tip = self.engine.tip();
+                        let wait = self.engine.timeouts().catch_up_request;
                         let engine = &mut self.engine;
                         // A failed catch-up is the peer's (already penalised) or the network's;
                         // a fault of this node is in `engine.fault()`, which `caught_up` reports.
-                        let _ = catch_up(&self.node, peer, &set, tip, |entry, _| {
+                        let _ = catch_up(&self.node, peer, &set, tip, wait, |entry, _| {
                             engine.apply_committed(entry)
                         })
                         .await;

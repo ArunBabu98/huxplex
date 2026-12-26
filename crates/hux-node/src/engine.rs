@@ -132,12 +132,16 @@ pub struct Timeouts {
     pub rebroadcast: Duration,
     /// Between two catch-ups started by the engine (D26).
     pub catch_up: Duration,
+    /// How long one catch-up request waits for its answer (D36): what a peer that never
+    /// answers costs a node behind, which votes on nothing while it syncs (D11).
+    pub catch_up_request: Duration,
 }
 
 impl Timeouts {
-    /// The devnet's (D9, D14, D26): propose 1 s + 0.5 s per round, prevote and precommit 0.5 s +
-    /// 0.25 s per round, 1 s between heights, re-broadcast every 2 s, a catch-up at most every
-    /// second.
+    /// The devnet's (D9, D14, D26, D36): propose 1 s + 0.5 s per round, prevote and precommit
+    /// 0.5 s + 0.25 s per round, 1 s between heights, re-broadcast every 2 s, a catch-up at most
+    /// every second, and 10 s for one catch-up request: a full batch, at most
+    /// `MAX_BLOCK_RESPONSE_LEN`, is about 7 s at 20 Mbit/s.
     pub const DEVNET: Timeouts = Timeouts {
         propose: Duration::from_millis(1_000),
         propose_delta: Duration::from_millis(500),
@@ -146,6 +150,7 @@ impl Timeouts {
         commit: Duration::from_millis(1_000),
         rebroadcast: Duration::from_millis(2_000),
         catch_up: Duration::from_millis(1_000),
+        catch_up_request: Duration::from_secs(10),
     };
 
     /// How long a timeout for `step` at `round` runs.
@@ -496,6 +501,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// The mempool, read-only.
     pub fn mempool(&self) -> &Mempool {
         &self.mempool
+    }
+
+    /// The engine's timeouts, as configured.
+    pub fn timeouts(&self) -> Timeouts {
+        self.timeouts
     }
 
     /// The evidence kept, in slot order.

@@ -12,6 +12,7 @@
 //! | 100 heights in batches of 64, ending on the server's tip and state root | `g6_s5_a_node_100_heights_behind_catches_up` |
 //! | a short certificate stops the catch-up by name and costs the server | `a_bad_certificate_is_refused_and_the_peer_penalised` |
 //! | a block the ledger refuses, though certified, stops it at that height | `a_block_the_ledger_refuses_is_not_applied` |
+//! | a peer that never answers costs one request timeout, not the protocol's 30 s, and no penalty (D36) | `d36_a_silent_peer_costs_one_request_timeout` |
 //!
 //! Tests wait on conditions, never on fixed sleeps (G5's lesson).
 
@@ -26,6 +27,7 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{
+    block::REQUEST_TIMEOUT,
     node::{Node, NodeConfig, NodeEvent, NodeHandle},
     peer::PeerId,
     peers::Offence,
@@ -165,6 +167,15 @@ async fn start(i: u8, bootstrap: &[(PeerId, SocketAddr)]) -> (NodeHandle, Receiv
 /// Starts a server holding `blocks` (by height) and a client pointed at it, waits until they are
 /// connected, and returns the client, its events and the server's id.
 async fn pair(blocks: Vec<CommittedBlock>) -> (NodeHandle, Receiver<NodeEvent>, PeerId) {
+    pair_answering(blocks, true).await
+}
+
+/// [`pair`], with a server that answers block requests only if `answers`: a silent one reads
+/// each request and lets it wait, as a Byzantine peer would.
+async fn pair_answering(
+    blocks: Vec<CommittedBlock>,
+    answers: bool,
+) -> (NodeHandle, Receiver<NodeEvent>, PeerId) {
     let (server, mut server_events) = start(40, &[]).await;
     let by_height: BTreeMap<u64, CommittedBlock> = blocks
         .into_iter()
@@ -173,7 +184,9 @@ async fn pair(blocks: Vec<CommittedBlock>) -> (NodeHandle, Receiver<NodeEvent>, 
     let responder = server.clone();
     tokio::spawn(async move {
         while let Some(event) = server_events.recv().await {
-            if let NodeEvent::BlockRequest { request, id, .. } = event {
+            if let NodeEvent::BlockRequest { request, id, .. } = event
+                && answers
+            {
                 let response = match request {
                     BlockRequest::GetCommitted { from, max } => {
                         committed_response(from, max, |h| by_height.get(&h).cloned())
@@ -237,9 +250,14 @@ async fn g6_s5_a_node_100_heights_behind_catches_up() {
     let (blocks, server_tip) = chain(&set);
     let (client, _events, server) = pair(blocks).await;
     let (mut ledger, tip) = genesis_tip();
-    let synced = catch_up(&client, server, &set, tip, |entry, _commit| {
-        ledger.apply_block(&entry.block).map_err(|e| e.to_string())
-    })
+    let synced = catch_up(
+        &client,
+        server,
+        &set,
+        tip,
+        REQUEST_TIMEOUT,
+        |entry, _commit| ledger.apply_block(&entry.block).map_err(|e| e.to_string()),
+    )
     .await
     .unwrap();
     assert_eq!(synced.applied, HEIGHTS);
@@ -260,7 +278,7 @@ async fn a_bad_certificate_is_refused_and_the_peer_penalised() {
     let (client, mut events, server) = pair(blocks).await;
     let (mut ledger, tip) = genesis_tip();
     let mut applied = 0;
-    let stopped = catch_up(&client, server, &set, tip, |entry, _| {
+    let stopped = catch_up(&client, server, &set, tip, REQUEST_TIMEOUT, |entry, _| {
         applied += 1;
         ledger.apply_block(&entry.block).map_err(|e| e.to_string())
     })
@@ -290,7 +308,7 @@ async fn a_block_the_ledger_refuses_is_not_applied() {
     last.commit = commit(&set, &last.block.header, 3);
     let (client, mut events, server) = pair(blocks).await;
     let (mut ledger, tip) = genesis_tip();
-    let stopped = catch_up(&client, server, &set, tip, |entry, _| {
+    let stopped = catch_up(&client, server, &set, tip, REQUEST_TIMEOUT, |entry, _| {
         ledger.apply_block(&entry.block).map_err(|e| e.to_string())
     })
     .await;
@@ -306,4 +324,34 @@ async fn a_block_the_ledger_refuses_is_not_applied() {
     );
     assert_eq!(ledger.tip().unwrap().unwrap().height, HEIGHTS - 1);
     assert!(reported(&mut events, server, Offence::BadBlockResponse).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d36_a_silent_peer_costs_one_request_timeout() {
+    let set = validators();
+    let (blocks, _) = chain(&set);
+    let (client, mut events, server) = pair_answering(blocks, false).await;
+    let (_, tip) = genesis_tip();
+    let wait = Duration::from_secs(1);
+    let begin = tokio::time::Instant::now();
+    let stopped = catch_up(
+        &client,
+        server,
+        &set,
+        tip,
+        wait,
+        |_, _| Ok::<(), String>(()),
+    )
+    .await;
+    let took = begin.elapsed();
+    assert!(
+        matches!(stopped, Err(SyncError::Timeout(w)) if w == wait),
+        "{stopped:?}"
+    );
+    assert!(
+        took >= wait && took < REQUEST_TIMEOUT / 2,
+        "a silent peer cost {took:?}, not the catch-up's {wait:?}"
+    );
+    // Silence proves nothing: the peer is not reported for a bad answer.
+    assert!(!reported(&mut events, server, Offence::BadBlockResponse).await);
 }

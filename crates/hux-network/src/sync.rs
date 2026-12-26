@@ -8,10 +8,17 @@
 //! node's ledger as it is applied. A peer whose answer fails either is penalised
 //! ([`Offence::BadBlockResponse`]) and the catch-up stops with the reason.
 //!
+//! Each request waits at most the caller's `request_timeout`, not the block protocol's 30 s
+//! [`crate::block::REQUEST_TIMEOUT`] (plan D36). A node behind stops voting while it syncs (D11),
+//! so a peer that never answers holds it for as long as a request may wait: a Byzantine relay,
+//! asked first because it delivered the message that showed the node was behind, would cost it
+//! 30 s a turn. Silence is not proof of anything, so a timeout costs the peer nothing; the
+//! caller asks the next peer.
+//!
 //! The responder's side is [`committed_response`]: as many committed blocks as fit the response
 //! bound, from the height asked, at most as many as asked.
 
-use std::fmt::Display;
+use std::{fmt::Display, time::Duration};
 
 use hux_consensus::{SyncRefusal, Tip, ValidatorSet, VerifiedQc, check_batch};
 use hux_types::{
@@ -38,6 +45,9 @@ pub enum SyncError {
     Refused(#[from] SyncRefusal),
     #[error("the ledger refused the block at height {height}: {why}")]
     Ledger { height: u64, why: String },
+    /// The peer did not answer a request within the catch-up's request timeout.
+    #[error("the peer did not answer within {0:?}")]
+    Timeout(Duration),
 }
 
 /// Where a catch-up ended.
@@ -53,12 +63,14 @@ pub struct Synced {
 
 /// Catches up from `tip` with `peer`'s committed blocks, applying each with `apply` (the node's
 /// ledger) after its batch has checked. Stops when the peer has nothing newer, or at the first
-/// failure, after penalising the peer if the failure was its answer.
+/// failure, after penalising the peer if the failure was its answer. Each request waits at most
+/// `request_timeout` ([`SyncError::Timeout`], which penalises no one).
 pub async fn catch_up<E: Display>(
     node: &NodeHandle,
     peer: PeerId,
     set: &ValidatorSet,
     mut tip: Tip,
+    request_timeout: Duration,
     mut apply: impl FnMut(&CommittedBlock, &VerifiedQc) -> Result<(), E>,
 ) -> Result<Synced, SyncError> {
     let (mut applied, mut requests) = (0, 0);
@@ -68,7 +80,10 @@ pub async fn catch_up<E: Display>(
             max: MAX_COMMITTED_BATCH,
         };
         requests += 1;
-        let batch = match node.request_blocks(peer, request).await? {
+        let answer = tokio::time::timeout(request_timeout, node.request_blocks(peer, request))
+            .await
+            .map_err(|_| SyncError::Timeout(request_timeout))??;
+        let batch = match answer {
             BlockResponse::Committed(batch) => batch,
             BlockResponse::Block(_) => {
                 node.penalize(peer, Offence::BadBlockResponse)?;
