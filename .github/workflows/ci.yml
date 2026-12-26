@@ -96,6 +96,17 @@ jobs:
         # calibration prints every price this runner implies against V1, Linux's first-touch page
         # faults included; a price above V1's fails the step.
         run: ./scripts/g4-gate.sh 3
+      - name: G6 gate suite — G6-T1…T5 by name, the replay pins and the soak (G6 · S10)
+        # As the G3 and G4 steps: each gate on its own, counts held to the source in both
+        # directions. Each gate has a simulated half (virtual time, seeded) and a live half (four
+        # validators over QUIC on localhost); the live halves run twice more, because a slower
+        # runner moves where the timeouts land. The D20 pins are the same constants on every
+        # runner, so a green matrix is identical decisions and identical ledgers on the three
+        # architectures. Then D18's soak, five minutes on each runner: three honest validators on
+        # disk and one adversary rotating its strategy every minute, through partitions, heals and
+        # a crash-restart each minute, with signing keys rotating every few seconds. G6-T5 and the
+        # soak print what this runner measured.
+        run: ./scripts/g6-gate.sh 2 300
       - name: Self-verifying walkthroughs
         run: |
           cargo run -q -p hux-crypto  --example crypto_walkthrough
@@ -125,16 +136,18 @@ jobs:
         run: ./scripts/check-reproducible.sh
 
   fuzz:
-    name: fuzz every decoder and the HuxVM oracles (G2-T4, G2b · E8, G4 · S10)
-    # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — the six
-    # consensus types, the two wire envelopes and the ledger's snapshot — on the dated nightly pinned in
+    name: fuzz every decoder and the oracles (G2-T4, G2b · E8, G4 · S10, G6 · S10)
+    # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — fifteen
+    # today, the table in scripts/fuzz.sh — on the dated nightly pinned in
     # fuzz/rust-toolchain.toml. G4 · S10 adds three oracle targets: the deploy path and the gas
-    # path, the interpreter against its reference, and parallel validation against sequential. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
+    # path, the interpreter against its reference, and parallel validation against sequential.
+    # G6 · S10 adds a fourth: the consensus core under schedules the fuzzer chooses, held to the
+    # simulator's invariants. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
     # reproducible build are untouched. What each step proves: fuzz/README.md.
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
-      # Per target. Twelve targets (nine decoders, three G4 oracles), so ≈ 12 minutes of fuzzing
+      # Per target. Nineteen targets (fifteen decoders, four oracles), so ≈ 19 minutes of fuzzing
       # after the build. A smoke run on every
       # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
       HUX_FUZZ_SECONDS: 60
