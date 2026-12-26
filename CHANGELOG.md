@@ -145,6 +145,37 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
   - Deterministic tests beside it recount every decided block and every check of it (including
     recovery and catch-up), and every signature in each kind of consensus message; a validator
     alone, whose every publish is refused, counts nothing as published.
+- **S10, the gate suite, the soak and the core's fuzz target** (2026-12-26):
+  - Plan D32 (both choices taken by the owner, as recommended) records what the soak rotates
+    through and what fuzzes the core.
+  - **`scripts/g6-gate.sh`** runs every G6 gate on its own: each gate's simulated half and its
+    live half (the live halves repeated), the two D20 replay pins, and the soak. The number of
+    tests each row runs is held to the source in both directions, so a renamed or a new gate test
+    fails the script rather than going unrun. CI runs it on the three architectures, with a
+    5-minute soak.
+  - **The soak** (`hux-node/tests/soak.rs`, D18): three honest validators on disk and one
+    adversary that changes strategy every minute: two-faced, silent, stale replayer, `nil`
+    voter. Each minute one honest validator is cut off and healed, and another crashes and
+    restarts from its files; short key epochs make every validator rotate its vote key many
+    times.
+    - Checked: agreement on every tip and every stopped ledger; the chain moving after each
+      restart; evidence only against the adversary; no transaction twice.
+    - Each minute, the adversary must have played its strategy, and only it, at least once per
+      four heights. The first runs showed why: an adversary that had lost touch with the honest
+      nodes left every other check green.
+  - **The `consensus_sim` fuzz target**: the simulator's random choices (delays, drops,
+    duplicates, verdict timing, the Byzantine node's moves) come from the fuzzer's bytes, and
+    the input also picks the strategy and the network. The simulator's invariants are the
+    oracle. Ten seeds, one per strategy and one honest, each deciding both heights; the canary
+    proves it. `hux-consensus`'s simulator gains `Config::choices`.
+  - The fuzz job now fuzzes 19 targets: 15 decoders and 4 oracles.
+  - Found by the soak, fixed with its own plan row and test:
+    - **D33** (`hux-network`, `hux-node`): a stopped or crashed validator's network node kept
+      running while any task the validator had spawned still held a handle to it (a block fetch
+      waits up to 30 s). Restarted on its key meanwhile, the validator shared its identity with
+      that old node, and its peers sent part of its traffic there: a stalled chain with every
+      connection up. `NodeHandle::shutdown` now stops a node whatever handles remain, and
+      returns once its swarm is gone. `Validator::abort` and `Validator::stop` await it.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
