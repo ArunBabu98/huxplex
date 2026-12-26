@@ -1,0 +1,1147 @@
+//! The engine — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
+//! D9, D11, D13, D14, D26).
+//!
+//! Where a validator's parts meet, without I/O: one height's [`Core`], the [`Ledger`], the
+//! signer, the [`Mempool`], the D10 [`Pipeline`] and the [`ConsensusStore`]. The engine takes
+//! events (a consensus message, a transaction, a fetched block, the passing of time, always given
+//! as a [`Now`]) and answers with [`Effect`]s for its driver to carry out: publish, fetch a block,
+//! penalise a peer, catch up. It owns no socket, no runtime and no clock, so the same engine runs
+//! in a deterministic harness (virtual time, an in-process bus) and under the network driver
+//! ([`crate::node`]). It is to the node what the core is to Algorithm 1 (D26).
+//!
+//! # A height
+//!
+//! 1. [`Core::new`] for `tip + 1`, given what the signer holds there, so a restart resumes its
+//!    round, step and lock (D22). Own proposals kept at that height are re-broadcast and
+//!    re-delivered (G6-T3's live half), then the messages buffered for it are replayed.
+//! 2. The core's outputs are carried out: a value is built from the mempool with
+//!    [`Ledger::propose`] (`GetValue`); a vote is signed by the signer, published, and delivered
+//!    back through the pipeline like anyone's; a block is judged (`Validate`), after fetching its
+//!    body if need be; a timeout is scheduled on the engine's clock.
+//! 3. On `Decide`, the decision is written to the consensus store **before** the ledger applies
+//!    the block (D26); the mempool is re-checked; the next height's core starts after
+//!    `timeout_commit` (D14).
+//!
+//! # The tip's certificate (D26)
+//!
+//! A block carries a `Commit` certificate for its parent, block 1 included, so genesis needs one:
+//! at start-up a validator at genesis signs a `Commit` for the genesis block at height 0, round
+//! 0, and a quorum of those is the genesis certificate. A node that lacks its tip's certificate
+//! assembles it from `Commit` votes at the tip's height, or adopts it from a valid block that
+//! carries it. Until then it builds no block: asked for a value, it waits, and as leader
+//! prevotes `nil` on timeout like any leader without a value.
+//!
+//! # Verdicts
+//!
+//! A block is valid for the current height when its proposer is a member, its parent certificate
+//! passes `verify_qc` as a `Commit` certificate for the tip (the ledger checks only that it
+//! *names* the tip), and the ledger's `check_block` accepts it. A body fetched for a header must
+//! have the header's id and `tx_root`; one that does not costs the peer that sent it.
+//!
+//! # Gossip and a node behind (D26, D11)
+//!
+//! Every `rebroadcast` interval the engine re-publishes its own messages at the current height
+//! and its `Commit` votes at the height below, the genesis vote included, so a peer that missed
+//! them still gets them. On verified messages from `f + 1` validators at the next height, or a
+//! message refused above the pipeline's window, it asks its driver to catch up with the peer that
+//! delivered it ([`Effect::CatchUp`]); the driver applies the committed blocks through
+//! [`Engine::apply_committed`] and resumes the engine with [`Engine::caught_up`].
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use hux_consensus::{
+    Checked, Core, CoreError, Input, Output, Pipeline, Refusal as PipelineRefusal, Step, Timeout,
+    Tip, ValidatorSet, VoteRequest, verify_qc,
+};
+use hux_network::{peer::PeerId, peers::Offence, sync::committed_response};
+use hux_signer::{SignerError, Slot, VoteSigner};
+use hux_state::{
+    StoreError,
+    ledger::{BlockError, GenesisConfig, Ledger, Proposal},
+    params::LedgerParams,
+    store::{StateStore, memory::MemoryStore},
+};
+use hux_types::{
+    codec::Codec,
+    consensus::{
+        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage,
+        Evidence, ProposalEnvelope, QuorumCertificate, TxId, ValidatorId, Vote, VotePhase,
+    },
+};
+
+use crate::{
+    mempool::{Caps, Mempool, Refusal as MempoolRefusal},
+    store::{ConsensusStore, ConsensusStoreError},
+};
+
+/// Checked messages held for the next height at most. Beyond it a message is dropped: its
+/// author re-broadcasts it (D26), so dropping costs time, never safety.
+pub const MAX_BUFFERED: usize = 4096;
+
+/// The engine's clock, given with every event: never read by the engine itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Now {
+    /// Monotonic time since an origin the driver chooses: what timers run on.
+    pub mono: Duration,
+    /// Wall-clock milliseconds since the Unix epoch: what a proposed header's advisory time and
+    /// HLC are taken from (D8). Never compared against anyone else's.
+    pub wall_ms: u64,
+}
+
+/// Timeout durations: node configuration, never consensus (D9, D14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    /// `timeoutPropose` at round 0.
+    pub propose: Duration,
+    /// Added to `timeoutPropose` per round.
+    pub propose_delta: Duration,
+    /// `timeoutPrevote` and `timeoutPrecommit` at round 0.
+    pub vote: Duration,
+    /// Added to them per round.
+    pub vote_delta: Duration,
+    /// Between a decision and the next height's start (D14).
+    pub commit: Duration,
+    /// Between re-broadcasts of the validator's own messages (D26).
+    pub rebroadcast: Duration,
+    /// Between two catch-ups started by the engine (D26).
+    pub catch_up: Duration,
+}
+
+impl Timeouts {
+    /// The devnet's (D9, D14, D26): propose 1 s + 0.5 s per round, prevote and precommit 0.5 s +
+    /// 0.25 s per round, 1 s between heights, re-broadcast every 2 s, a catch-up at most every
+    /// second.
+    pub const DEVNET: Timeouts = Timeouts {
+        propose: Duration::from_millis(1_000),
+        propose_delta: Duration::from_millis(500),
+        vote: Duration::from_millis(500),
+        vote_delta: Duration::from_millis(250),
+        commit: Duration::from_millis(1_000),
+        rebroadcast: Duration::from_millis(2_000),
+        catch_up: Duration::from_millis(1_000),
+    };
+
+    /// How long a timeout for `step` at `round` runs.
+    pub fn duration(&self, step: Step, round: u32) -> Duration {
+        let (base, delta) = match step {
+            Step::Propose => (self.propose, self.propose_delta),
+            Step::Prevote | Step::Precommit => (self.vote, self.vote_delta),
+        };
+        base.saturating_add(delta.saturating_mul(round))
+    }
+}
+
+/// What an engine is started with, besides its stores and signer.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// The validator set, from the chain spec.
+    pub set: Arc<ValidatorSet>,
+    /// This validator.
+    pub me: ValidatorId,
+    /// The chain's genesis; its `chain_spec` must be the set's spec id.
+    pub genesis: GenesisConfig,
+    /// The ledger's parameters, which the mempool shares.
+    pub params: LedgerParams,
+    pub timeouts: Timeouts,
+    /// The mempool's caps (D12).
+    pub caps: Caps,
+}
+
+/// What the engine asks its driver to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Publish this canonical `ConsensusMessage` on the consensus topic.
+    PublishConsensus(Vec<u8>),
+    /// Publish this canonical transaction on the mempool topic.
+    PublishTransaction(Vec<u8>),
+    /// Fetch `block`'s body with `GetBlock`, asking each peer in turn until one has it, and
+    /// hand the answer to [`Engine::on_block`].
+    Fetch { block: BlockId, from: Vec<PeerId> },
+    /// Catch up with `peer` (S5's catch-up), applying each block through
+    /// [`Engine::apply_committed`], then call [`Engine::caught_up`].
+    CatchUp { peer: PeerId },
+    /// Score this offence against `peer`.
+    Penalize { peer: PeerId, offence: Offence },
+}
+
+/// What the engine reports about itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The ledger's tip.
+    pub tip: Tip,
+    /// The tip's state root.
+    pub state_root: [u8; 32],
+    /// The current height's round, `None` between heights.
+    pub round: Option<u32>,
+    /// Whether the tip's `Commit` certificate is held (a block can be built on it).
+    pub certified: bool,
+    /// Transactions in the mempool.
+    pub mempool: usize,
+    /// Evidence kept.
+    pub evidence: usize,
+    /// Consensus messages the pipeline refused, duplicates and window misses included.
+    pub refused: u64,
+    /// Votes the signer did not sign when asked (a refusal, a missing key).
+    pub unsigned: u64,
+}
+
+/// Why the engine stopped. Each is a fault of this node, not of a peer: a store or signer
+/// failure, or stores that disagree with each other or with the chain.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("this validator is not in the set")]
+    NotMember,
+    #[error("the genesis config commits another chain spec than the validator set's")]
+    WrongChainSpec,
+    #[error("the ledger holds another chain's genesis")]
+    WrongGenesis,
+    #[error("the ledger: {0}")]
+    Ledger(#[from] StoreError),
+    #[error("a block: {0}")]
+    Block(#[from] BlockError),
+    #[error("the consensus store: {0}")]
+    Store(#[from] ConsensusStoreError),
+    #[error("the signer: {0}")]
+    Signer(SignerError),
+    #[error("the core: {0}")]
+    Core(#[from] CoreError),
+    #[error("the stores disagree: {0}")]
+    Inconsistent(String),
+}
+
+/// Why a committed block from a catch-up was not applied.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    /// The block is not the next one, or the ledger refuses it: the peer's fault.
+    #[error("the ledger refuses the block: {0}")]
+    Refused(String),
+    /// This node failed. The engine is no longer usable ([`Engine::fault`]).
+    #[error("the node failed: {0}")]
+    Fault(String),
+}
+
+/// Where a proposed body can be fetched from, in the order to ask.
+#[derive(Debug, Default)]
+struct Sources {
+    peers: Vec<PeerId>,
+}
+
+/// A validator's engine. See the module documentation.
+pub struct Engine<S: StateStore, V: VoteSigner> {
+    set: Arc<ValidatorSet>,
+    me: ValidatorId,
+    timeouts: Timeouts,
+    ledger: Ledger<S>,
+    signer: V,
+    store: ConsensusStore,
+    mempool: Mempool,
+    pipeline: Pipeline,
+    /// The ledger's tip.
+    tip: BlockHeader,
+    /// The tip's `Commit` certificate, once held.
+    tip_commit: Option<QuorumCertificate>,
+    /// `Commit` votes for the tip at its height, by round and voter, while its certificate is not
+    /// held.
+    tip_votes: BTreeMap<u32, BTreeMap<ValidatorId, Vote>>,
+    /// The current height's core; `None` between a decision and the next height's start.
+    core: Option<Core>,
+    /// When the next height's core starts, while waiting `timeout_commit`.
+    start_at: Option<Duration>,
+    /// A round whose value the core asked for before the tip's certificate was held.
+    value_wanted: Option<u32>,
+    /// Bodies held for the current height: built, fetched or restored.
+    candidates: BTreeMap<BlockId, Block>,
+    /// Where to fetch the current height's bodies from, learnt from envelopes.
+    sources: BTreeMap<BlockId, Sources>,
+    /// Blocks the core asked to validate whose bodies are not held yet.
+    awaiting: BTreeSet<BlockId>,
+    /// Checked messages for a height the core has not started, with who delivered them.
+    buffered: Vec<(Option<PeerId>, Checked)>,
+    /// Validators seen at the next height, and a peer that delivered one of their messages.
+    ahead: BTreeMap<ValidatorId, PeerId>,
+    /// Scheduled timeouts by deadline, with a sequence number to keep equal deadlines apart.
+    timers: BTreeMap<(Duration, u64), Timeout>,
+    seq: u64,
+    next_rebroadcast: Duration,
+    catching_up: bool,
+    last_catch_up: Option<Duration>,
+    effects: Vec<Effect>,
+    refused: u64,
+    unsigned: u64,
+    evidence: usize,
+    /// Set when the engine failed inside a call that cannot return the error (a catch-up's
+    /// apply); the driver checks it and stops.
+    fault: Option<String>,
+}
+
+impl<S: StateStore, V: VoteSigner> std::fmt::Debug for Engine<S, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("me", &self.me)
+            .field("tip", &self.tip.height)
+            .field("round", &self.core.as_ref().map(Core::round))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: StateStore, V: VoteSigner> Engine<S, V> {
+    /// Opens the engine over its stores and signer, recovers, and starts the height after the
+    /// tip. The first effects are waiting in [`Self::take_effects`].
+    ///
+    /// Recovery (D26): an empty ledger is given the configured genesis; a ledger holding another
+    /// genesis is refused. A decision kept one height above the ledger's tip (a crash between
+    /// the two writes) is applied first. The tip's certificate is taken from the consensus
+    /// store when it names the tip, after checking it against the set.
+    pub fn open(
+        config: EngineConfig,
+        mut ledger: Ledger<S>,
+        signer: V,
+        store: ConsensusStore,
+        now: Now,
+    ) -> Result<Self, EngineError> {
+        let EngineConfig {
+            set,
+            me,
+            genesis,
+            params,
+            timeouts,
+            caps,
+        } = config;
+        if !set.contains(&me) {
+            return Err(EngineError::NotMember);
+        }
+        if genesis.chain_spec != Some(set.spec_id()) {
+            return Err(EngineError::WrongChainSpec);
+        }
+        let (expected, _) = Ledger::open(MemoryStore::new(), params).genesis(&genesis)?;
+        match ledger.store().block(0)? {
+            None if ledger.tip()?.is_none() => {
+                ledger.init_genesis(&genesis)?;
+            }
+            Some(stored) if stored.id() == expected.id() => {}
+            _ => return Err(EngineError::WrongGenesis),
+        }
+        let mut tip = ledger
+            .tip()?
+            .ok_or_else(|| EngineError::Inconsistent("no tip after genesis".into()))?;
+
+        let mut tip_commit = None;
+        if let Some(decided) = store.tip()? {
+            let height = decided.block.header.height;
+            if height == tip.height + 1 {
+                // Decided, written, and not yet applied when the node stopped.
+                ledger.apply_block(&decided.block).map_err(|e| {
+                    EngineError::Inconsistent(format!(
+                        "the decided block {height} does not apply: {e}"
+                    ))
+                })?;
+                tip = decided.block.header.clone();
+            }
+            if decided.block.id() == tip.id() {
+                let verified = verify_qc(&set, decided.commit.clone(), VotePhase::Commit)
+                    .map_err(|e| EngineError::Inconsistent(format!("the kept certificate: {e}")))?;
+                if verified.block_id() != tip.id() || verified.qc().height != tip.height {
+                    return Err(EngineError::Inconsistent(
+                        "the kept certificate is for another block".into(),
+                    ));
+                }
+                tip_commit = Some(decided.commit);
+            } else if height > tip.height {
+                return Err(EngineError::Inconsistent(format!(
+                    "a decision at height {height} above the ledger's tip {}",
+                    tip.height
+                )));
+            }
+            // Below the tip: the ledger moved on without it (a lost store); the certificate is
+            // assembled again.
+        }
+
+        let mut engine = Engine {
+            pipeline: Pipeline::new(set.clone()),
+            mempool: Mempool::new(params, caps),
+            set,
+            me,
+            timeouts,
+            ledger,
+            signer,
+            store,
+            tip,
+            tip_commit,
+            tip_votes: BTreeMap::new(),
+            core: None,
+            start_at: None,
+            value_wanted: None,
+            candidates: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            awaiting: BTreeSet::new(),
+            buffered: Vec::new(),
+            ahead: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            seq: 0,
+            next_rebroadcast: now.mono + timeouts.rebroadcast,
+            catching_up: false,
+            last_catch_up: None,
+            effects: Vec::new(),
+            refused: 0,
+            unsigned: 0,
+            evidence: 0,
+            fault: None,
+        };
+        engine.evidence = engine.store.evidence()?.len();
+        if engine.tip_commit.is_none() && engine.tip.height == 0 {
+            engine.sign_genesis(now)?;
+        }
+        engine.start_height(now)?;
+        Ok(engine)
+    }
+
+    /// The effects produced since the last call, in order.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// The height the engine is deciding: the tip's next.
+    pub fn height(&self) -> u64 {
+        self.tip.height + 1
+    }
+
+    /// The ledger's tip, as catch-up starts from it.
+    pub fn tip(&self) -> Tip {
+        Tip {
+            height: self.tip.height,
+            id: self.tip.id(),
+        }
+    }
+
+    /// This validator.
+    pub fn me(&self) -> ValidatorId {
+        self.me
+    }
+
+    /// The validator set.
+    pub fn set(&self) -> &Arc<ValidatorSet> {
+        &self.set
+    }
+
+    /// The ledger, read-only.
+    pub fn ledger(&self) -> &Ledger<S> {
+        &self.ledger
+    }
+
+    /// The mempool, read-only.
+    pub fn mempool(&self) -> &Mempool {
+        &self.mempool
+    }
+
+    /// The evidence kept, in slot order.
+    pub fn evidence(&self) -> Result<Vec<Evidence>, EngineError> {
+        Ok(self.store.evidence()?)
+    }
+
+    /// A failure inside [`Self::apply_committed`], which cannot stop the catch-up loop itself.
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    /// What the engine reports about itself.
+    pub fn status(&self) -> Status {
+        Status {
+            tip: self.tip(),
+            state_root: self.tip.state_root,
+            round: self.core.as_ref().map(Core::round),
+            certified: self.tip_commit.is_some(),
+            mempool: self.mempool.len(),
+            evidence: self.evidence,
+            refused: self.refused,
+            unsigned: self.unsigned,
+        }
+    }
+
+    /// Takes the signer, store and ledger back, for a restart in tests.
+    pub fn into_parts(self) -> (Ledger<S>, V, ConsensusStore) {
+        (self.ledger, self.signer, self.store)
+    }
+
+    // ─── Events ──────────────────────────────────────────────────────────────────────────────
+
+    /// The earliest instant at which [`Self::tick`] has something to do.
+    pub fn next_deadline(&self) -> Duration {
+        let mut next = self.next_rebroadcast;
+        if let Some(((deadline, _), _)) = self.timers.first_key_value() {
+            next = next.min(*deadline);
+        }
+        if let Some(start) = self.start_at {
+            next = next.min(start);
+        }
+        next
+    }
+
+    /// Lets time pass: fires every timeout that is due, starts the next height when
+    /// `timeout_commit` has passed, and re-broadcasts when its interval has.
+    pub fn tick(&mut self, now: Now) -> Result<(), EngineError> {
+        while let Some(entry) = self.timers.first_entry() {
+            if entry.key().0 > now.mono {
+                break;
+            }
+            let timeout = entry.remove();
+            if let Some(core) = &mut self.core
+                && let Ok(outputs) = core.handle(Input::Timeout(timeout))
+            {
+                self.run(now, outputs)?;
+            }
+        }
+        if self.start_at.is_some_and(|start| start <= now.mono) {
+            self.start_height(now)?;
+        }
+        if self.next_rebroadcast <= now.mono {
+            self.rebroadcast()?;
+            self.next_rebroadcast = now.mono + self.timeouts.rebroadcast;
+        }
+        Ok(())
+    }
+
+    /// A consensus message from gossip: `bytes` is the gossip payload, `author` the peer whose
+    /// envelope signature carried it, `relay` the peer that delivered it.
+    pub fn on_consensus(
+        &mut self,
+        now: Now,
+        author: PeerId,
+        relay: PeerId,
+        bytes: &[u8],
+    ) -> Result<(), EngineError> {
+        match self.pipeline.check(self.height(), bytes) {
+            Ok(checked) => self.accept(now, Some(relay), checked),
+            Err(refusal) => {
+                self.refused += 1;
+                match refusal {
+                    PipelineRefusal::Duplicate => {}
+                    PipelineRefusal::OutsideWindow { height, current } => {
+                        if height > current {
+                            self.want_catch_up(now, relay);
+                        }
+                    }
+                    PipelineRefusal::Undecodable(_) => self.penalize(author, Offence::Malformed),
+                    _ => self.penalize(author, Offence::InvalidSignature),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A transaction from gossip. A refusal is the mempool's answer, not a fault.
+    pub fn on_transaction(&mut self, bytes: &[u8]) -> Result<TxId, MempoolRefusal> {
+        self.mempool.admit(&self.ledger, bytes)
+    }
+
+    /// A transaction submitted to this node: admitted, then published.
+    pub fn submit(&mut self, bytes: Vec<u8>) -> Result<TxId, MempoolRefusal> {
+        let id = self.mempool.admit(&self.ledger, &bytes)?;
+        self.effects.push(Effect::PublishTransaction(bytes));
+        Ok(id)
+    }
+
+    /// The answer to a `GetBlock` asked by [`Effect::Fetch`]: `block` from `from`, `None` if
+    /// every peer asked said it had none.
+    pub fn on_block(
+        &mut self,
+        now: Now,
+        from: Option<PeerId>,
+        id: BlockId,
+        block: Option<Block>,
+    ) -> Result<(), EngineError> {
+        let Some(block) = block else {
+            return Ok(());
+        };
+        if !self.awaiting.contains(&id) {
+            return Ok(());
+        }
+        if block.id() != id || block.compute_tx_root() != block.header.tx_root {
+            if let Some(peer) = from {
+                self.penalize(peer, Offence::BadBlockResponse);
+            }
+            return Ok(());
+        }
+        self.awaiting.remove(&id);
+        let valid = self.judge(&block)?;
+        self.candidates.insert(id, block);
+        self.feed(
+            now,
+            Input::Verdict {
+                block_id: id,
+                valid,
+            },
+        )
+    }
+
+    /// The answer to a peer's block request.
+    pub fn answer(&self, request: &BlockRequest) -> BlockResponse {
+        match *request {
+            BlockRequest::GetBlock(id) => {
+                let block = self.candidates.get(&id).cloned().or_else(|| {
+                    // The tip is still asked for by a peer finishing its height.
+                    let tip = self.ledger.store().block(self.tip.height).ok().flatten()?;
+                    (tip.id() == id).then_some(tip)
+                });
+                BlockResponse::Block(block.map(Box::new))
+            }
+            BlockRequest::GetCommitted { from, max } => {
+                committed_response(from, max, |height| self.committed_at(height))
+            }
+        }
+    }
+
+    /// The committed block at `height` with a `Commit` certificate for it: the next block's
+    /// parent certificate below the tip, the kept certificate at it.
+    fn committed_at(&self, height: u64) -> Option<CommittedBlock> {
+        if height == 0 || height > self.tip.height {
+            return None;
+        }
+        let block = self.ledger.store().block(height).ok().flatten()?;
+        let commit = if height == self.tip.height {
+            self.tip_commit.clone()?
+        } else {
+            self.ledger.store().block(height + 1).ok().flatten()?.qc?
+        };
+        Some(CommittedBlock { block, commit })
+    }
+
+    /// Applies one committed block of a catch-up batch, which `check_batch` has checked against
+    /// the set: written as the tip, then applied by the ledger, after the ledger has checked it.
+    pub fn apply_committed(&mut self, entry: &CommittedBlock) -> Result<(), ApplyError> {
+        if entry.block.header.height != self.tip.height + 1 {
+            return Err(ApplyError::Refused(format!(
+                "height {}, not the next",
+                entry.block.header.height
+            )));
+        }
+        match self.ledger.check_block(&entry.block) {
+            Ok(_) => {}
+            Err(BlockError::Invalid(why)) => return Err(ApplyError::Refused(why.to_string())),
+            Err(BlockError::Store(e)) => return Err(self.fail(e.to_string())),
+        }
+        self.commit(entry.clone())
+            .map_err(|e| self.fail(e.to_string()))
+    }
+
+    /// Records a fault from a call that cannot return an [`EngineError`].
+    fn fail(&mut self, why: String) -> ApplyError {
+        self.fault = Some(why.clone());
+        ApplyError::Fault(why)
+    }
+
+    /// A catch-up the engine asked for has ended. If it moved the tip, the height after the new
+    /// tip starts at once.
+    pub fn caught_up(&mut self, now: Now) -> Result<(), EngineError> {
+        self.catching_up = false;
+        if let Some(why) = &self.fault {
+            return Err(EngineError::Inconsistent(why.clone()));
+        }
+        let behind = self
+            .core
+            .as_ref()
+            .is_none_or(|core| core.height() != self.height());
+        if behind {
+            self.start_height(now)?;
+        }
+        Ok(())
+    }
+
+    // ─── Heights ─────────────────────────────────────────────────────────────────────────────
+
+    /// Starts the core for the height after the tip, re-delivers own kept proposals there, and
+    /// replays what was buffered for it.
+    fn start_height(&mut self, now: Now) -> Result<(), EngineError> {
+        let height = self.height();
+        self.start_at = None;
+        self.value_wanted = None;
+        let signed = self.signer.signed_at(height).map_err(EngineError::Signer)?;
+        let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed)?;
+        self.core = Some(core);
+        self.run(now, outputs)?;
+
+        for envelope in self.store.proposals(height)? {
+            let id = envelope.pre_prepare().block_id;
+            if !self.candidates.contains_key(&id)
+                && let Some(block) = self.store.own_block(height, id)?
+            {
+                self.candidates.insert(id, block);
+            }
+            let bytes = ConsensusMessage::Proposal(envelope).encode();
+            self.effects.push(Effect::PublishConsensus(bytes.clone()));
+            self.deliver_own(now, &bytes)?;
+        }
+
+        for (relay, checked) in std::mem::take(&mut self.buffered) {
+            self.accept(now, relay, checked)?;
+        }
+        Ok(())
+    }
+
+    /// Signs the genesis `Commit` vote and delivers it, at a validator's first start (D26).
+    fn sign_genesis(&mut self, now: Now) -> Result<(), EngineError> {
+        let request = VoteRequest {
+            height: 0,
+            round: 0,
+            phase: VotePhase::Commit,
+            block_id: self.tip.id(),
+        };
+        if let Some(vote) = self.sign(&request)? {
+            let bytes = ConsensusMessage::Vote(vote).encode();
+            self.effects.push(Effect::PublishConsensus(bytes.clone()));
+            self.deliver_own(now, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `decided` the tip: written to the consensus store, applied by the ledger, the
+    /// mempool re-checked, the height's state cleared (D26's order).
+    fn commit(&mut self, decided: CommittedBlock) -> Result<(), EngineError> {
+        self.store.set_tip(&decided)?;
+        self.ledger.apply_block(&decided.block)?;
+        self.mempool.committed(&self.ledger, &decided.block)?;
+        self.tip = decided.block.header;
+        self.tip_commit = Some(decided.commit);
+        self.tip_votes.clear();
+        self.core = None;
+        self.candidates.clear();
+        self.sources.clear();
+        self.awaiting.clear();
+        self.ahead.clear();
+        self.timers.clear();
+        let height = self.height();
+        self.buffered
+            .retain(|(_, checked)| checked_height(checked) >= height);
+        Ok(())
+    }
+
+    // ─── Messages ────────────────────────────────────────────────────────────────────────────
+
+    /// A message that passed the pipeline: evidence is kept whatever its height; a message for
+    /// the current height goes to the core (or is buffered between heights); the next height's is
+    /// buffered; a `Commit` vote for the tip helps assemble its certificate.
+    fn accept(
+        &mut self,
+        now: Now,
+        relay: Option<PeerId>,
+        checked: Checked,
+    ) -> Result<(), EngineError> {
+        if let Checked::Evidence(evidence) = checked {
+            if self.store.save_evidence(evidence.evidence())? {
+                self.evidence += 1;
+            }
+            return Ok(());
+        }
+        let height = checked_height(&checked);
+        let current = self.height();
+        if height + 1 == current {
+            if let Checked::Vote(vote) = checked {
+                self.tip_vote(now, vote.into_vote())?;
+            }
+            return Ok(());
+        }
+        if height == current + 1 {
+            if let (Some(peer), Some(voter)) = (relay, checked_voter(&checked)) {
+                self.ahead.insert(voter, peer);
+                if self.ahead.len() > self.set.max_faulty() {
+                    self.want_catch_up(now, peer);
+                }
+            }
+            self.buffer(relay, checked);
+            return Ok(());
+        }
+        if height != current {
+            return Ok(());
+        }
+        if self.core.is_none() {
+            self.buffer(relay, checked);
+            return Ok(());
+        }
+        let input = match checked {
+            Checked::Proposal { proposal, header } => {
+                self.learn_sources(relay, &header);
+                Input::Proposal(proposal)
+            }
+            Checked::Vote(vote) => Input::Vote(vote),
+            Checked::Evidence(_) => unreachable!("evidence is kept above"),
+        };
+        self.feed(now, input)
+    }
+
+    fn buffer(&mut self, relay: Option<PeerId>, checked: Checked) {
+        if self.buffered.len() < MAX_BUFFERED {
+            self.buffered.push((relay, checked));
+        }
+    }
+
+    /// Remembers where a proposed block's body can be fetched: the peer that relayed the
+    /// envelope, then the builder's registered transport peer; never this validator itself.
+    fn learn_sources(&mut self, relay: Option<PeerId>, header: &BlockHeader) {
+        let transport = |id: &ValidatorId| {
+            self.set.registration(id).map(|r| PeerId {
+                id: r.terms().transport,
+            })
+        };
+        let (builder, me) = (transport(&header.proposer), transport(&self.me));
+        let sources = self.sources.entry(header.id()).or_default();
+        for peer in relay.into_iter().chain(builder) {
+            if Some(peer) != me && !sources.peers.contains(&peer) {
+                sources.peers.push(peer);
+            }
+        }
+    }
+
+    /// A `Commit` vote at the tip's height. While the tip's certificate is not held, a quorum of
+    /// them for the tip in one round becomes it (D26).
+    fn tip_vote(&mut self, now: Now, vote: Vote) -> Result<(), EngineError> {
+        if self.tip_commit.is_some()
+            || vote.phase != VotePhase::Commit
+            || vote.block_id != self.tip.id()
+        {
+            return Ok(());
+        }
+        let round = self.tip_votes.entry(vote.round).or_default();
+        round.insert(vote.voter, vote.clone());
+        if round.len() < self.set.quorum() {
+            return Ok(());
+        }
+        let votes: Vec<Vote> = round.values().cloned().collect();
+        let commit = QuorumCertificate::from_votes(&votes)
+            .map_err(|e| EngineError::Inconsistent(format!("a tip certificate: {e}")))?;
+        self.certify_tip(now, commit)
+    }
+
+    /// Holds `commit`, a verified `Commit` certificate for the tip, and keeps it; then builds the
+    /// value the core is waiting for, if any.
+    fn certify_tip(&mut self, now: Now, commit: QuorumCertificate) -> Result<(), EngineError> {
+        let block = self.ledger.store().block(self.tip.height)?.ok_or_else(|| {
+            EngineError::Inconsistent("the ledger does not hold its tip's block".into())
+        })?;
+        self.store.set_tip(&CommittedBlock {
+            block,
+            commit: commit.clone(),
+        })?;
+        self.tip_commit = Some(commit);
+        self.tip_votes.clear();
+        if let Some(round) = self.value_wanted.take() {
+            let input = self.build(now, round)?;
+            self.feed(now, input)?;
+        }
+        Ok(())
+    }
+
+    /// Delivers an own message back through the pipeline, as anyone's would be, and on to the
+    /// core. Gossip's echo of it is then a duplicate.
+    fn deliver_own(&mut self, now: Now, bytes: &[u8]) -> Result<(), EngineError> {
+        match self.pipeline.check(self.height(), bytes) {
+            Ok(checked) => self.accept(now, None, checked),
+            // A re-delivered message the pipeline has seen, or the genesis vote once the height
+            // moved on: nothing new.
+            Err(PipelineRefusal::Duplicate | PipelineRefusal::OutsideWindow { .. }) => Ok(()),
+            Err(refusal) => Err(EngineError::Inconsistent(format!(
+                "an own message was refused: {refusal}"
+            ))),
+        }
+    }
+
+    /// Gives the current core one input and carries out what it causes.
+    fn feed(&mut self, now: Now, input: Input) -> Result<(), EngineError> {
+        let Some(core) = &mut self.core else {
+            return Ok(());
+        };
+        match core.handle(input) {
+            Ok(outputs) => self.run(now, outputs),
+            Err(_ignored) => Ok(()),
+        }
+    }
+
+    /// Carries out the core's outputs, and those they cause, in order.
+    fn run(&mut self, now: Now, outputs: Vec<Output>) -> Result<(), EngineError> {
+        let mut work: std::collections::VecDeque<Output> = outputs.into();
+        while let Some(output) = work.pop_front() {
+            for input in self.output(now, output)? {
+                if let Some(core) = &mut self.core
+                    && let Ok(more) = core.handle(input)
+                {
+                    work.extend(more);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries out one output; returns the inputs it gives back to the core.
+    fn output(&mut self, now: Now, output: Output) -> Result<Vec<Input>, EngineError> {
+        let mut back = Vec::new();
+        match output {
+            Output::GetValue { round, .. } => {
+                if self.tip_commit.is_some() {
+                    back.push(self.build(now, round)?);
+                } else {
+                    self.value_wanted = Some(round);
+                }
+            }
+            Output::Propose {
+                vote,
+                valid_round,
+                proof,
+            } => {
+                if let Some(input) = self.propose(&vote, valid_round, proof)? {
+                    back.push(input);
+                }
+            }
+            Output::Vote(request) => {
+                if let Some(vote) = self.sign(&request)? {
+                    let bytes = ConsensusMessage::Vote(vote).encode();
+                    self.effects.push(Effect::PublishConsensus(bytes.clone()));
+                    back.extend(self.own_input(&bytes)?);
+                }
+            }
+            Output::Validate(id) => {
+                if let Some(block) = self.candidates.get(&id) {
+                    let block = block.clone();
+                    let valid = self.judge(&block)?;
+                    back.push(Input::Verdict {
+                        block_id: id,
+                        valid,
+                    });
+                } else {
+                    self.awaiting.insert(id);
+                    self.fetch(id);
+                }
+            }
+            Output::Schedule(timeout) => {
+                let deadline = now.mono + self.timeouts.duration(timeout.step, timeout.round);
+                self.seq += 1;
+                self.timers.insert((deadline, self.seq), timeout);
+            }
+            Output::Decide(decision) => {
+                let block = self
+                    .candidates
+                    .get(&decision.block_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        EngineError::Inconsistent("decided a block whose body is not held".into())
+                    })?;
+                self.commit(CommittedBlock {
+                    block,
+                    commit: decision.commit,
+                })?;
+                self.start_at = Some(now.mono + self.timeouts.commit);
+            }
+            Output::Evidence(evidence) => {
+                if self.store.save_evidence(&evidence)? {
+                    self.evidence += 1;
+                    let bytes = ConsensusMessage::Evidence(evidence).encode();
+                    self.effects.push(Effect::PublishConsensus(bytes));
+                }
+            }
+        }
+        Ok(back)
+    }
+
+    /// An own message through the pipeline, as the core input it becomes. Unlike
+    /// [`Self::deliver_own`] it returns the input instead of feeding it, for [`Self::run`]'s
+    /// queue.
+    fn own_input(&mut self, bytes: &[u8]) -> Result<Option<Input>, EngineError> {
+        match self.pipeline.check(self.height(), bytes) {
+            Ok(Checked::Vote(vote)) => Ok(Some(Input::Vote(vote))),
+            Ok(Checked::Proposal { proposal, .. }) => Ok(Some(Input::Proposal(proposal))),
+            Ok(Checked::Evidence(_)) => Ok(None),
+            Err(PipelineRefusal::Duplicate) => Ok(None),
+            Err(refusal) => Err(EngineError::Inconsistent(format!(
+                "an own message was refused: {refusal}"
+            ))),
+        }
+    }
+
+    /// Builds this round's value from the mempool on the tip and its certificate. If the ledger
+    /// refuses the selection, the value is an empty block (D26).
+    fn build(&mut self, now: Now, round: u32) -> Result<Input, EngineError> {
+        let commit = self.tip_commit.clone().ok_or_else(|| {
+            EngineError::Inconsistent("a value without the tip's certificate".into())
+        })?;
+        let proposal = self.proposal(now, commit);
+        let block = match self.ledger.propose(self.mempool.select(), proposal.clone()) {
+            Ok(block) => block,
+            Err(BlockError::Invalid(_)) => self.ledger.propose(Vec::new(), proposal)?,
+            Err(error) => return Err(error.into()),
+        };
+        let block_id = block.id();
+        self.candidates.insert(block_id, block);
+        Ok(Input::Value { round, block_id })
+    }
+
+    /// A proposer's choices beyond the transactions: the causal stamp advances shard 0's counter
+    /// and the HLC to at least the wall clock; the advisory timestamp never goes back (D8).
+    fn proposal(&self, now: Now, commit: QuorumCertificate) -> Proposal {
+        let mut causal_stamp = self.tip.causal_stamp.clone();
+        *causal_stamp
+            .vclock
+            .entry(hux_state::ledger::SHARD)
+            .or_default() += 1;
+        causal_stamp.hlc = causal_stamp.hlc.saturating_add(1).max(now.wall_ms);
+        Proposal {
+            qc: commit,
+            proposer: self.me,
+            causal_stamp,
+            timestamp: self.tip.timestamp.max(now.wall_ms / 1_000),
+        }
+    }
+
+    /// Signs and sends a proposal for a block the core chose: the block is kept before the
+    /// signature, the envelope after (D26).
+    fn propose(
+        &mut self,
+        request: &VoteRequest,
+        valid_round: Option<u32>,
+        proof: Option<QuorumCertificate>,
+    ) -> Result<Option<Input>, EngineError> {
+        let block = self
+            .candidates
+            .get(&request.block_id)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Inconsistent("the core proposes a block whose body is not held".into())
+            })?;
+        self.store.save_block(&block)?;
+        let Some(vote) = self.sign(request)? else {
+            return Ok(None);
+        };
+        let envelope = ProposalEnvelope::new(vote, valid_round, proof, block.header)
+            .map_err(|e| EngineError::Inconsistent(format!("an own envelope: {e}")))?;
+        self.store.save_proposal(&envelope)?;
+        let bytes = ConsensusMessage::Proposal(envelope).encode();
+        self.effects.push(Effect::PublishConsensus(bytes.clone()));
+        self.own_input(&bytes)
+    }
+
+    /// Asks the signer for a vote. A refusal or a missing key is counted and gives no vote; a
+    /// failing log stops the engine.
+    fn sign(&mut self, request: &VoteRequest) -> Result<Option<Vote>, EngineError> {
+        let slot = Slot::new(request.height, request.round, request.phase);
+        match self.signer.sign(slot, request.block_id) {
+            Ok(vote) => Ok(Some(vote)),
+            Err(error @ (SignerError::Backend(_) | SignerError::Corrupt(_))) => {
+                Err(EngineError::Signer(error))
+            }
+            Err(_) => {
+                self.unsigned += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether `block` is a valid value for the current height (the module documentation's
+    /// rules). Adopts its parent certificate as the tip's if that is still missing.
+    fn judge(&mut self, block: &Block) -> Result<bool, EngineError> {
+        if block.header.height != self.height() || !self.set.contains(&block.header.proposer) {
+            return Ok(false);
+        }
+        let Some(parent) = block.qc.clone() else {
+            return Ok(false);
+        };
+        // Its signatures and quorum here; that it names the tip is the ledger's check 3.
+        let Ok(parent) = verify_qc(&self.set, parent, VotePhase::Commit) else {
+            return Ok(false);
+        };
+        match self.ledger.check_block(block) {
+            Ok(_) => {}
+            Err(BlockError::Invalid(_)) => return Ok(false),
+            Err(BlockError::Store(e)) => return Err(e.into()),
+        }
+        if self.tip_commit.is_none() {
+            let block = self.ledger.store().block(self.tip.height)?.ok_or_else(|| {
+                EngineError::Inconsistent("the ledger does not hold its tip's block".into())
+            })?;
+            let commit = parent.into_qc();
+            self.store.set_tip(&CommittedBlock {
+                block,
+                commit: commit.clone(),
+            })?;
+            self.tip_commit = Some(commit);
+            self.tip_votes.clear();
+        }
+        Ok(true)
+    }
+
+    fn fetch(&mut self, id: BlockId) {
+        let from: Vec<PeerId> = self
+            .sources
+            .get(&id)
+            .map(|s| s.peers.clone())
+            .unwrap_or_default();
+        if !from.is_empty() {
+            self.effects.push(Effect::Fetch { block: id, from });
+        }
+    }
+
+    /// Re-publishes own messages at the current height and own `Commit` votes at the tip's,
+    /// and asks again for bodies still missing (D26).
+    fn rebroadcast(&mut self) -> Result<(), EngineError> {
+        let height = self.height();
+        let below = self
+            .signer
+            .signed_at(self.tip.height)
+            .map_err(EngineError::Signer)?;
+        for vote in below.into_iter().filter(|v| v.phase == VotePhase::Commit) {
+            self.effects.push(Effect::PublishConsensus(
+                ConsensusMessage::Vote(vote).encode(),
+            ));
+        }
+        let current = self.signer.signed_at(height).map_err(EngineError::Signer)?;
+        for vote in current
+            .into_iter()
+            .filter(|v| v.phase != VotePhase::PrePrepare)
+        {
+            self.effects.push(Effect::PublishConsensus(
+                ConsensusMessage::Vote(vote).encode(),
+            ));
+        }
+        for envelope in self.store.proposals(height)? {
+            self.effects.push(Effect::PublishConsensus(
+                ConsensusMessage::Proposal(envelope).encode(),
+            ));
+        }
+        for id in self.awaiting.clone() {
+            self.fetch(id);
+        }
+        Ok(())
+    }
+
+    fn want_catch_up(&mut self, now: Now, peer: PeerId) {
+        let rested = self
+            .last_catch_up
+            .is_none_or(|last| now.mono >= last + self.timeouts.catch_up);
+        if !self.catching_up && rested {
+            self.catching_up = true;
+            self.last_catch_up = Some(now.mono);
+            self.effects.push(Effect::CatchUp { peer });
+        }
+    }
+
+    fn penalize(&mut self, peer: PeerId, offence: Offence) {
+        self.effects.push(Effect::Penalize { peer, offence });
+    }
+}
+
+/// The height a checked message is for.
+fn checked_height(checked: &Checked) -> u64 {
+    match checked {
+        Checked::Proposal { proposal, .. } => proposal.height(),
+        Checked::Vote(vote) => vote.vote().height,
+        Checked::Evidence(evidence) => evidence.evidence().height(),
+    }
+}
+
+/// The validator that signed a checked proposal or vote.
+fn checked_voter(checked: &Checked) -> Option<ValidatorId> {
+    match checked {
+        Checked::Proposal { proposal, .. } => Some(proposal.proposer()),
+        Checked::Vote(vote) => Some(vote.vote().voter),
+        Checked::Evidence(_) => None,
+    }
+}

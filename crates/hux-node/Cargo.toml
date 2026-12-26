@@ -11,11 +11,18 @@ rust-version.workspace = true
 workspace = true
 
 # The top layer (plan D19): the node may depend on every crate below it, and none on it. S6
-# brings the mempool; S7 wires the rest.
+# brought the mempool; S7 the consensus store, the engine and the network driver (D26).
 [dependencies]
+hux-crypto.workspace = true
 hux-types.workspace = true
+hux-consensus.workspace = true
+hux-signer.workspace = true
 hux-state.workspace = true
+hux-network.workspace = true
 thiserror.workspace = true
+redb.workspace = true
+zeroize.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [dev-dependencies]
-hux-crypto.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }

@@ -1484,10 +1484,16 @@ dependencies = [
 name = "hux-node"
 version = "0.1.0"
 dependencies = [
+ "hux-consensus",
  "hux-crypto",
+ "hux-network",
+ "hux-signer",
  "hux-state",
  "hux-types",
+ "redb",
  "thiserror 2.0.20",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

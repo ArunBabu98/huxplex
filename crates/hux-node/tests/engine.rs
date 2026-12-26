@@ -1,0 +1,773 @@
+//! **G6 · S7** — the engine ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
+//! D13, D14, D20, D26), deterministically: real cores, keys, signers, verification and ledgers,
+//! over an in-process bus on virtual time (`common::Harness`).
+//!
+//! | What | Test |
+//! |---|---|
+//! | one validator produces and finalizes blocks alone, with transactions | `g6_s7_a_validator_alone_produces_and_finalizes_blocks` |
+//! | four validators agree on every height; every transaction included once | `four_validators_agree_on_every_height` |
+//! | block 1 carries the genesis certificate: a quorum of `Commit`s for genesis at height 0 | `block_1_carries_the_genesis_certificate` |
+//! | a validator restarted on its stores resumes at its tip and catches up | `a_restarted_validator_resumes_at_its_tip` |
+//! | messages for the next height, arriving between heights, are held and replayed into it | `messages_for_the_next_height_wait_for_it` |
+//! | a decision kept above the ledger's tip (a crash between the writes) is applied at start | `a_decision_kept_above_the_ledger_is_applied_at_start` |
+//! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
+//! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
+//! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
+//! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
+//! | a refused message costs its gossip author, by what was wrong; a repeat costs nothing | `refusals_cost_the_author_not_the_relay` |
+//! | a valid block gets a prevote for it, and its parent certificate is adopted | `a_valid_block_gets_a_prevote_for_it` |
+//! | D20's replay: 64 heights over real ledgers, pinned by `state_root` and tip `BlockId` | `d20_a_64_height_chain_over_real_ledgers_is_pinned` |
+
+mod common;
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
+use hux_consensus::verify_qc;
+use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
+use hux_network::peers::Offence;
+use hux_node::{ConsensusStore, Effect, Engine, Now};
+use hux_state::{
+    ledger::{Ledger, Proposal},
+    store::{StateStore, redb::RedbStore},
+};
+use hux_types::{
+    codec::Codec,
+    consensus::{
+        Block, BlockId, BlockRequest, BlockResponse, ChainSpec, CommittedBlock, ConsensusMessage,
+        Evidence, ProposalEnvelope, QuorumCertificate, TxId, Vote, VotePhase,
+    },
+};
+
+fn qc_suite() -> AlgoSuite {
+    AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1)
+}
+
+/// Every transaction id in the validator's chain up to its tip.
+fn included<S: StateStore>(engine: &Engine<S, hux_signer::LocalSigner>) -> Vec<TxId> {
+    (1..=engine.tip().height)
+        .flat_map(|h| engine.ledger().store().block(h).unwrap().unwrap().body)
+        .map(|tx| tx.id())
+        .collect()
+}
+
+#[test]
+fn g6_s7_a_validator_alone_produces_and_finalizes_blocks() {
+    let chain = Arc::new(Chain::new(1, "devnet-s7-alone"));
+    let mut harness = Harness::memory(chain);
+    let payments: Vec<_> = (0..3).map(payment).collect();
+    for tx in &payments {
+        harness.submit(0, tx);
+    }
+    harness.run_to(10);
+    let engine = harness.engine(0);
+    assert!(engine.status().certified);
+    let ids: Vec<TxId> = payments.iter().map(|tx| tx.id()).collect();
+    assert_eq!(
+        included(engine),
+        ids,
+        "every payment included once, in order"
+    );
+    assert!(engine.mempool().is_empty());
+}
+
+#[test]
+fn four_validators_agree_on_every_height() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-four"));
+    let mut harness = Harness::memory(chain);
+    let mut submitted = BTreeSet::new();
+    for height in 1..=30u64 {
+        // Each payment enters at one validator and reaches the others by gossip.
+        let tx = payment(height);
+        submitted.insert(tx.id());
+        harness.submit(height as usize % 4, &tx);
+        harness.run_to(height);
+    }
+    harness.run_to(32);
+    assert!(agree(&harness, 32), "the validators' chains differ");
+    for engine in harness.engines.iter().flatten() {
+        let ids = included(engine);
+        let unique: BTreeSet<TxId> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "a transaction included twice");
+        assert_eq!(unique, submitted, "a payment was lost");
+        assert!(engine.mempool().is_empty());
+        assert_eq!(engine.status().unsigned, 0);
+    }
+    // Each block's parent certificate is a quorum's Commit for its parent.
+    let engine = harness.engine(0);
+    let set = harness.chain.set.clone();
+    for h in 1..=32 {
+        let block = engine.ledger().store().block(h).unwrap().unwrap();
+        let parent = engine.ledger().store().block(h - 1).unwrap().unwrap();
+        let qc = verify_qc(&set, block.qc.clone().unwrap(), VotePhase::Commit).unwrap();
+        assert_eq!((qc.block_id(), qc.qc().height), (parent.id(), h - 1));
+    }
+}
+
+#[test]
+fn block_1_carries_the_genesis_certificate() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-genesis"));
+    let mut harness = Harness::memory(chain);
+    harness.run_to(1);
+    let store = harness.engine(2).ledger().store();
+    let genesis = store.block(0).unwrap().unwrap();
+    let qc = store.block(1).unwrap().unwrap().qc.unwrap();
+    assert_eq!(
+        (qc.height, qc.round, qc.phase, qc.block_id),
+        (0, 0, VotePhase::Commit, genesis.id())
+    );
+    assert!(qc.signers().len() >= harness.chain.set.quorum());
+    verify_qc(&harness.chain.set, qc, VotePhase::Commit).unwrap();
+}
+
+/// Validators on disk: redb ledgers, consensus stores and signers in each one's directory.
+fn disk(chain: Arc<Chain>) -> Harness<RedbStore> {
+    let n = chain.n();
+    let mut harness: Harness<RedbStore> = Harness::empty(chain, n);
+    for i in 0..n {
+        reopen(&mut harness, i);
+    }
+    harness
+}
+
+/// Opens validator `i` from the files in its directory, as a restarted process would.
+fn reopen(harness: &mut Harness<RedbStore>, i: usize) {
+    let dir = harness.dir(i).to_path_buf();
+    let ledger = Ledger::open(
+        RedbStore::open(dir.join("ledger.redb")).unwrap(),
+        common::params(),
+    );
+    let store =
+        ConsensusStore::open(dir.join("consensus.redb"), NET, harness.chain.set.spec_id()).unwrap();
+    let signer = harness.chain.signer(i, &dir);
+    harness.open(i, ledger, signer, store);
+}
+
+#[test]
+fn a_restarted_validator_resumes_at_its_tip() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-restart"));
+    let mut harness = disk(chain);
+    harness.run_to(10);
+    let tip = harness.engine(3).tip();
+    drop(harness.stop(3));
+    // Three of four are a quorum: the chain goes on without validator 3, through its rounds as
+    // leader by timeout.
+    harness.run_to(20);
+    reopen(&mut harness, 3);
+    assert_eq!(
+        harness.engine(3).tip(),
+        tip,
+        "resumed at the tip it stopped at"
+    );
+    harness.run_to(25);
+    assert!(agree(&harness, 25));
+}
+
+#[test]
+fn a_decision_kept_above_the_ledger_is_applied_at_start() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-recover"));
+    let mut harness = disk(chain);
+    harness.run_to(5);
+    drop(harness.stop(0));
+    harness.run_to(8);
+    // The crash between the two writes: the decision of height 6 is in validator 0's consensus
+    // store, and its ledger still ends at 5.
+    let BlockResponse::Committed(batch) = harness
+        .engine(1)
+        .answer(&BlockRequest::GetCommitted { from: 6, max: 1 })
+    else {
+        panic!("a batch")
+    };
+    let decided: CommittedBlock = batch.into_iter().next().unwrap();
+    {
+        let mut store = ConsensusStore::open(
+            harness.dir(0).join("consensus.redb"),
+            NET,
+            harness.chain.set.spec_id(),
+        )
+        .unwrap();
+        store.set_tip(&decided).unwrap();
+    }
+    reopen(&mut harness, 0);
+    assert_eq!(
+        harness.engine(0).tip().height,
+        6,
+        "the kept decision was applied at start"
+    );
+    assert_eq!(harness.engine(0).tip().id, decided.block.id());
+    assert!(harness.engine(0).status().certified);
+    harness.run_to(12);
+    assert!(agree(&harness, 12));
+}
+
+/// The proposal at `height` in what validator `i` published, if any.
+fn proposal_at(
+    harness: &Harness<impl StateStore>,
+    i: usize,
+    height: u64,
+) -> Option<ProposalEnvelope> {
+    harness.published[i]
+        .iter()
+        .find_map(|bytes| match ConsensusMessage::decode(bytes) {
+            Ok(ConsensusMessage::Proposal(envelope)) if envelope.pre_prepare().height == height => {
+                Some(envelope)
+            }
+            _ => None,
+        })
+}
+
+#[test]
+fn a_restarted_proposer_rebroadcasts_the_same_proposal() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-g6t3"));
+    let leader = chain.set.leader(3, 0);
+    let l = chain.keys.iter().position(|k| k.id == leader).unwrap();
+    let mut harness = Harness::memory(chain);
+    harness.run_to(2);
+    harness.submit(l, &payment(1));
+    // Stop the leader as soon as it has proposed at height 3, before anyone sees the proposal.
+    harness.run_until(100_000, |h| proposal_at(h, l, 3).is_some());
+    let before = proposal_at(&harness, l, 3).unwrap();
+    let (ledger, signer, store) = harness.stop(l);
+    harness.published[l].clear();
+    // Restarted with another transaction waiting: the proposal it made is the one it sends.
+    harness.open(l, ledger, signer, store);
+    harness.submit(l, &payment(2));
+    let after = proposal_at(&harness, l, 3).expect("the kept proposal is re-broadcast at start");
+    assert_eq!(
+        after, before,
+        "the same envelope: the same block, round and signature"
+    );
+    harness.run_to(3);
+    let decided = harness
+        .engine(0)
+        .ledger()
+        .store()
+        .block(3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.id(), before.pre_prepare().block_id);
+    assert!(agree(&harness, 3));
+}
+
+#[test]
+fn messages_for_the_next_height_wait_for_it() {
+    let chain = Arc::new(Chain::new(4, "devnet-s7-buffer"));
+    let leader = chain.set.leader(2, 0);
+    let late = chain.keys.iter().position(|k| k.id != leader).unwrap();
+    // One validator waits 30 ms between heights, the others 20: height 2's proposal and all its
+    // votes reach it while it waits, and are held for it.
+    let mut timeouts = vec![common::FAST; 4];
+    timeouts[late].commit = std::time::Duration::from_millis(30);
+    let mut harness = Harness::memory_with(chain, timeouts);
+    harness.run_until(100_000, |h| h.engine(late).tip().height >= 2);
+    // It decides at the instant it starts the height, from what it held (a quorum of precommits
+    // and the proposal), before the others start height 3 at 40 ms; without them it could only
+    // have caught up after that.
+    assert_eq!(harness.clock, std::time::Duration::from_millis(30));
+    harness.run_to(3);
+    assert!(agree(&harness, 3));
+}
+
+// ─── Verdicts ────────────────────────────────────────────────────────────────────────────────
+
+/// One validator's engine at height 1, not the leader of round 0, and the parts to forge the
+/// leader's proposal: a ledger at the same genesis and the leader's keys.
+struct Verdict {
+    chain: Arc<Chain>,
+    engine: Engine<hux_state::store::memory::MemoryStore, hux_signer::LocalSigner>,
+    ledger: Ledger<hux_state::store::memory::MemoryStore>,
+    leader: usize,
+    _dir: TempDir,
+}
+
+const NOW: Now = Now {
+    mono: std::time::Duration::ZERO,
+    wall_ms: common::GENESIS_MS,
+};
+
+impl Verdict {
+    fn new() -> Verdict {
+        let chain = Arc::new(Chain::new(4, "devnet-s7-verdict"));
+        let leader = chain
+            .keys
+            .iter()
+            .position(|k| k.id == chain.set.leader(1, 0))
+            .unwrap();
+        let me = (leader + 1) % 4;
+        let dir = TempDir::new("verdict");
+        let mut engine = Engine::open(
+            chain.config(me, common::FAST),
+            memory_ledger(),
+            chain.signer(me, dir.path()),
+            chain.memory_store(),
+            NOW,
+        )
+        .unwrap();
+        engine.take_effects();
+        let mut ledger = memory_ledger();
+        ledger.init_genesis(&chain.genesis).unwrap();
+        Verdict {
+            chain,
+            engine,
+            ledger,
+            leader,
+            _dir: dir,
+        }
+    }
+
+    /// A `Commit` certificate for genesis by the first `signers` validators.
+    fn genesis_certificate(&self, signers: usize) -> QuorumCertificate {
+        let genesis = self.ledger.tip().unwrap().unwrap().id();
+        let votes: Vec<Vote> = self.chain.keys[..signers]
+            .iter()
+            .map(|k| {
+                Vote::sign(
+                    &k.vote_key(0),
+                    qc_suite(),
+                    NET,
+                    0,
+                    0,
+                    VotePhase::Commit,
+                    genesis,
+                    k.id,
+                )
+                .unwrap()
+            })
+            .collect();
+        QuorumCertificate::from_votes(&votes).unwrap()
+    }
+
+    /// Block 1 built by the leader on `parent`.
+    fn block(&self, parent: QuorumCertificate) -> Block {
+        let tip = self.ledger.tip().unwrap().unwrap();
+        let mut causal_stamp = tip.causal_stamp.clone();
+        *causal_stamp.vclock.entry(0).or_default() += 1;
+        causal_stamp.hlc += 1;
+        self.ledger
+            .propose(
+                Vec::new(),
+                Proposal {
+                    qc: parent,
+                    proposer: self.chain.keys[self.leader].id,
+                    causal_stamp,
+                    timestamp: tip.timestamp,
+                },
+            )
+            .unwrap()
+    }
+
+    /// The leader's proposal of `block` reaches the engine, which asks for the body.
+    fn propose(&mut self, block: &Block) {
+        let keys = &self.chain.keys[self.leader];
+        let pre_prepare = Vote::sign(
+            &keys.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            0,
+            VotePhase::PrePrepare,
+            block.id(),
+            keys.id,
+        )
+        .unwrap();
+        let envelope =
+            ProposalEnvelope::new(pre_prepare, None, None, block.header.clone()).unwrap();
+        let bytes = ConsensusMessage::Proposal(envelope).encode();
+        self.engine
+            .on_consensus(NOW, keys.peer, keys.peer, &bytes)
+            .unwrap();
+        let effects = self.engine.take_effects();
+        assert!(
+            effects.contains(&Effect::Fetch {
+                block: block.id(),
+                from: vec![keys.peer]
+            }),
+            "the body is fetched from the relay, the builder: {effects:?}"
+        );
+    }
+
+    /// The engine's prevote at height 1 among `effects`.
+    fn prevote(effects: &[Effect]) -> Option<BlockId> {
+        effects.iter().find_map(|e| match e {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(bytes) {
+                Ok(ConsensusMessage::Vote(v)) if v.phase == VotePhase::Prepare && v.height == 1 => {
+                    Some(v.block_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// Delivers `body` as the answer for `block` and returns the prevote it causes.
+    fn deliver(&mut self, block: BlockId, body: Block) -> Option<BlockId> {
+        let peer = self.chain.keys[self.leader].peer;
+        self.engine
+            .on_block(NOW, Some(peer), block, Some(body))
+            .unwrap();
+        Self::prevote(&self.engine.take_effects())
+    }
+}
+
+#[test]
+fn a_valid_block_gets_a_prevote_for_it() {
+    let mut verdict = Verdict::new();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+    assert!(
+        verdict.engine.status().certified,
+        "the parent certificate is adopted"
+    );
+}
+
+#[test]
+fn a_short_parent_certificate_gets_a_nil_prevote() {
+    let mut verdict = Verdict::new();
+    let block = verdict.block(verdict.genesis_certificate(2));
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId([0; 32])));
+    assert!(!verdict.engine.status().certified);
+}
+
+#[test]
+fn a_block_the_ledger_refuses_gets_a_nil_prevote() {
+    let mut verdict = Verdict::new();
+    let mut block = verdict.block(verdict.genesis_certificate(3));
+    block.header.state_root = [0xEE; 32];
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId([0; 32])));
+}
+
+#[test]
+fn a_body_that_is_not_the_headers_costs_the_peer() {
+    let mut verdict = Verdict::new();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    verdict.propose(&block);
+    // The right header with another body: its tx_root is not the header's.
+    let mut wrong = block.clone();
+    wrong.body.push(payment(0));
+    let peer = verdict.chain.keys[verdict.leader].peer;
+    verdict
+        .engine
+        .on_block(NOW, Some(peer), block.id(), Some(wrong))
+        .unwrap();
+    let effects = verdict.engine.take_effects();
+    assert_eq!(
+        effects,
+        vec![Effect::Penalize {
+            peer,
+            offence: Offence::BadBlockResponse
+        }]
+    );
+    // The right body still counts when it comes.
+    assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+}
+
+#[test]
+fn refusals_cost_the_author_not_the_relay() {
+    let mut verdict = Verdict::new();
+    let (author, relay) = (
+        verdict.chain.keys[verdict.leader].peer,
+        verdict.chain.keys[2].peer,
+    );
+    let penalties = |verdict: &mut Verdict| -> Vec<Effect> {
+        verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter(|e| matches!(e, Effect::Penalize { .. }))
+            .collect()
+    };
+    // Bytes that are no consensus message.
+    verdict
+        .engine
+        .on_consensus(NOW, author, relay, b"not a message")
+        .unwrap();
+    assert_eq!(
+        penalties(&mut verdict),
+        vec![Effect::Penalize {
+            peer: author,
+            offence: Offence::Malformed
+        }]
+    );
+    // A vote whose signature is another validator's key: a bad signature.
+    let chain = verdict.chain.clone();
+    let keys = &chain.keys;
+    let (voter, forger) = (&keys[0], &keys[1]);
+    let forged = Vote::sign(
+        &forger.vote_key(0),
+        qc_suite(),
+        NET,
+        1,
+        0,
+        VotePhase::Prepare,
+        BlockId([9; 32]),
+        voter.id,
+    )
+    .unwrap();
+    let bytes = ConsensusMessage::Vote(forged).encode();
+    verdict
+        .engine
+        .on_consensus(NOW, author, relay, &bytes)
+        .unwrap();
+    assert_eq!(
+        penalties(&mut verdict),
+        vec![Effect::Penalize {
+            peer: author,
+            offence: Offence::InvalidSignature
+        }]
+    );
+    // A genuine vote, then the same vote again: neither costs anything.
+    let genuine = Vote::sign(
+        &voter.vote_key(0),
+        qc_suite(),
+        NET,
+        1,
+        0,
+        VotePhase::Prepare,
+        BlockId([9; 32]),
+        voter.id,
+    )
+    .unwrap();
+    let bytes = ConsensusMessage::Vote(genuine).encode();
+    for _ in 0..2 {
+        verdict
+            .engine
+            .on_consensus(NOW, author, relay, &bytes)
+            .unwrap();
+        assert!(penalties(&mut verdict).is_empty());
+    }
+    assert_eq!(
+        verdict.engine.status().refused,
+        3,
+        "the bad, the forged and the repeat"
+    );
+}
+
+/// A verified-to-be `phase` vote by validator `v` at `(height, round)` for `block`, as bytes.
+fn vote_bytes(
+    chain: &Chain,
+    v: usize,
+    height: u64,
+    round: u32,
+    phase: VotePhase,
+    block: BlockId,
+) -> Vec<u8> {
+    let k = &chain.keys[v];
+    let vote = Vote::sign(
+        &k.vote_key(0),
+        qc_suite(),
+        NET,
+        height,
+        round,
+        phase,
+        block,
+        k.id,
+    )
+    .unwrap();
+    ConsensusMessage::Vote(vote).encode()
+}
+
+#[test]
+fn a_node_behind_asks_to_catch_up() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let catch_ups = |verdict: &mut Verdict| -> Vec<Effect> {
+        verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter(|e| matches!(e, Effect::CatchUp { .. }))
+            .collect()
+    };
+    // f = 1: one validator at the next height proves nothing.
+    let first = chain.keys[others[0]].peer;
+    let bytes = vote_bytes(
+        &chain,
+        others[0],
+        2,
+        0,
+        VotePhase::Prepare,
+        BlockId([5; 32]),
+    );
+    verdict
+        .engine
+        .on_consensus(NOW, first, first, &bytes)
+        .unwrap();
+    assert!(catch_ups(&mut verdict).is_empty());
+    // f + 1 do: at least one honest validator has moved on, so this height is decided.
+    let second = chain.keys[others[1]].peer;
+    let bytes = vote_bytes(
+        &chain,
+        others[1],
+        2,
+        0,
+        VotePhase::Prepare,
+        BlockId([5; 32]),
+    );
+    verdict
+        .engine
+        .on_consensus(NOW, second, second, &bytes)
+        .unwrap();
+    assert_eq!(
+        catch_ups(&mut verdict),
+        vec![Effect::CatchUp { peer: second }]
+    );
+    // One catch-up at a time: a message far above the window asks for none while it runs.
+    let third = chain.keys[others[2]].peer;
+    let bytes = vote_bytes(
+        &chain,
+        others[2],
+        9,
+        0,
+        VotePhase::Prepare,
+        BlockId([5; 32]),
+    );
+    verdict
+        .engine
+        .on_consensus(NOW, third, third, &bytes)
+        .unwrap();
+    assert!(catch_ups(&mut verdict).is_empty());
+    // Once it ended, and the interval has passed, a message above the window asks for one.
+    verdict.engine.caught_up(NOW).unwrap();
+    let later = Now {
+        mono: common::FAST.catch_up,
+        wall_ms: NOW.wall_ms,
+    };
+    let bytes = vote_bytes(
+        &chain,
+        others[2],
+        9,
+        1,
+        VotePhase::Prepare,
+        BlockId([5; 32]),
+    );
+    verdict
+        .engine
+        .on_consensus(later, third, third, &bytes)
+        .unwrap();
+    assert_eq!(
+        catch_ups(&mut verdict),
+        vec![Effect::CatchUp { peer: third }]
+    );
+}
+
+#[test]
+fn a_double_vote_is_kept_and_published_as_evidence() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let v = verdict.leader;
+    let peer = chain.keys[v].peer;
+    for block in [BlockId([5; 32]), BlockId([6; 32])] {
+        let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, block);
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    let published: Vec<Evidence> = verdict
+        .engine
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(&bytes) {
+                Ok(ConsensusMessage::Evidence(evidence)) => Some(evidence),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published.len(), 1, "the double vote is published once");
+    assert_eq!(published[0].offender(), chain.keys[v].id);
+    assert_eq!(verdict.engine.evidence().unwrap(), published, "and kept");
+    assert_eq!(verdict.engine.status().evidence, 1);
+}
+
+// ─── D20's replay ────────────────────────────────────────────────────────────────────────────
+
+const GOLDEN: &str = "tests/golden/node_replay_v1.txt";
+/// The replay's chain spec, kept: registrations are signed with randomised SLH-DSA, so a spec
+/// made at run time would give another genesis every run.
+const SPEC: &str = "tests/golden/node_replay_spec_v1.hex";
+const HEIGHTS: u64 = 64;
+
+/// Four validators of `spec`, 64 heights, one payment submitted before each height to a
+/// validator in turn: each height's decision round, block and state root, then the tip.
+fn replay(spec: &ChainSpec) -> String {
+    let chain = Arc::new(Chain::from_spec(spec.clone()));
+    let mut harness = Harness::memory(chain);
+    for height in 1..=HEIGHTS {
+        harness.submit(height as usize % 4, &payment(height - 1));
+        harness.run_to(height);
+    }
+    assert!(agree(&harness, HEIGHTS));
+    let store = harness.engine(0).ledger().store();
+    let mut text = String::from(
+        "# G6 · S7 — D20's replay over real ledgers: height, decision round, block id, state root, transactions\n",
+    );
+    for h in 1..=HEIGHTS {
+        let block = store.block(h).unwrap().unwrap();
+        // A height's decision round is its certificate's, carried by the next block.
+        let round = store
+            .block(h + 1)
+            .unwrap()
+            .map_or_else(|| "-".into(), |b| b.qc.unwrap().round.to_string());
+        text.push_str(&format!(
+            "{h} {round} {} {} {}\n",
+            hex(&block.id().0),
+            hex(&block.header.state_root),
+            block.body.len()
+        ));
+    }
+    let tip = harness.engine(0).tip();
+    text.push_str(&format!(
+        "tip {} {} {}\n",
+        tip.height,
+        hex(&tip.id.0),
+        hex(&store.block(tip.height).unwrap().unwrap().header.state_root)
+    ));
+    text
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let text = text.trim();
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn d20_a_64_height_chain_over_real_ledgers_is_pinned() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let (golden, spec_path) = (format!("{root}/{GOLDEN}"), format!("{root}/{SPEC}"));
+    if std::env::var("HUX_WRITE_GOLDEN").as_deref() == Ok("1") {
+        let spec = Chain::new(4, "devnet-s7-replay").set.spec().clone();
+        let text = replay(&spec);
+        std::fs::create_dir_all(std::path::Path::new(&golden).parent().unwrap()).unwrap();
+        std::fs::write(&spec_path, hex(&spec.encode()) + "\n").unwrap();
+        std::fs::write(&golden, &text).unwrap();
+        return;
+    }
+    let spec = std::fs::read_to_string(&spec_path)
+        .unwrap_or_else(|_| panic!("missing {SPEC}: write it once with HUX_WRITE_GOLDEN=1"));
+    let spec = ChainSpec::decode(&unhex(&spec)).unwrap();
+    let text = replay(&spec);
+    assert_eq!(replay(&spec), text, "the run is not deterministic");
+    let pinned = std::fs::read_to_string(&golden)
+        .unwrap_or_else(|_| panic!("missing {GOLDEN}: write it once with HUX_WRITE_GOLDEN=1"));
+    assert!(
+        text == pinned,
+        "the chain moved: what is committed, or when, changed. If deliberate, re-pin with \
+         HUX_WRITE_GOLDEN=1 and say why in the commit.\n--- pinned\n{pinned}\n--- now\n{text}"
+    );
+}
