@@ -243,6 +243,8 @@ enum Command {
         oneshot::Sender<Result<(), NodeError>>,
     ),
     Penalize(PeerId, Offence),
+    /// Stop the driver, then answer: see [`NodeHandle::shutdown`]. Handled by `Driver::run`.
+    Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(NetworkBehaviour)]
@@ -256,7 +258,8 @@ struct Behaviour {
 
 /// A running node: a [`NodeHandle`] for commands, plus the event stream.
 ///
-/// The swarm runs until the node and every handle cloned from it are dropped.
+/// The swarm runs until [`NodeHandle::shutdown`], or until the node and every handle cloned from
+/// it are dropped.
 pub struct Node {
     handle: NodeHandle,
     events: mpsc::Receiver<NodeEvent>,
@@ -409,6 +412,25 @@ impl NodeHandle {
     /// The validated record published by `peer`, if the DHT holds one.
     pub async fn get_record(&self, peer: PeerId) -> Result<Option<DhtEntry>, NodeError> {
         self.request(|tx| Command::GetRecord(peer, tx)).await
+    }
+
+    /// Stops the node, whatever handles to it remain, and returns once its swarm is dropped:
+    /// every connection and the listening socket closed, the event stream ended, a command in
+    /// flight answered [`NodeError::Stopped`], and so every later command, from any clone.
+    ///
+    /// Dropping every handle stops the node too, but an application cannot always account for
+    /// its handles: a task it spawned (a block request waiting out [`block::REQUEST_TIMEOUT`],
+    /// say) keeps one, and with it the swarm, which goes on speaking for this identity after
+    /// the application has stopped. Restarted on the same key meanwhile, the application would
+    /// share its identity with its own ghost, and its peers would send part of what they mean
+    /// for it into the old swarm (G6 · S10, plan D33). Idempotent: on a stopped node it returns
+    /// at once.
+    pub async fn shutdown(&self) {
+        let (done, stopped) = oneshot::channel();
+        if self.commands.send(Command::Shutdown(done)).is_ok() {
+            // An error is the driver gone already, which is what is waited for.
+            let _ = stopped.await;
+        }
     }
 
     pub fn dial(&self, peer: PeerId, addr: SocketAddr) -> Result<(), NodeError> {
@@ -564,15 +586,22 @@ struct Driver {
 impl Driver {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        loop {
+        let done = loop {
             tokio::select! {
                 command = commands.recv() => match command {
+                    Some(Command::Shutdown(done)) => break Some(done),
+                    None => break None,
                     Some(command) => self.command(command),
-                    None => break,
                 },
                 event = self.swarm.select_next_some() => self.swarm_event(event),
                 _ = ticker.tick() => self.tick(),
             }
+        };
+        // The swarm, its connections and its socket go before the answer: a caller that
+        // restarts on the same key once `shutdown` returns finds no old node speaking for it.
+        drop(self);
+        if let Some(done) = done {
+            let _ = done.send(());
         }
     }
 
@@ -699,6 +728,8 @@ impl Driver {
                 let _ = reply.send(result);
             }
             Command::Penalize(peer, offence) => self.penalize(peer, offence),
+            // `run` stops on it before it gets here.
+            Command::Shutdown(_) => {}
         }
     }
 

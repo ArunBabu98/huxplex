@@ -240,17 +240,22 @@ where
 
     /// Crashes the validator: its task is cancelled where it stands, and nothing graceful
     /// runs. Its stores close as they are dropped, holding what they last committed, which is
-    /// what a restart opens (G6-T3).
+    /// what a restart opens (G6-T3). Its network node stops with it, as a crashed process's
+    /// would, though tasks the validator spawned still hold a handle to it (plan D33).
     pub async fn abort(self) {
         self.task.abort();
         let _ = self.task.await;
+        self.node.shutdown().await;
     }
 
-    /// Stops the validator and gives back its stores and signer. A fault that stopped it
-    /// earlier is returned instead.
+    /// Stops the validator and gives back its stores and signer, its network node stopped
+    /// (plan D33: no task it spawned keeps the node speaking for its key). A fault that stopped
+    /// it earlier is returned instead.
     pub async fn stop(self) -> Result<Parts<S, V>, NodeFault> {
         let _ = self.commands.send(Command::Stop);
-        self.task.await.map_err(|_| NodeFault::Lost)?
+        let stopped = self.task.await;
+        self.node.shutdown().await;
+        stopped.map_err(|_| NodeFault::Lost)?
     }
 }
 

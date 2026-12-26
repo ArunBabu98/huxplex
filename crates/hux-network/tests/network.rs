@@ -7,6 +7,8 @@
 //! | **G5-T3** | a flood of malformed, forged and replayed messages is not amplified; the offender is banned |
 //! | **G5-T4** | under 20% packet loss and a healed partition, every honest node converges |
 //! | **G5-T5** | the live DHT refuses forged, re-keyed and cross-network records |
+//! | **D28** | a peer that crashed and restarted on its key is heard again, while its dead connection lingers and once it times out |
+//! | **D33** | `shutdown` stops a node though a clone of its handle lives on: its peers see it go, its events end, its clones are refused |
 //!
 //! The attacker in G5-T3 and G5-T5 is a real libp2p peer with a valid Huxplex transport identity
 //! — the strongest adversary that can reach a node at all — built here from the public transport
@@ -31,7 +33,7 @@ use hux_crypto::{
 };
 use hux_network::{
     message::{DhtEntry, GossipMessage},
-    node::{Node, NodeConfig, NodeEvent, NodeHandle},
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle},
     peer::PeerId,
     peers::Offence,
     topic::GossipTopic,
@@ -1047,4 +1049,51 @@ async fn d28_a_peer_restarted_at_once_is_heard_again_when_its_old_connection_tim
         gossips_both_ways((&a, &a_seen), (&b, &b_seen), Duration::from_secs(60)).await,
         "the restarted peer is never heard, or never hears"
     );
+}
+
+// ─── Stopping a node whose handles live on (G6 · S10, plan D33) ──────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d33_shutdown_stops_a_node_though_a_clone_of_its_handle_lives_on() {
+    let (a, a_events) = start(0, &[], None).await;
+    let _a_seen = collect(vec![a_events]);
+    let (b, mut b_events) = start(1, &[(a.peer_id(), a.listen_addr())], None).await;
+    let me = b.peer_id();
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await
+    );
+    // What a spawned task would hold: before D33, this clone alone kept `b`'s swarm running.
+    let clone = b.clone();
+    tokio::time::timeout(Duration::from_secs(5), b.shutdown())
+        .await
+        .expect("shutdown returns once the swarm is dropped");
+    drop(b);
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            !a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await,
+        "the stopped node is still connected"
+    );
+    assert!(
+        matches!(clone.connected_peers().await, Err(NodeError::Stopped)),
+        "a clone of a stopped node's handle is still served"
+    );
+    assert!(
+        clone.dial(a.peer_id(), a.listen_addr()).is_err(),
+        "a stopped node still takes commands"
+    );
+    // The event stream ends: what it held is drained, then `None`.
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while b_events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stopped node's events did not end");
+    // Idempotent: on a stopped node it returns at once.
+    tokio::time::timeout(Duration::from_secs(1), clone.shutdown())
+        .await
+        .expect("shutdown on a stopped node returns");
 }
