@@ -82,6 +82,13 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     `GetCommitted`, tested with a node 100 heights behind; a penalty for a bad block response.
   - G4-T5 asserts its speedup in release only (its gate script); the debug run reports it.
   - Two leftover debug prints in `hux-network`'s node are removed.
+- **S6, the mempool** (2026-12-26):
+  - Plan D25 records how the mempool admits, orders and evicts.
+  - A new crate, `hux-node`, at the top of the layering, starts with the v1 mempool. It admits a
+    transaction that is valid against the tip and claims nothing a pooled one already claims
+    (first seen wins). It holds at most 8,192 transactions or 64 MiB, offers transactions first
+    in, first out within the block limits, and re-checks every pooled transaction after each
+    commit, evicting one whose input the block spent.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
