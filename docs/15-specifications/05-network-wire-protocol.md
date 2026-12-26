@@ -6,6 +6,11 @@
 > certificates). Identifiers, topics, and contexts are from the
 > [cryptography spec](02-cryptography-spec.md).
 >
+> **G6 (2026-12-26)** adds the consensus topic (§5), the block protocol (§5.2), connection
+> replacement for a restarted peer (§3.1, D28 and D35) and an explicit node shutdown (§3.2, D33), all in
+> `crates/hux-network` ([ADR-0026](../adr/0026-g6-consensus-foundations.md) §7, the
+> [G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md)).
+>
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
 ## 1. Layers
@@ -150,6 +155,40 @@ is a conformance item to confirm against the published RFC.
   cross-context replay attempts, and spam. Score below a threshold ⇒ disconnect/ban with backoff.
   (Hostile-agent / spam mitigation, risk #6.)
 
+### 3.1 A restarted peer's connections (G6, D28) — NORMATIVE
+
+A crashed process sends no close, so its peers keep its connection open until QUIC's idle
+timeout (30 s). GossipSub tells a peer its subscriptions once, on the **first** connection, so a
+peer that restarts sooner would arrive on a second connection that never carries them, and
+nothing it published would reach that peer. Three rules, in `node.rs`:
+
+1. A connection established more than **`REPLACE_AFTER` = 5 s** after the oldest open connection
+   to the same peer closes **every** connection to that peer.
+2. If the oldest connection closes while younger ones remain, those are closed too: they never
+   carried the subscriptions.
+3. A connection to or from the peer that the per-peer limit (`MAX_CONNECTIONS_PER_PEER` = 2)
+   refuses, while the node holds two connections to the peer and the oldest is older than
+   `REPLACE_AFTER`, closes every connection to that peer as rule 1 does (D35). A peer that
+   crashed holding two connections would otherwise be refused until both time out: a refused
+   connection is never established, so rule 1 never sees it. An inbound refusal comes after
+   authentication, so no one can make a node drop another peer's connections.
+
+The peer is then found again as it was the first time (Kademlia's periodic bootstrap), and the
+next connection is the first on both sides. Two connections born within 5 s of each other, a
+simultaneous dial, both stay, as at G5. Each rule has its own test in
+`crates/hux-network/tests/network.rs`, which fails without it.
+
+### 3.2 Stopping a node (G6, D33) — NORMATIVE
+
+A node runs until it is told to stop, **not** until its last handle is dropped.
+`NodeHandle::shutdown` ends the node's driver whatever clones of the handle remain, and returns
+once the swarm is dropped: its connections and socket are closed, a command in flight and every
+later command is answered `Stopped`, and the event stream ends. A validator awaits it when it
+stops or is aborted, so no old swarm speaks for its key after a restart. Without this, a task
+still holding a handle (a body fetch waiting out its 30 s timeout) kept the old swarm alive under
+the same `PeerId` as the restarted node. Test:
+`d33_shutdown_stops_a_node_though_a_clone_of_its_handle_lives_on`.
+
 ## 4. Discovery (Kademlia DHT)
 - Records are `DhtEntry { suite, network, key, value, seq, signer_pk, sig }` in the canonical wire
   encoding (§7), signed over the encoding of every field but `sig`, with context
@@ -176,7 +215,10 @@ is a conformance item to confirm against the published RFC.
 
 ## 5. Messaging (GossipSub)
 - Topics per crypto spec §6.2: `huxplex/shard/{id}/blocks`, `huxplex/shard/{id}/mempool`,
-  `huxplex/intents`.
+  `huxplex/intents`, and **`huxplex/consensus`** (G6): proposal envelopes, votes and evidence,
+  network-wide, signed under `huxplex-{network}:gossip:huxplex/consensus:v1`
+  ([04 §9.1](04-consensus-spec.md)). A gossiped vote carries two ML-DSA signatures, its own and
+  the envelope's; a consensus payload is at most 2 MiB.
 - Every `GossipMessage` is ML-DSA-44–signed over its payload with
   `gossip_context(network, topic)`. Receivers MUST verify the signature against `from` and MUST
   recompute the context from the message's own `topic`/`network` (so topic/network tampering
@@ -211,8 +253,23 @@ Requirements on implementations and on future revisions of this spec:
 3. **No consensus object's validity may depend on how it was disseminated.** A block MUST verify
    identically whether gossiped whole or reassembled from erasure-coded shards. Concretely: no
    gossip message-ID, topic, or hop metadata may enter a signed payload or a state transition.
-4. The block path is specified by a future ADR (`adr/0020-*`, gate G6). Until it exists, §5's
-   block-topic text is **provisional**.
+4. ✅ *Built at G6* ([ADR-0026](../adr/0026-g6-consensus-foundations.md) §7). Consensus gossips
+   a block's **header** in a `ProposalEnvelope`, and bodies move by request on the block protocol
+   (§5.2), so no block crosses GossipSub whole and rule 3 holds: a block verifies the same
+   however it arrived. Erasure-coded block broadcast remains future work, and `adr/0020-*` stays
+   reserved for it. The `huxplex/shard/{id}/blocks` topic is defined but unused in v1.
+
+### 5.2 The block protocol (G6) — NORMATIVE
+
+**`/huxplex/{network}/block/1.0.0`**, on libp2p request-response, request timeout 30 s
+(`crates/hux-network/src/block.rs`). The network is in the protocol name, as in ALPN (§2.4), so
+two networks never exchange blocks. Requests and responses are the canonical `BlockRequest` and
+`BlockResponse` of [04 §3.2](04-consensus-spec.md): `GetBlock` by `BlockId`, answered with the
+block or nothing; `GetCommitted(from, max ≤ 64)`, answered with up to 64 consecutive committed
+blocks, each with its `Commit` QC. Both are decoded canonically under their own bounds (64 B; a
+maximal block, a maximal QC and 1 KiB). A node checks everything it receives against the header
+it expects, or by `check_batch` for a batch, and a wrong answer costs the peer
+`BadBlockResponse` (§3).
 
 ## 6. Network separation
 `mainnet` and `testnet` are isolated at every signed layer: handshake, gossip, DHT, and tx/vote
@@ -261,9 +318,13 @@ sig                 = scheme: varint u16 ‖ len ‖ sig   (len MUST equal the s
   critical; needs review + possibly an RFC. Note the ML-DSA authentication half is ours either
   way — upstream libp2p keeps authentication classical, so this is an integration choice, not an
   architecture one.)
-- QC/vote propagation: dedicated topic vs. direct validator mesh — and how does 2420 B × (2f+1)
-  QC size affect topic sizing? (Interacts with §5.1 and with [R-A1](../11-research/open-problems.md):
-  an aggregating `QuorumCert` scheme would change the answer entirely.)
+- ~~QC/vote propagation: dedicated topic vs. direct validator mesh — and how does 2420 B × (2f+1)
+  QC size affect topic sizing?~~ ✅ *Answered at G6* (plan D7, D24): one dedicated, network-wide
+  topic, `huxplex/consensus`, carrying votes, proposal envelopes (header and proof-of-lock, at
+  most 2 MiB; a 256-signer proof-of-lock is about 630 KB) and evidence. A QC travels inside the
+  next block or a proof-of-lock, never on its own; G6-T5 meters the signature bytes. A direct
+  validator mesh, and an aggregating `QuorumCert` scheme
+  ([R-A1](../11-research/open-problems.md)), remain open for larger sets.
 - Address privacy: should DHT values be encrypted to reduce network-topology surveillance?
 - **Where does this handshake sit relative to QUIC's own TLS handshake**
   ([R-B12](../11-research/open-problems.md))? Replacing QUIC's crypto layer, or running

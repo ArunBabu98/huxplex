@@ -1,0 +1,29 @@
+//! Huxplex — the node, gate **G6**
+//! ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D12, D13, D19).
+//!
+//! The top layer: where the ledger, the network, the consensus core, the signer and the mempool
+//! meet (D19). Nothing depends on this crate.
+//!
+//! # Built so far
+//!
+//! | Task | Module |
+//! |---|---|
+//! | S6 · the v1 mempool: admitted, deduplicated, capped, first-in first-out, re-checked after every commit | [`mempool`] |
+//! | S7 · the consensus store: the last decision, own proposals and evidence, across a crash (D13, D26) | [`store`] |
+//! | S7 · the engine: the parts joined without I/O, one height at a time (D26) | [`engine`] |
+//! | S7 · the network driver: an engine over `hux-network`'s node (D7, D11, D26) | [`node`] |
+//! | S9 · what post-quantum signatures cost: per-height records and OpenMetrics text (D17, D31) | [`metrics`] |
+
+pub mod engine;
+pub mod mempool;
+pub mod metrics;
+pub mod node;
+pub mod store;
+
+pub use engine::{
+    ApplyError, Effect, Engine, EngineConfig, EngineError, Now, Status, Timeouts, refusal_kind,
+};
+pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
+pub use metrics::{BlockCost, Bytes, HeightCost, Meter, Report, Site, Verifications};
+pub use node::{NodeFault, Parts, Validator, ValidatorConfig};
+pub use store::{ConsensusStore, ConsensusStoreError, InvalidProposal};

@@ -507,6 +507,7 @@ pub fn config(allocations: Vec<Resource>) -> GenesisConfig {
             hlc: 1_800_000_000_000,
         },
         timestamp: 1_800_000_000,
+        chain_spec: None,
     }
 }
 

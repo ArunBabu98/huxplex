@@ -16,6 +16,11 @@
 //!   A stored record is replaced only by one that [`DhtEntry::supersedes`] it — a higher `seq` —
 //!   so a publisher's old record cannot be replayed over its new one; a lookup returns the
 //!   highest-`seq` valid record any peer holds.
+//! - **Blocks.** The block protocol ([`crate::block`], G6 · S5) moves block bodies and committed
+//!   batches by request. An inbound request becomes [`NodeEvent::BlockRequest`], answered with
+//!   [`NodeHandle::respond`]; a request this node sends is [`NodeHandle::request_blocks`]. A
+//!   response that does not decode costs the peer [`Offence::BadBlockResponse`]; one that decodes
+//!   but does not check is reported by the application with [`NodeHandle::penalize`].
 //! - **Identity.** Comes only from the transport, which yields no connection before mutual TLS
 //!   authentication. GossipSub runs anonymous: its own signing would need a libp2p key, and every
 //!   envelope already carries an ML-DSA signature.
@@ -26,14 +31,47 @@
 //!
 //! | What | Bound |
 //! |---|---|
-//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, two per peer (`connection_limits`) |
+//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, [`MAX_CONNECTIONS_PER_PEER`] per peer (`connection_limits`); see also *Reconnection* below |
 //! | Dials driven by discovery | only while fewer than [`NodeConfig::target_peers`] are connected |
 //! | Events awaiting the application | [`NodeConfig::event_buffer`]; beyond it events are **dropped**, never queued |
 //! | The peer table | disconnected peers forgotten after `PeerPolicy::forget_after` |
 //! | A peer GossipSub has graylisted | banned and disconnected at once, not left connected and silenced |
 //! | Dial configs, accepted connections | see `transport::quic` and `transport::p2p` |
+//! | Block-protocol messages | a request ≤ 64 B, a response ≤ `MAX_BLOCK_RESPONSE_LEN`, [`crate::block::MAX_CONCURRENT_STREAMS`] streams per connection |
+//! | Inbound block requests awaiting an answer | [`MAX_PENDING_BLOCK_REQUESTS`]; beyond it a request is dropped, and its stream times out |
 //!
 //! The command channel is unbounded: only the local application can write to it.
+//!
+//! # Reconnection
+//!
+//! GossipSub tells a peer which topics this node subscribes to once, on the **first**
+//! connection to it (`libp2p-gossipsub` 0.50, `on_connection_established`), and every
+//! connection to a peer drains one shared send queue. A peer that crashes sends no close, so its
+//! connection lingers here until the QUIC idle timeout; if it restarts and connects again in
+//! that time, the new connection is the second, the peer never learns what this node
+//! subscribes to, and refuses everything it would publish to this node, for as long as the new
+//! connection lasts. G6-T3, a validator crashed and restarted, found this (plan D28).
+//!
+//! No dial path of this node runs while it is connected to the peer (the peer table's
+//! `may_dial`, and libp2p's default `DisconnectedAndNotDialing` for Kademlia and the block
+//! protocol), so a second connection is either half of a simultaneous dial, both born within a
+//! handshake of each other, or a sign that the peer has lost the first. Hence two rules:
+//!
+//! - a connection established more than [`REPLACE_AFTER`] after the oldest open one to the
+//!   same peer means that one is stale: every connection to the peer is closed, so the next
+//!   connection is the first on both sides;
+//! - if the oldest connection to a peer closes while younger ones stay open, they never carried
+//!   the subscriptions, and the same happens: so no connection that missed them outlives it;
+//! - a connection to or from a peer that the per-peer limit refuses, while this node holds
+//!   [`MAX_CONNECTIONS_PER_PEER`] connections to it and the oldest is older than
+//!   [`REPLACE_AFTER`], is the first rule's case hidden by the limit, and the same happens (plan
+//!   D35). A peer that crashed while holding two connections here, as a simultaneous dial
+//!   leaves it, would otherwise be refused until both dead connections time out: no new
+//!   connection is ever established for the first rule to see. The G6 soak found it, a
+//!   restarted validator heard by no one for longer than a cycle.
+//!
+//! The peer is then found again as it was first: Kademlia's periodic bootstrap, every 5 s on
+//! both sides, dials the peers in its table that are not connected.
 
 use std::{
     collections::HashMap,
@@ -44,7 +82,10 @@ use std::{
 
 use futures::StreamExt;
 use hux_crypto::{context::Network, hash::shake::shake256_32, signature::Keypair};
-use hux_types::codec::Codec;
+use hux_types::{
+    codec::Codec,
+    consensus::{BlockRequest, BlockResponse},
+};
 use libp2p::{
     Multiaddr, StreamProtocol, Swarm,
     allow_block_list::{self, BlockedPeers},
@@ -59,11 +100,18 @@ use libp2p::{
         StoreInserts,
         store::{MemoryStore, RecordStore},
     },
-    swarm::{NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
+    request_response::{
+        self, InboundRequestId, OutboundFailure, OutboundRequestId, ProtocolSupport,
+        ResponseChannel,
+    },
+    swarm::{
+        ConnectionId, DialError, ListenError, NetworkBehaviour, SwarmEvent, dial_opts::DialOpts,
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    block::{self, BlockCodec},
     message::{DhtEntry, GossipMessage, MAX_ENVELOPE_LEN},
     peer::PeerId,
     peers::{Offence, PeerPolicy, PeerState, PeerTable, Verdict},
@@ -101,8 +149,34 @@ pub struct NodeConfig {
     pub event_buffer: usize,
 }
 
+/// What a node knows of one peer ([`NodeHandle::peer_report`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerReport {
+    /// The peer table's state.
+    pub state: PeerState,
+    /// How long ago each established connection to the peer was established, oldest first.
+    pub connection_ages: Vec<Duration>,
+    /// GossipSub's score for the peer, `None` if GossipSub does not know it.
+    pub gossip_score: Option<f64>,
+    /// The topics GossipSub knows the peer subscribes to: empty for a connected peer means its
+    /// subscriptions never arrived (see *Reconnection*).
+    pub subscribed: Vec<String>,
+    /// The topics whose mesh, on this node, holds the peer.
+    pub mesh: Vec<String>,
+}
+
 /// Connections allowed to sit in the TLS handshake at once.
 pub const MAX_PENDING_INCOMING: u32 = 64;
+
+/// Connections established to one peer at most: two, not one, because simultaneous dials in
+/// both directions are normal between peers (see *Reconnection* for what a full peer means).
+pub const MAX_CONNECTIONS_PER_PEER: u32 = 2;
+
+/// How much younger than the oldest open connection to a peer a new one must be for the oldest
+/// to count as stale (see *Reconnection*). The two connections of a simultaneous dial complete
+/// within one handshake of each other, well under this; a peer that crashed and restarted takes
+/// longer, and if it does not, the second rule catches it at the idle timeout.
+pub const REPLACE_AFTER: Duration = Duration::from_secs(5);
 
 impl NodeConfig {
     pub fn new(network: Network, keypair: Keypair, listen: SocketAddr) -> Self {
@@ -134,13 +208,30 @@ pub enum NodeEvent {
     Gossip {
         message: GossipMessage,
         propagated_by: PeerId,
+        /// How long checking the envelope's signature took, which the node did before handing
+        /// it on: what an application reporting its verification cost counts (G6 · S9, D31).
+        verified_in: Duration,
     },
     /// Something a peer sent was refused.
     Rejected {
         from: PeerId,
         offence: Offence,
     },
+    /// A peer asks for blocks. Answer with [`NodeHandle::respond`] and this `id`; an unanswered
+    /// request times out on the peer's side.
+    BlockRequest {
+        peer: PeerId,
+        request: BlockRequest,
+        id: InboundId,
+    },
 }
+
+/// Names an inbound block request until it is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InboundId(InboundRequestId);
+
+/// Inbound block requests held for the application at once.
+pub const MAX_PENDING_BLOCK_REQUESTS: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -154,6 +245,10 @@ pub enum NodeError {
     Publish(String),
     #[error("DHT operation failed: {0}")]
     Dht(String),
+    #[error("block request failed: {0}")]
+    Request(String),
+    #[error("no block request with that id is waiting (answered, timed out or dropped)")]
+    UnknownRequest,
     #[error("the node has stopped")]
     Stopped,
 }
@@ -166,6 +261,21 @@ enum Command {
     ConnectedPeers(oneshot::Sender<Vec<PeerId>>),
     RoutingTable(oneshot::Sender<Vec<PeerId>>),
     PeerState(PeerId, oneshot::Sender<PeerState>),
+    Connections(PeerId, oneshot::Sender<usize>),
+    PeerReport(PeerId, oneshot::Sender<PeerReport>),
+    RequestBlocks(
+        PeerId,
+        BlockRequest,
+        oneshot::Sender<Result<BlockResponse, NodeError>>,
+    ),
+    Respond(
+        InboundId,
+        BlockResponse,
+        oneshot::Sender<Result<(), NodeError>>,
+    ),
+    Penalize(PeerId, Offence),
+    /// Stop the driver, then answer: see [`NodeHandle::shutdown`]. Handled by `Driver::run`.
+    Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(NetworkBehaviour)]
@@ -174,11 +284,13 @@ struct Behaviour {
     blocked: allow_block_list::Behaviour<BlockedPeers>,
     gossipsub: gossipsub::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
+    blocks: request_response::Behaviour<BlockCodec>,
 }
 
 /// A running node: a [`NodeHandle`] for commands, plus the event stream.
 ///
-/// The swarm runs until the node and every handle cloned from it are dropped.
+/// The swarm runs until [`NodeHandle::shutdown`], or until the node and every handle cloned from
+/// it are dropped.
 pub struct Node {
     handle: NodeHandle,
     events: mpsc::Receiver<NodeEvent>,
@@ -215,13 +327,17 @@ impl Node {
         let limits = ConnectionLimits::default()
             .with_max_established(Some(config.max_peers))
             .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
-            // Two, not one: simultaneous dials in both directions are normal between peers.
-            .with_max_established_per_peer(Some(2));
+            .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER));
         let behaviour = Behaviour {
             limits: connection_limits::Behaviour::new(limits),
             blocked: allow_block_list::Behaviour::default(),
             gossipsub: gossipsub_behaviour(network, &config.topics, config.heartbeat)?,
             kad: kad_behaviour(local, network),
+            blocks: request_response::Behaviour::with_codec(
+                BlockCodec,
+                [(block::protocol(network), ProtocolSupport::Full)],
+                block::config(),
+            ),
         };
         let mut swarm = Swarm::new(
             transport.boxed(),
@@ -265,6 +381,9 @@ impl Node {
             events: event_tx,
             pending_gets: HashMap::new(),
             pending_puts: HashMap::new(),
+            pending_requests: HashMap::new(),
+            inbound: HashMap::new(),
+            connections: HashMap::new(),
         };
         for (peer, addr) in config.bootstrap {
             driver.dial(peer, addr);
@@ -325,6 +444,25 @@ impl NodeHandle {
         self.request(|tx| Command::GetRecord(peer, tx)).await
     }
 
+    /// Stops the node, whatever handles to it remain, and returns once its swarm is dropped:
+    /// every connection and the listening socket closed, the event stream ended, a command in
+    /// flight answered [`NodeError::Stopped`], and so every later command, from any clone.
+    ///
+    /// Dropping every handle stops the node too, but an application cannot always account for
+    /// its handles: a task it spawned (a block request waiting out [`block::REQUEST_TIMEOUT`],
+    /// say) keeps one, and with it the swarm, which goes on speaking for this identity after
+    /// the application has stopped. Restarted on the same key meanwhile, the application would
+    /// share its identity with its own ghost, and its peers would send part of what they mean
+    /// for it into the old swarm (G6 · S10, plan D33). Idempotent: on a stopped node it returns
+    /// at once.
+    pub async fn shutdown(&self) {
+        let (done, stopped) = oneshot::channel();
+        if self.commands.send(Command::Shutdown(done)).is_ok() {
+            // An error is the driver gone already, which is what is waited for.
+            let _ = stopped.await;
+        }
+    }
+
     pub fn dial(&self, peer: PeerId, addr: SocketAddr) -> Result<(), NodeError> {
         self.commands
             .send(Command::Dial(peer, addr))
@@ -341,6 +479,45 @@ impl NodeHandle {
 
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeError> {
         self.request(|tx| Command::PeerState(peer, tx)).await
+    }
+
+    /// What this node knows of `peer`: its peer-table state, its connections' ages, and
+    /// GossipSub's view (score, subscriptions, mesh). For diagnosis: a test's stall report, or
+    /// an operator asking why a connected peer is not heard.
+    pub async fn peer_report(&self, peer: PeerId) -> Result<PeerReport, NodeError> {
+        self.request(|tx| Command::PeerReport(peer, tx)).await
+    }
+
+    /// How many connections to `peer` are established now: at most
+    /// [`MAX_CONNECTIONS_PER_PEER`]. What a test or an operator reads to see a simultaneous dial,
+    /// or a dead connection still held (see *Reconnection*).
+    pub async fn connections(&self, peer: PeerId) -> Result<usize, NodeError> {
+        self.request(|tx| Command::Connections(peer, tx)).await
+    }
+
+    /// Asks `peer` for blocks on the block protocol and waits for its answer, at most
+    /// [`block::REQUEST_TIMEOUT`]. The response has decoded; whether it checks is the caller's.
+    pub async fn request_blocks(
+        &self,
+        peer: PeerId,
+        request: BlockRequest,
+    ) -> Result<BlockResponse, NodeError> {
+        self.request(|tx| Command::RequestBlocks(peer, request, tx))
+            .await?
+    }
+
+    /// Answers the inbound block request `id`.
+    pub async fn respond(&self, id: InboundId, response: BlockResponse) -> Result<(), NodeError> {
+        self.request(|tx| Command::Respond(id, response, tx))
+            .await?
+    }
+
+    /// Scores an offence against `peer` that the application found: a block response that
+    /// decoded but did not check, a consensus message the pipeline refused.
+    pub fn penalize(&self, peer: PeerId, offence: Offence) -> Result<(), NodeError> {
+        self.commands
+            .send(Command::Penalize(peer, offence))
+            .map_err(|_| NodeError::Stopped)
     }
 
     async fn request<T>(
@@ -442,20 +619,33 @@ struct Driver {
     events: mpsc::Sender<NodeEvent>,
     pending_gets: HashMap<QueryId, PendingGet>,
     pending_puts: HashMap<QueryId, oneshot::Sender<Result<(), NodeError>>>,
+    /// Block requests this node sent, awaiting their responses.
+    pending_requests: HashMap<OutboundRequestId, oneshot::Sender<Result<BlockResponse, NodeError>>>,
+    /// Block requests peers sent, awaiting the application's answer.
+    inbound: HashMap<InboundId, ResponseChannel<BlockResponse>>,
+    /// Each open connection to each peer and when it was established, oldest first.
+    connections: HashMap<libp2p::PeerId, Vec<(ConnectionId, Instant)>>,
 }
 
 impl Driver {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        loop {
+        let done = loop {
             tokio::select! {
                 command = commands.recv() => match command {
+                    Some(Command::Shutdown(done)) => break Some(done),
+                    None => break None,
                     Some(command) => self.command(command),
-                    None => break,
                 },
                 event = self.swarm.select_next_some() => self.swarm_event(event),
                 _ = ticker.tick() => self.tick(),
             }
+        };
+        // The swarm, its connections and its socket go before the answer: a caller that
+        // restarts on the same key once `shutdown` returns finds no old node speaking for it.
+        drop(self);
+        if let Some(done) = done {
+            let _ = done.send(());
         }
     }
 
@@ -561,6 +751,36 @@ impl Driver {
             Command::PeerState(peer, reply) => {
                 let _ = reply.send(self.peers.state(&peer));
             }
+            Command::Connections(peer, reply) => {
+                let open = self.connections.get(&peer.to_libp2p()).map_or(0, Vec::len);
+                let _ = reply.send(open);
+            }
+            Command::PeerReport(peer, reply) => {
+                let _ = reply.send(self.peer_report(peer));
+            }
+            Command::RequestBlocks(peer, request, reply) => {
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .blocks
+                    .send_request(&peer.to_libp2p(), request);
+                self.pending_requests.insert(id, reply);
+            }
+            Command::Respond(id, response, reply) => {
+                let result = match self.inbound.remove(&id) {
+                    Some(channel) => self
+                        .swarm
+                        .behaviour_mut()
+                        .blocks
+                        .send_response(channel, response)
+                        .map_err(|_| NodeError::Request("the requester has gone".into())),
+                    None => Err(NodeError::UnknownRequest),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Penalize(peer, offence) => self.penalize(peer, offence),
+            // `run` stops on it before it gets here.
+            Command::Shutdown(_) => {}
         }
     }
 
@@ -595,6 +815,64 @@ impl Driver {
         self.peers.prune(now);
     }
 
+    /// Closes every connection to `peer`, so that the next one is the first on both sides (see
+    /// *Reconnection*).
+    fn start_over(&mut self, peer: libp2p::PeerId) {
+        let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// What this node knows of `peer`, from its own tables and GossipSub's.
+    fn peer_report(&self, peer: PeerId) -> PeerReport {
+        let remote = peer.to_libp2p();
+        let now = Instant::now();
+        let gossipsub = &self.swarm.behaviour().gossipsub;
+        let mut subscribed: Vec<String> = gossipsub
+            .all_peers()
+            .filter(|(p, _)| **p == remote)
+            .flat_map(|(_, topics)| topics.into_iter().map(|t| t.as_str().to_owned()))
+            .collect();
+        subscribed.sort();
+        let mut mesh: Vec<String> = gossipsub
+            .topics()
+            .filter(|topic| gossipsub.mesh_peers(topic).any(|p| *p == remote))
+            .map(|topic| topic.as_str().to_owned())
+            .collect();
+        mesh.sort();
+        PeerReport {
+            state: self.peers.state(&peer),
+            connection_ages: self
+                .connections
+                .get(&remote)
+                .map(|open| open.iter().map(|(_, at)| now.duration_since(*at)).collect())
+                .unwrap_or_default(),
+            gossip_score: gossipsub.peer_score(&remote),
+            subscribed,
+            mesh,
+        }
+    }
+
+    /// A connection to or from `peer` was refused by a behaviour. If this node is full for the
+    /// peer, holding [`MAX_CONNECTIONS_PER_PEER`] connections to it the oldest of which is older
+    /// than [`REPLACE_AFTER`], the refusal is the per-peer limit hiding a lost connection, and
+    /// the node starts over with the peer (*Reconnection*, the third rule; plan D35).
+    ///
+    /// Inbound, the peer is authenticated before the limit is checked, so no one can make a
+    /// node drop another's connections. A banned peer holds no connections, so its refusals
+    /// change nothing.
+    fn refused(&mut self, peer: libp2p::PeerId, now: Instant) {
+        let Some(open) = self.connections.get(&peer) else {
+            return;
+        };
+        let full = open.len() >= MAX_CONNECTIONS_PER_PEER as usize;
+        if full
+            && open
+                .first()
+                .is_some_and(|(_, at)| now.duration_since(*at) > REPLACE_AFTER)
+        {
+            self.start_over(peer);
+        }
+    }
+
     fn penalize(&mut self, peer: PeerId, offence: Offence) {
         self.emit(NodeEvent::Rejected {
             from: peer,
@@ -612,15 +890,6 @@ impl Driver {
 
     fn swarm_event(&mut self, event: SwarmEvent<BehaviourEvent>) {
         let now = Instant::now();
-        match &event {
-            SwarmEvent::ConnectionEstablished { peer_id, .. }
-            | SwarmEvent::ConnectionClosed { peer_id, .. } => eprintln!(
-                "DBG {} conn event {:?}",
-                &self.swarm.local_peer_id().to_string()[..12],
-                (peer_id.to_string(), std::mem::discriminant(&event))
-            ),
-            _ => {}
-        }
         match event {
             SwarmEvent::Dialing {
                 peer_id: Some(peer),
@@ -633,6 +902,7 @@ impl Driver {
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
+                connection_id,
                 endpoint,
                 num_established,
                 ..
@@ -643,6 +913,11 @@ impl Driver {
                     return;
                 };
                 self.peers.identified(peer);
+                let open = self.connections.entry(peer_id).or_default();
+                open.push((connection_id, now));
+                if now.duration_since(open[0].1) > REPLACE_AFTER {
+                    self.start_over(peer_id);
+                }
                 if let ConnectedPoint::Listener { send_back_addr, .. } = endpoint {
                     // One QUIC socket listens and dials, so the remote address is dialable.
                     self.swarm
@@ -656,18 +931,38 @@ impl Driver {
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
-                num_established: 0,
+                connection_id,
+                num_established,
                 ..
             } => {
+                let open = self.connections.entry(peer_id).or_default();
+                let oldest = open.first().is_some_and(|(id, _)| *id == connection_id);
+                open.retain(|(id, _)| *id != connection_id);
+                if num_established > 0 {
+                    if oldest {
+                        self.start_over(peer_id);
+                    }
+                    return;
+                }
+                self.connections.remove(&peer_id);
                 if let Some(peer) = PeerId::from_libp2p(&peer_id) {
                     self.peers.disconnected(peer, false, now);
                     self.emit(NodeEvent::PeerDisconnected(peer));
                 }
             }
+            SwarmEvent::IncomingConnectionError {
+                peer_id: Some(peer),
+                error: ListenError::Denied { .. },
+                ..
+            } => self.refused(peer, now),
             SwarmEvent::OutgoingConnectionError {
                 peer_id: Some(peer),
+                error,
                 ..
             } => {
+                if let DialError::Denied { .. } = error {
+                    self.refused(peer, now);
+                }
                 if let Some(peer) = PeerId::from_libp2p(&peer) {
                     if !self.swarm.is_connected(&peer.to_libp2p()) {
                         self.peers.disconnected(peer, true, now);
@@ -676,7 +971,66 @@ impl Driver {
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(event)) => self.gossip_event(event),
             SwarmEvent::Behaviour(BehaviourEvent::Kad(event)) => self.kad_event(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Blocks(event)) => self.block_event(event),
             _ => {}
+        }
+    }
+
+    fn block_event(&mut self, event: request_response::Event<BlockRequest, BlockResponse>) {
+        match event {
+            request_response::Event::Message { peer, message, .. } => {
+                let Some(peer) = PeerId::from_libp2p(&peer) else {
+                    return;
+                };
+                match message {
+                    request_response::Message::Request {
+                        request_id,
+                        request,
+                        channel,
+                    } => {
+                        // A banned peer is not served, and the held requests are bounded: a
+                        // dropped channel fails the peer's stream, nothing more.
+                        if !self.peers.may_process(&peer)
+                            || self.inbound.len() >= MAX_PENDING_BLOCK_REQUESTS
+                        {
+                            return;
+                        }
+                        let id = InboundId(request_id);
+                        self.inbound.insert(id, channel);
+                        self.emit(NodeEvent::BlockRequest { peer, request, id });
+                    }
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        if let Some(reply) = self.pending_requests.remove(&request_id) {
+                            let _ = reply.send(Ok(response));
+                        }
+                    }
+                }
+            }
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                // Bytes that did not decode, or ran past their bound, are the peer's fault; a
+                // timeout or a closed connection may not be.
+                if let OutboundFailure::Io(e) = &error
+                    && e.kind() == std::io::ErrorKind::InvalidData
+                    && let Some(peer) = PeerId::from_libp2p(&peer)
+                {
+                    self.penalize(peer, Offence::BadBlockResponse);
+                }
+                if let Some(reply) = self.pending_requests.remove(&request_id) {
+                    let _ = reply.send(Err(NodeError::Request(error.to_string())));
+                }
+            }
+            request_response::Event::InboundFailure { request_id, .. } => {
+                self.inbound.remove(&InboundId(request_id));
+            }
+            request_response::Event::ResponseSent { .. } => {}
         }
     }
 
@@ -690,18 +1044,12 @@ impl Driver {
                 let Some(source) = PeerId::from_libp2p(&propagation_source) else {
                     return;
                 };
-                eprintln!(
-                    "DBG gossip from {} state {:?} topic {}",
-                    &source.to_hex()[..8],
-                    self.peers.state(&source),
-                    message.topic
-                );
                 let (acceptance, verdict) = if !self.peers.may_process(&source) {
                     (MessageAcceptance::Ignore, None)
                 } else {
                     self.peers.active(source);
                     match self.check_gossip(&message.data, message.topic.as_str()) {
-                        Ok(envelope) => (MessageAcceptance::Accept, Some(Ok(envelope))),
+                        Ok(checked) => (MessageAcceptance::Accept, Some(Ok(checked))),
                         Err(offence) => (MessageAcceptance::Reject, Some(Err(offence))),
                     }
                 };
@@ -710,9 +1058,10 @@ impl Driver {
                     .gossipsub
                     .report_message_validation_result(&message_id, &propagation_source, acceptance);
                 match verdict {
-                    Some(Ok(message)) => self.emit(NodeEvent::Gossip {
+                    Some(Ok((message, verified_in))) => self.emit(NodeEvent::Gossip {
                         message,
                         propagated_by: source,
+                        verified_in,
                     }),
                     Some(Err(offence)) => {
                         self.penalize(source, offence);
@@ -742,16 +1091,20 @@ impl Driver {
         }
     }
 
-    /// Decode, then bind to context, then verify — cheapest refusal first.
-    fn check_gossip(&self, data: &[u8], topic: &str) -> Result<GossipMessage, Offence> {
+    /// Decode, then bind to context, then verify — cheapest refusal first. A valid envelope
+    /// comes back with the time its signature check took.
+    fn check_gossip(&self, data: &[u8], topic: &str) -> Result<(GossipMessage, Duration), Offence> {
         let envelope = GossipMessage::decode(data).map_err(|_| Offence::Malformed)?;
         // A valid envelope arriving on a different topic or network than it was signed for is a
         // replay attempt even before its signature is checked.
         if envelope.network != self.network || envelope.topic.as_str() != topic {
             return Err(Offence::CrossContextReplay);
         }
-        match envelope.verify() {
-            Ok(true) => Ok(envelope),
+        let start = Instant::now();
+        let verified = envelope.verify();
+        let took = start.elapsed();
+        match verified {
+            Ok(true) => Ok((envelope, took)),
             Ok(false) => Err(Offence::InvalidSignature),
             Err(_) => Err(Offence::Malformed),
         }

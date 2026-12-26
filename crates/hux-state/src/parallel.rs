@@ -59,6 +59,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use hux_types::consensus::{Hash32, LogicProof, Resource, ResourceCommitment, Transaction};
@@ -83,6 +84,10 @@ pub struct TxMemo {
     programs: Option<Result<ProgramRun, StfError>>,
     /// How many of Apply's expensive checks this memo could not answer, so were computed inline.
     inline: Cell<usize>,
+    /// Witness verifications made for this transaction, by Compute or inline, and the time they
+    /// took (G6 · S9, plan D31: measured, never consensus).
+    verified: Cell<usize>,
+    verify_time: Cell<Duration>,
 }
 
 impl TxMemo {
@@ -94,6 +99,8 @@ impl TxMemo {
             signatures: BTreeMap::new(),
             programs: None,
             inline: Cell::new(0),
+            verified: Cell::new(0),
+            verify_time: Cell::new(Duration::ZERO),
         }
     }
 
@@ -121,6 +128,22 @@ impl TxMemo {
     pub fn inline(&self) -> usize {
         self.inline.get()
     }
+
+    /// Records one witness verification and the time it took.
+    pub(crate) fn count_verification(&self, took: Duration) {
+        self.verified.set(self.verified.get() + 1);
+        self.verify_time.set(self.verify_time.get() + took);
+    }
+
+    /// Witness verifications made for this transaction, by Compute or inline.
+    pub fn verified(&self) -> usize {
+        self.verified.get()
+    }
+
+    /// The time those verifications took.
+    pub fn verify_time(&self) -> Duration {
+        self.verify_time.get()
+    }
 }
 
 /// How a block was validated in parallel: not consensus, for measurement and for the tests.
@@ -133,6 +156,11 @@ pub struct Validation {
     /// resolved and was placed correctly, which is every transaction of a block that is valid up
     /// to its first fault.
     pub inline: usize,
+    /// The witness verifications this check made, by Compute and inline: one per distinct
+    /// (witness, key) pair of every transaction computed (G6 · S9, plan D31).
+    pub signatures: usize,
+    /// Their time, summed over the workers: CPU time spent verifying, not wall time.
+    pub verify_time: Duration,
 }
 
 /// One transaction's resolved content (phase 1).
@@ -262,11 +290,13 @@ pub fn compute(
         };
         // One verification per distinct (witness, key) pair: two inputs of one owner signed by
         // the same witness share it, exactly as they share one check in the sequential path.
-        memo.signatures
-            .entry((witness, owner.bytes.clone()))
-            .or_insert_with(|| {
-                matches!(tx.verify_witness(witness, &owner, params.network), Ok(true))
-            });
+        let key = (witness, owner.bytes.clone());
+        if !memo.signatures.contains_key(&key) {
+            let start = Instant::now();
+            let valid = matches!(tx.verify_witness(witness, &owner, params.network), Ok(true));
+            memo.count_verification(start.elapsed());
+            memo.signatures.insert(key, valid);
+        }
     }
 
     if let Some(programs) = &resolved.programs {

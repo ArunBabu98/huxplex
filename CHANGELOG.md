@@ -10,6 +10,202 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G6 — Q-BFT consensus, in progress
+Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementation-plan/08-g6-qbft-consensus.md).
+
+#### Added
+- **ADR-0026** (accepted 2026-12-21, as proposed):
+  - Tendermint is v1's commit rule, mapped onto the frozen G2b phases, with no fast path. It
+    amends ADR-0004: the 2-chain rule and the DAG mempool are not v1's.
+  - The consensus core is our own pure state machine; spike S0 (against Malachite) is not run.
+  - `ValidatorId` is `SHAKE-256` of the SLH-DSA identity key. Vote keys rotate in height-scheduled
+    epochs pre-authorized by one identity-signed registration. It amends ADR-0014.
+  - `hux-signer` holds the vote keys, persists before it signs, caps each key at 50,000
+    signatures, and keeps the lock.
+  - Slashing in v1 is evidence (`DoubleSign`) without stake; "conflicting commit" is removed.
+  - The validator set is static; blocks are fetched by request; time is advisory.
+  - First amendment (2026-12-21): a registration names its chain and epoch length, a chain spec
+    refuses a vote key that appears twice, and vote keys are derived per chain, so a `nil` vote
+    cannot replay between two chains on one network. Genesis commits the chain spec through a
+    marker resource.
+- **S1, identity and the validator set** (2026-12-21):
+  - `hux-types`: `ValidatorId = SHAKE-256(identity_pk)[..32]`; `ValidatorRegistration`, signed
+    by the SLH-DSA identity key; `ChainSpec`; `Evidence::DoubleSign`; `BlockId::NIL`; the hash
+    domain `huxplex:chain-spec:v1`. Golden vectors for each.
+  - A new crate, `hux-consensus`, pure by construction: the verified `ValidatorSet` (key per
+    epoch, quorum `⌊2n/3⌋ + 1`, round-robin leader) and vote, certificate and evidence
+    verification with a named refusal for each rule.
+  - `hux-state`: `GenesisConfig::chain_spec` and the chain-spec marker. A genesis without one
+    is unchanged, and so are the G3 and G4 pins.
+- **S2, the signer** (2026-12-21):
+  - `hux-crypto`: `derive_mldsa_seed_at`, deriving vote keys per chain at
+    `m/44'/931931'/1'/{c}'/{e}'`. Account 0 is the original path, byte for byte.
+  - A new crate, `hux-signer`: a guard that never signs two blocks at one
+    `(height, round, phase)`, answering in plan D21's order. It runs on its own redb log, and
+    each signature is stored durably before it is returned. Each key signs at most 50,000
+    times, and a key is retired once signing moves past its epoch. `hux-signer` and
+    `hux-consensus` may not depend on each other.
+  - G6-T3's signer half: a SIGKILL loop at random instants, with no equivocation and no lost
+    acknowledgement across 450 kills locally.
+- **S3, the core** (2026-12-26):
+  - Plan D22 records how the core holds Algorithm 1: one core per height, the lock derived from
+    the validator's own signed votes, a bound on messages from future rounds, and the round skip
+    in the form that bound allows.
+  - `hux-consensus`: `verify_proposal`, which checks the leader and the proof-of-lock, each
+    refusal named; and `Core`, Tendermint's Algorithm 1 for one height as a pure state machine,
+    each transition naming its line. Double signs become `Evidence::DoubleSign`, reported once
+    per slot.
+  - The core's rule loop has an asserted bound on its passes, so a broken rule panics by name
+    instead of looping.
+- **S4, the simulator** (2026-12-26):
+  - Plan D23 records how the simulator is built without a ledger, what it checks after every
+    event, and how D20's replay pin is split between S4 and S7.
+  - `hux-consensus` tests: a deterministic simulator running real cores, keys, verification and
+    certificates over a seeded network in virtual time, with Byzantine nodes running D15's seven
+    strategies and two more (an amnesia attack and a nil voter). It covers G6-T1 and G6-T2 in
+    simulation, with about 4,800 runs per CI run. It checks agreement, validity, no honest double
+    sign, no honest vote for a refused block, round synchronisation and liveness after GST.
+  - A 64-height simulated chain is pinned by each height's round, block, signers and time.
+  - The simulator found that the core answered a repeated conflict with an empty success; it now
+    says `Ignored::ReportedConflict`.
+  - ML-DSA (libcrux) is optimised in dev and test builds, as SLH-DSA already was; release builds
+    are unchanged.
+- **S5, messages and the network** (2026-12-26):
+  - Plan D24 records the wire layouts, the consensus topic, where each D10 step runs, and where
+    catch-up's checks live.
+  - `hux-types`: `ProposalEnvelope`, `ConsensusMessage`, `BlockRequest` and `BlockResponse`,
+    with golden vectors and fuzz targets.
+  - `hux-consensus`: the D10 message pipeline, each refusal named (G6-T4 in the pipeline), and
+    the checks catch-up applies to a batch of committed blocks.
+  - `hux-network`: the `huxplex/consensus` gossip topic; the block protocol
+    (`/huxplex/{network}/block/1.0.0`, libp2p request-response); catch-up through
+    `GetCommitted`, tested with a node 100 heights behind; a penalty for a bad block response.
+  - G4-T5 asserts its speedup in release only (its gate script); the debug run reports it.
+  - Two leftover debug prints in `hux-network`'s node are removed.
+- **S6, the mempool** (2026-12-26):
+  - Plan D25 records how the mempool admits, orders and evicts.
+  - A new crate, `hux-node`, at the top of the layering, starts with the v1 mempool. It admits a
+    transaction that is valid against the tip and claims nothing a pooled one already claims
+    (first seen wins). It holds at most 8,192 transactions or 64 MiB, offers transactions first
+    in, first out within the block limits, and re-checks every pooled transaction after each
+    commit, evicting one whose input the block spent.
+- **S7, the node** (2026-12-26):
+  - Plan D26 records how the node joins its parts, starts, recovers and catches up.
+  - `hux-node` gains the consensus store (the last decision, own proposals, evidence; a decision
+    is written before the ledger applies it), the engine (the core, ledger, signer, mempool and
+    message pipeline joined without I/O, on a clock it is given) and the driver over the network.
+  - Block 1 carries a genesis certificate: each validator signs a `Commit` for genesis at height
+    0, and a quorum of those certifies it, so every block follows one rule.
+  - One validator alone, and four over real QUIC, produce and finalize blocks with transactions;
+    four finalize 100 heights; a restarted node resumes at its tip and rejoins. A 64-height chain
+    over real ledgers is pinned by its block ids and state roots (D20).
+- **S8, the live gate tests** (2026-12-26):
+  - Plan D27 records how D16's live tests are built; G6-T1 to G6-T4 run against real
+    validators on localhost QUIC (`hux-node/tests/gate.rs`). G6-T1's adversary holds one
+    validator's vote keys with no signer, behind two network identities confined to two halves
+    of the honest nodes; G6-T2 partitions 2 | 2 and heals; G6-T3 crashes a leader after it signs
+    its proposal and restarts it from its files; G6-T4 injects five kinds of forged vote.
+  - Three faults the live tests found, each fixed with its own plan row and test:
+    - **D28** (`hux-network`): a validator restarted while its peers still held its dead QUIC
+      connection was never told their GossipSub subscriptions, so nothing it published reached
+      them. A late second connection now replaces the first, and a surviving younger connection
+      is closed when the oldest goes.
+    - **D29** (`hux-node`): a catch-up that brought nothing (a Byzantine or unreachable peer) was
+      never retried. While `f + 1` validators are ahead it is now retried every interval, with
+      each candidate peer in turn.
+    - **D30** (`hux-consensus`, chosen by the owner): a voter's first conflicting vote is now
+      counted for the block it names, and a leader's second proposal kept for the decision, so a
+      two-faced validator cannot leave honest nodes unable to see a quorum another honest node
+      decided with. Safe by quorum intersection; at most two messages per voter and slot.
+  - The validator's status counts refusals by kind and names its last proposal; `Validator`
+    gains `abort` (a crash in-process) and `peer_state`.
+- **S9, what post-quantum signatures cost** (2026-12-26):
+  - Plan D31 (the three choices taken by the owner, as recommended) records how G6-T5 is
+    measured and checked.
+  - `hux-node`: `metrics` — a `Meter` with per-height cost records (the last 1,024 heights)
+    and an OpenMetrics text renderer of our own, with no new dependency. Bytes come as all bytes
+    with ML-DSA signatures and public keys as two series beside them, raw bytes only:
+    - per committed block: witnesses, the parent certificate, and owner keys in outputs;
+    - per height, consensus gossip received and published apart: the envelope's signature and
+      key, and the signatures inside the message.
+  - Verification is timed where it is spent, with a count beside each site: `envelope`,
+    `vote`, `certificate` and `witness`. Each height's wall time is reported against it.
+    `Validator::metrics` gives the text and the records.
+  - `hux-network`: a delivered gossip message carries the time its envelope's signature check
+    took (`NodeEvent::Gossip::verified_in`).
+  - `hux-state`: `Validation` reports the witness verifications of a block check and their CPU
+    time, and `Ledger::apply_block_on` reports those of an apply, which checks the block again.
+  - **G6-T5** (`hux-node/tests/gate.rs`): four validators with transactions and an observing
+    peer.
+    - Each validator's per-height block figures sum to a recount over the blocks in its own
+      ledger.
+    - Its published traffic equals what the observer recounts, with its own decoding, of the
+      messages that validator authored.
+    - The gate prints each validator's table and OpenMetrics text.
+  - Deterministic tests beside it recount every decided block and every check of it (including
+    recovery and catch-up), and every signature in each kind of consensus message; a validator
+    alone, whose every publish is refused, counts nothing as published.
+- **S10, the gate suite, the soak and the core's fuzz target** (2026-12-26):
+  - Plan D32 (both choices taken by the owner, as recommended) records what the soak rotates
+    through and what fuzzes the core.
+  - **`scripts/g6-gate.sh`** runs every G6 gate on its own: each gate's simulated half and its
+    live half (the live halves repeated), the two D20 replay pins, and the soak. The number of
+    tests each row runs is held to the source in both directions, so a renamed or a new gate test
+    fails the script rather than going unrun. CI runs it on the three architectures, with a
+    5-minute soak.
+  - **The soak** (`hux-node/tests/soak.rs`, D18): three honest validators on disk and one
+    adversary that changes strategy every minute: two-faced, silent, stale replayer, `nil`
+    voter. Each minute one honest validator is cut off and healed, and another crashes and
+    restarts from its files; short key epochs make every validator rotate its vote key many
+    times.
+    - Checked: agreement on every tip and every stopped ledger; the chain moving after each
+      restart; evidence only against the adversary; no transaction twice.
+    - Each minute, the adversary must have played its strategy, and only it, at least once per
+      four heights. The first runs showed why: an adversary that had lost touch with the honest
+      nodes left every other check green.
+  - **The `consensus_sim` fuzz target**: the simulator's random choices (delays, drops,
+    duplicates, verdict timing, the Byzantine node's moves) come from the fuzzer's bytes, and
+    the input also picks the strategy and the network. The simulator's invariants are the
+    oracle. Ten seeds, one per strategy and one honest, each deciding both heights; the canary
+    proves it. `hux-consensus`'s simulator gains `Config::choices`.
+  - The fuzz job now fuzzes 19 targets: 15 decoders and 4 oracles.
+  - Found by the soak, fixed with its own plan row and test:
+    - **D33** (`hux-network`, `hux-node`): a stopped or crashed validator's network node kept
+      running while any task the validator had spawned still held a handle to it (a block fetch
+      waits up to 30 s). Restarted on its key meanwhile, the validator shared its identity with
+      that old node, and its peers sent part of its traffic there: a stalled chain with every
+      connection up. `NodeHandle::shutdown` now stops a node whatever handles remain, and
+      returns once its swarm is gone. `Validator::abort` and `Validator::stop` await it.
+- **S11, the specs as built, and what the 1-hour soak found** (2026-12-27):
+  - **The consensus spec, 04, is rewritten from the code** (🟢): identity, keys and epochs, the
+    messages, the verification pipeline, the core, timing, the signer, the node, the slashing
+    table corrected, parameters, and what v1 does not build. Specs 01, 02, 05 and 06 and the
+    completion docs say what G6 built. Spec 06 ticks nothing until G6 closes in CI; it will
+    then tick two boxes and leave two half-met.
+  - Not done: Malachite's Quint specification and the Tendermint TLA+ specification have not
+    been read against the core. Spec 04 says so.
+  - **D34** (`hux-node`): invalid proposals are recorded locally, as ADR-0026 promised. Each
+    validator keeps the leader's signed `PrePrepare`, the block's header and the reason, once
+    per `(height, round)`, in a new consensus-store table. They are exported by
+    `Validator::invalid_proposals` and never gossiped. The header is kept, not the body: a
+    16 MiB body would let a Byzantine leader fill every honest disk (the owner accepted this).
+  - Found by the 1-hour soak, each fixed with its own test:
+    - **D35** (`hux-network`): a validator that crashed while holding two connections to a peer,
+      as a simultaneous dial leaves it, was refused by that peer's per-peer limit until both dead
+      connections timed out; D28's replacement never ran, because a refused connection is never
+      established. A refusal at a peer held full by connections older than 5 s now starts over
+      with that peer.
+    - **D36** (`hux-node`, `hux-network`): a catch-up waited 30 s on each request, and a silent
+      Byzantine relay held a validator that was behind for that long, voting on nothing. Each
+      request now waits at most `Timeouts::catch_up_request` (10 s on the devnet), and a
+      timeout penalises no one.
+    - The soak's adversary stopped attacking while its sync peer was down: its sync blocked its
+      event loop. The sync now runs beside it.
+  - `NodeHandle::peer_report` and `Validator::peer_report`: a peer's connection ages and
+    GossipSub's view of it (score, subscriptions, mesh). The soak's stall report prints them.
+  - The 1-hour soak then passed: 60 cycles, 5,457 heights over 38 epochs, 10,006 pieces of
+    evidence, all naming the adversary.
+
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
 owner 2026-12-18.

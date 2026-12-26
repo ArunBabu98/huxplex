@@ -37,8 +37,14 @@
 //! D8 like a transaction output. The genesis block has height 0, an all-zero `parent`, an empty
 //! body (so `tx_root` = 0³²), no QC, and the `state_root` of the allocated state. Its `BlockId`
 //! names the chain. A node reaches the same genesis from the same [`GenesisConfig`].
+//!
+//! A consensus chain also commits its **chain spec** at genesis (G6 · S1, ADR-0026 first
+//! amendment): [`GenesisConfig::chain_spec`] adds the chain-spec marker
+//! ([`crate::logic::chain_spec_marker`]) to the allocated state, so a node with another
+//! validator set reaches another genesis. Without one, nothing is added, and every genesis
+//! made before G6 is unchanged.
 
-use hux_crypto::suite::AlgoSuite;
+use hux_crypto::suite::{AlgoSuite, SigRole};
 use hux_types::consensus::{
     Block, BlockHeader, BlockId, CausalStamp, Hash32, QuorumCertificate, Resource, ShardId,
     Transaction, ValidatorId,
@@ -46,6 +52,7 @@ use hux_types::consensus::{
 
 use crate::{
     error::StoreError,
+    logic::chain_spec_marker,
     parallel::{self, TxMemo, Validation},
     params::{LedgerParams, WeightTotals},
     snapshot::Snapshot,
@@ -113,6 +120,9 @@ pub struct GenesisConfig {
     pub causal_stamp: CausalStamp,
     /// Advisory, as every header timestamp.
     pub timestamp: u64,
+    /// The chain spec's id (`hux_types::consensus::ChainSpec::id`), committed through the
+    /// chain-spec marker; `None` commits none (G6 · S1).
+    pub chain_spec: Option<Hash32>,
 }
 
 /// What a proposer chooses for a new block, beyond its transactions.
@@ -213,6 +223,12 @@ impl<S: StateStore> Ledger<S> {
                 StfError::Invalid(error) => BlockError::Invalid(InvalidBlock::Allocation(error)),
                 StfError::Store(error) => BlockError::Store(error),
             })?;
+        if let Some(spec_id) = config.chain_spec {
+            // A resource's descriptor is a Transaction-role one; the header's version is the
+            // chain's, so the marker's is the same.
+            let suite = AlgoSuite::new(SigRole::Transaction, config.suite.version);
+            pending.mark_chain_spec(chain_spec_marker(suite, spec_id))?;
+        }
         let block = Block {
             header: BlockHeader {
                 suite: config.suite,
@@ -256,7 +272,10 @@ impl<S: StateStore> Ledger<S> {
         block: &Block,
         workers: usize,
     ) -> (Result<StateChanges, BlockError>, Validation) {
-        let mut validation = Validation { workers, inline: 0 };
+        let mut validation = Validation {
+            workers,
+            ..Validation::default()
+        };
         let result = self.check_block_with(block, Some(workers), &mut validation);
         (result, validation)
     }
@@ -296,9 +315,19 @@ impl<S: StateStore> Ledger<S> {
 
     /// Checks `block` and, if valid, commits it as the new tip, atomically.
     pub fn apply_block(&mut self, block: &Block) -> Result<(), BlockError> {
-        let changes = self.check_block(block)?;
-        self.store.commit(changes)?;
-        Ok(())
+        self.apply_block_on(block, self.workers()).0
+    }
+
+    /// [`Self::apply_block`] on exactly `workers` threads, with how the check went: how a node
+    /// measures the signature work of applying a block (G6 · S9, plan D31).
+    pub fn apply_block_on(
+        &mut self,
+        block: &Block,
+        workers: usize,
+    ) -> (Result<(), BlockError>, Validation) {
+        let (checked, validation) = self.check_block_on(block, workers);
+        let result = checked.and_then(|changes| Ok(self.store.commit(changes)?));
+        (result, validation)
     }
 
     /// The block a proposer would build on the tip from `txs`, with `tx_root` and `state_root`
@@ -373,7 +402,17 @@ impl<S: StateStore> Ledger<S> {
             };
             let result = pending.apply_with(&self.params, tx, Some(memo));
             validation.inline += memo.inline();
-            result.map_err(|error| in_block(index, error))?;
+            validation.signatures += memo.verified();
+            validation.verify_time += memo.verify_time();
+            if let Err(error) = result {
+                // Compute verified the later transactions too: that work was done, so it is
+                // reported, though Apply never reached them.
+                for later in memos.iter().skip(index + 1) {
+                    validation.signatures += later.verified();
+                    validation.verify_time += later.verify_time();
+                }
+                return Err(in_block(index, error));
+            }
         }
         Ok(())
     }

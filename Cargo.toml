@@ -3,14 +3,18 @@ resolver = "3"
 members = [
     "crates/hux-crypto",
     "crates/hux-types",
+    "crates/hux-consensus",
+    "crates/hux-signer",
     "crates/hux-vm",
     "crates/hux-state",
     "crates/hux-network",
+    "crates/hux-node",
 ]
 
 # Crates depend downward only — see docs/10-development/repository-structure.md.
-# Current layering: {hux-network, hux-state → hux-vm} → hux-types → hux-crypto. A cycle is a build
-# failure.
+# Current layering: hux-node → {hux-network, hux-state → hux-vm} → hux-types → hux-crypto, with
+# hux-consensus and hux-signer (G6) each on hux-types alone, never on each other. A cycle is a
+# build failure.
 
 [workspace.package]
 version = "0.1.0"
@@ -71,8 +75,12 @@ redb = "~2.6.4"
 # Internal
 hux-crypto = { path = "crates/hux-crypto" }
 hux-types = { path = "crates/hux-types" }
+hux-consensus = { path = "crates/hux-consensus" }
+hux-signer = { path = "crates/hux-signer" }
 hux-vm = { path = "crates/hux-vm" }
 hux-state = { path = "crates/hux-state" }
+hux-network = { path = "crates/hux-network" }
+hux-node = { path = "crates/hux-node" }
 
 # SLH-DSA-128s signing is a few hundred hash-tree evaluations per signature; unoptimised it turns
 # the conformance suite from seconds into minutes. Optimising only the hash-based signature crates
@@ -85,4 +93,14 @@ opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3
 [profile.dev.package.keccak]
+opt-level = 3
+# ML-DSA-44 (libcrux) signs every consensus vote. Unoptimised it costs ~9 ms to sign and ~2 ms to
+# verify, which makes G6's simulator (thousands of seeds, hundreds of votes each; plan S4, D23)
+# take tens of minutes. The same dev/test-only optimisation as the hash-based schemes; release
+# unaffected.
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+[profile.dev.package.libcrux-intrinsics]
 opt-level = 3

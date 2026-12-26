@@ -106,6 +106,67 @@ commit, `b19e3ee`, with V1 frozen, is green on the same matrix: run
 already allowed program logic to be stubbed, and G4 builds it instead. The parallel speedup that
 exit criterion 3 needs is now measured; exporting it is G7's. What remains is G6 and G7.
 
+## G6 — done locally 2026-12-26, closing in CI
+
+**G6 (Q-BFT consensus) is built and green locally**; it closes when CI's three-architecture
+matrix runs the G6 gate suite green (standing rule #1). Tasks S1–S11 are done; S0, the spike, was
+not run, by the owner's choice. Tasks, decisions D1–D36 and evidence: the
+[G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md). Foundations:
+[ADR-0026](../adr/0026-g6-consensus-foundations.md), which amends ADR-0004 and ADR-0014.
+
+- **What exists.**
+  - `crates/hux-consensus`: Tendermint's Algorithm 1 as a pure state machine of our own over the
+    frozen G2b phases (`PrePrepare` = proposal, `Prepare` = prevote, `Commit` = precommit), with
+    no fast path; the validator set built from a chain spec; the message pipeline that refuses
+    each fault by name; certificate and evidence verification; the catch-up batch check; and a
+    deterministic simulator.
+  - `crates/hux-signer`: a signer that writes ahead before it signs and refuses a second vote at
+    any slot, across a crash.
+  - `crates/hux-node`: the engine, the network driver, the consensus store, the mempool and the
+    metrics.
+  - `crates/hux-types`: registrations, the chain spec, gossip, evidence and the block protocol,
+    each pinned by a golden vector.
+  - `crates/hux-network`: the consensus topic, the block protocol, connection replacement for a
+    restarted peer (D28) and an explicit node shutdown (D33).
+  - Specified as built in [04 — Consensus](../15-specifications/04-consensus-spec.md), with
+    entries in [01](../15-specifications/01-data-model-and-encoding.md),
+    [02](../15-specifications/02-cryptography-spec.md) and
+    [05](../15-specifications/05-network-wire-protocol.md).
+- **What it proved, locally.**
+  - G6-T1: no fork with a two-faced validator, in the simulator (`n` = 4 and 7, nine
+    strategies, seeded runs) and live on QUIC, with evidence naming it and only it.
+  - G6-T2: a 2 | 2 partition halts without forking and resumes on heal.
+  - G6-T3: the signer under SIGKILL, and a live leader restarted with a different mempool,
+    never sign twice.
+  - G6-T4: every replayed or relabelled vote refused by name and counted.
+  - G6-T5: the PQ signature overhead metered per height and checked against an independent
+    count. Signatures were 77 % of consensus traffic and 96 % of an empty block, on one
+    4-validator run.
+  - The live gate tests each ran 15 times in a row.
+  - The soak: an adversary rotating four strategies through partitions and crash-restarts. The
+    1-hour run passed on 2026-12-27 (60 cycles, 5,457 heights over 38 key epochs, 10,006
+    pieces of evidence, all naming the adversary), after four failures, each a fault now fixed:
+    D35, D36, and two in the test's own adversary and diagnosis.
+  - A fuzz target drives the simulator. Mutation runs, one at a time, are recorded per task.
+- **What is not done.**
+  - **CI** on the matrix, which is the close.
+  - **The Quint and TLA+ specifications** have not been read against the core, which the plan's
+    risk table intended ([04 §7](../15-specifications/04-consensus-spec.md)).
+  - **No stake moves.** Evidence is recorded, and invalid proposals are recorded locally (D34).
+  - **The soak at 30-second cycles** once ran out of time while a restarted node rejoined
+    (12 s, with an adversary that casts no votes). CI and D18 use 60-second cycles.
+  - **Not built in v1:** amnesia evidence, a dynamic validator set, signature aggregation, and
+    leader election beyond round-robin (LB-VRF's and PQ-SSLE's 33 conformance tests stay
+    ignored as `GATE: G6+`, deferred out of v1).
+  - Serving the metrics is G7's.
+  - Two open items G6 was to settle are still open
+    ([01 — open items](01-outstanding-work.md#open-items) 1 and 3).
+
+**Against the v1 Definition of Done:** 11 of 21 boxes until G6 closes, then 13: the three-phase
+commit and the round-robin leader. The signer guard and slashing, and validator key custody, are
+half-met and stay unticked ([06 §2](../15-specifications/06-v1-scope.md)). What remains after G6
+is G7, and the economy and operability boxes.
+
 ## What was proven, and how
 
 **In CI, 2026-10-08** — run [37746269760](https://github.com/ArunBabu98/huxplex/actions/runs/37746269760), `7433a79`: `uname -m` = `x86_64`, `aarch64`, `arm64`;
@@ -165,7 +226,7 @@ Implementation contradicted the plan in five places, each recorded where it live
 
 **The wider v1** — the devnet of [`15-specifications/06-v1-scope.md`](../15-specifications/06-v1-scope.md)
 — remains well beyond Layer 0. G2b is closed (2026-12-15); G3 is closed (2026-12-16); G4 is
-closed (2026-12-18); G6 and G7 have no code. Layer 0 is the
+closed (2026-12-18); G6 is built and closing in CI (2026-12-26); G7 has no code. Layer 0 is the
 *floor* of v1.
 
 ## Contents

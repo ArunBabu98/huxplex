@@ -7,6 +7,9 @@
 //! | **G5-T3** | a flood of malformed, forged and replayed messages is not amplified; the offender is banned |
 //! | **G5-T4** | under 20% packet loss and a healed partition, every honest node converges |
 //! | **G5-T5** | the live DHT refuses forged, re-keyed and cross-network records |
+//! | **D28** | a peer that crashed and restarted on its key is heard again, while its dead connection lingers and once it times out |
+//! | **D35** | a peer that crashed while holding two connections, the per-peer limit, is heard again at once: the refusal of its new connection replaces the dead ones |
+//! | **D33** | `shutdown` stops a node though a clone of its handle lives on: its peers see it go, its events end, its clones are refused |
 //!
 //! The attacker in G5-T3 and G5-T5 is a real libp2p peer with a valid Huxplex transport identity
 //! — the strongest adversary that can reach a node at all — built here from the public transport
@@ -31,7 +34,7 @@ use hux_crypto::{
 };
 use hux_network::{
     message::{DhtEntry, GossipMessage},
-    node::{Node, NodeConfig, NodeEvent, NodeHandle},
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle},
     peer::PeerId,
     peers::Offence,
     topic::GossipTopic,
@@ -147,13 +150,25 @@ fn collect(events: Vec<Receiver<NodeEvent>>) -> Vec<Arc<Mutex<Vec<NodeEvent>>>> 
         .collect()
 }
 
+/// The payloads delivered, each checked to come with the time its envelope's signature check
+/// took (G6 · S9, D31): an ML-DSA verification is never free.
 fn payloads(events: &Mutex<Vec<NodeEvent>>) -> HashSet<Vec<u8>> {
     events
         .lock()
         .unwrap()
         .iter()
         .filter_map(|e| match e {
-            NodeEvent::Gossip { message, .. } => Some(message.payload.clone()),
+            NodeEvent::Gossip {
+                message,
+                verified_in,
+                ..
+            } => {
+                assert!(
+                    *verified_in > Duration::ZERO,
+                    "a delivered envelope reports no verification time"
+                );
+                Some(message.payload.clone())
+            }
             _ => None,
         })
         .collect()
@@ -937,4 +952,316 @@ async fn removing_the_listener_keeps_outbound_connections() {
         !late.0.connected_peers().await.unwrap().contains(&me),
         "a removed listener still accepted a connection"
     );
+}
+
+// ─── Reconnection after a crash (G6 · S8, plan D28) ──────────────────────────────────────────
+
+/// Drops everything sent from the ports in it: a crashed process sends nothing, not even a close.
+#[derive(Debug, Default)]
+struct Silenced(Mutex<HashSet<u16>>);
+
+impl DatagramFilter for Silenced {
+    fn deliver(&self, from: SocketAddr, _: SocketAddr, _: &[u8]) -> bool {
+        !self.0.lock().unwrap().contains(&from.port())
+    }
+}
+
+/// Starts node 1 dialling `a`, crashes it `crash_after` its connection to `a` is up, and
+/// restarts it on the same key and a new port, while `a` still holds the dead connection.
+async fn crash_and_restart(
+    a: &NodeHandle,
+    silenced: &Arc<Silenced>,
+    crash_after: Duration,
+) -> (NodeHandle, Arc<Mutex<Vec<NodeEvent>>>) {
+    let boot = [(a.peer_id(), a.listen_addr())];
+    let (b, events) = start(1, &boot, Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let _drained = collect(vec![events]);
+    let me = b.peer_id();
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await
+    );
+    tokio::time::sleep(crash_after).await;
+    silenced.0.lock().unwrap().insert(b.listen_addr().port());
+    drop(b);
+    let (b, events) = start(1, &boot, Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    (b, collect(vec![events]).remove(0))
+}
+
+/// Whether, within `within`, gossip from `b` reaches `a` and gossip from `a` reaches `b`. Each
+/// attempt publishes fresh payloads: a publish with no subscribed peer is refused, not queued.
+async fn gossips_both_ways(
+    (a, a_seen): (&NodeHandle, &Arc<Mutex<Vec<NodeEvent>>>),
+    (b, b_seen): (&NodeHandle, &Arc<Mutex<Vec<NodeEvent>>>),
+    within: Duration,
+) -> bool {
+    let attempt = AtomicU32::new(0);
+    eventually(within, || async {
+        let n = attempt.fetch_add(1, Ordering::Relaxed);
+        let _ = b
+            .publish(gossip(
+                1,
+                GossipTopic::intents(),
+                format!("from b {n}").as_bytes(),
+            ))
+            .await;
+        let _ = a
+            .publish(gossip(
+                0,
+                GossipTopic::intents(),
+                format!("from a {n}").as_bytes(),
+            ))
+            .await;
+        let heard = |seen: &Mutex<Vec<NodeEvent>>, prefix: &[u8]| {
+            payloads(seen).iter().any(|p| p.starts_with(prefix))
+        };
+        heard(a_seen, b"from b") && heard(b_seen, b"from a")
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d28_a_peer_restarted_while_its_old_connection_lingers_is_heard_again_at_once() {
+    let silenced = Arc::new(Silenced::default());
+    let (a, events) = start(0, &[], Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let a_seen = collect(vec![events]).remove(0);
+    // Older than `REPLACE_AFTER` when it dies: the restarted peer's connection replaces it.
+    let crash_after = hux_network::node::REPLACE_AFTER + Duration::from_secs(1);
+    let (b, b_seen) = crash_and_restart(&a, &silenced, crash_after).await;
+    // Well inside the 30 s QUIC idle timeout, so the dead connection is still open on `a`: only
+    // starting over makes the restarted peer learn `a`'s subscriptions.
+    assert!(
+        gossips_both_ways((&a, &a_seen), (&b, &b_seen), Duration::from_secs(10)).await,
+        "the restarted peer is not heard, or does not hear"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d28_a_peer_restarted_at_once_is_heard_again_when_its_old_connection_times_out() {
+    let silenced = Arc::new(Silenced::default());
+    let (a, events) = start(0, &[], Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let a_seen = collect(vec![events]).remove(0);
+    // Restarted at once: the dead connection is too young to count as stale, so the new one
+    // joins it as a second, until the idle timeout closes the dead one.
+    let (b, b_seen) = crash_and_restart(&a, &silenced, Duration::ZERO).await;
+    assert!(
+        gossips_both_ways((&a, &a_seen), (&b, &b_seen), Duration::from_secs(60)).await,
+        "the restarted peer is never heard, or never hears"
+    );
+}
+
+/// Node 0 and node 1, connected twice, as a simultaneous dial leaves two peers: each dials the
+/// other at once. Whether both dials complete is a race, so it is retried with fresh nodes
+/// until node 0 holds two connections to node 1 (on this machine, nearly always the first try).
+async fn doubly_connected(
+    silenced: &Arc<Silenced>,
+) -> (NodeHandle, Arc<Mutex<Vec<NodeEvent>>>, NodeHandle) {
+    let filter = || Some(silenced.clone() as Arc<dyn DatagramFilter>);
+    for _ in 0..20 {
+        let (a, a_events) = start(0, &[], filter()).await;
+        let (b, b_events) = start(1, &[], filter()).await;
+        let _drained = collect(vec![b_events]);
+        a.dial(b.peer_id(), b.listen_addr()).unwrap();
+        b.dial(a.peer_id(), a.listen_addr()).unwrap();
+        let twice = eventually(Duration::from_secs(5), || async {
+            a.connections(b.peer_id()).await.unwrap() == 2
+        })
+        .await;
+        if twice {
+            return (a, collect(vec![a_events]).remove(0), b);
+        }
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+    panic!("twenty simultaneous dials never left two connections");
+}
+
+/// A node's events, as `collect` gathers them.
+type Seen = Arc<Mutex<Vec<NodeEvent>>>;
+
+/// Whether, within `within`, a gossip from `b` tagged `tag` reaches every one of `others`, and a
+/// gossip from each of `others` tagged `tag` reaches `b`. Tags keep one restart's traffic apart
+/// from the last's, since the event logs of `others` outlive each restart of `b`.
+async fn heard_each_way(
+    others: &[(u8, &NodeHandle, &Seen)],
+    (b, b_seen): (&NodeHandle, &Seen),
+    tag: &str,
+    within: Duration,
+) -> bool {
+    let attempt = AtomicU32::new(0);
+    eventually(within, || async {
+        let n = attempt.fetch_add(1, Ordering::Relaxed);
+        let _ = b
+            .publish(gossip(
+                1,
+                GossipTopic::intents(),
+                format!("{tag} b {n}").as_bytes(),
+            ))
+            .await;
+        for &(i, other, _) in others {
+            let _ = other
+                .publish(gossip(
+                    i,
+                    GossipTopic::intents(),
+                    format!("{tag} {i} {n}").as_bytes(),
+                ))
+                .await;
+        }
+        let heard = |seen: &Mutex<Vec<NodeEvent>>, prefix: String| {
+            payloads(seen)
+                .iter()
+                .any(|p| p.starts_with(prefix.as_bytes()))
+        };
+        others.iter().all(|&(i, _, seen)| {
+            heard(seen, format!("{tag} b ")) && heard(b_seen, format!("{tag} {i} "))
+        })
+    })
+    .await
+}
+
+/// D28 under repetition, as the G6 soak restarts a validator (S11): one peer of three, its
+/// connections older than `REPLACE_AFTER`, is muted, stopped, left down for `HUX_DOWN_SECONDS`
+/// (default 6, the soak's at 60-second cycles), and restarted on its key and a new port, while
+/// the other two still hold its dead connections; `HUX_RESTARTS` times (default 20). Each time it
+/// must be heard by both, and hear both, within 20 s. Prints how long each rejoin took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a stress run of D28, minutes long; run by hand with --ignored"]
+async fn d28_a_peer_restarted_again_and_again_is_heard_again_each_time() {
+    let var = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (restarts, down) = (
+        var("HUX_RESTARTS", 20),
+        Duration::from_secs(var("HUX_DOWN_SECONDS", 6)),
+    );
+    let silenced = Arc::new(Silenced::default());
+    let filter = || Some(silenced.clone() as Arc<dyn DatagramFilter>);
+    let (a, a_events) = start(0, &[], filter()).await;
+    let (c, c_events) = start(2, &[(a.peer_id(), a.listen_addr())], filter()).await;
+    let seen = collect(vec![a_events, c_events]);
+    let others = [(0, &a, &seen[0]), (2, &c, &seen[1])];
+    let boot = [
+        (a.peer_id(), a.listen_addr()),
+        (c.peer_id(), c.listen_addr()),
+    ];
+    let (mut b, b_events) = start(1, &boot, filter()).await;
+    let mut b_seen = collect(vec![b_events]).remove(0);
+    let mut took = Vec::new();
+    for k in 0..=restarts {
+        let begin = std::time::Instant::now();
+        let heard = heard_each_way(
+            &others,
+            (&b, &b_seen),
+            &format!("r{k}"),
+            Duration::from_secs(20),
+        )
+        .await;
+        took.push(begin.elapsed());
+        assert!(
+            heard,
+            "start {k}: not heard both ways within 20 s; rejoins took {took:?}"
+        );
+        if k == restarts {
+            break;
+        }
+        tokio::time::sleep(hux_network::node::REPLACE_AFTER + Duration::from_secs(1)).await;
+        let old = b.listen_addr().port();
+        silenced.0.lock().unwrap().insert(old);
+        b.shutdown().await;
+        drop(b);
+        tokio::time::sleep(down).await;
+        // The process is gone and the system may give its port to the next node to bind.
+        silenced.0.lock().unwrap().remove(&old);
+        let (next, events) = start(1, &boot, filter()).await;
+        b = next;
+        b_seen = collect(vec![events]).remove(0);
+    }
+    eprintln!("D28 stress: {restarts} restarts, rejoins took {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d35_a_peer_that_crashed_holding_two_connections_is_heard_again_at_once() {
+    let silenced = Arc::new(Silenced::default());
+    let (a, a_seen, b) = doubly_connected(&silenced).await;
+    // Both connections older than `REPLACE_AFTER` when it dies, as a validator's are.
+    tokio::time::sleep(hux_network::node::REPLACE_AFTER + Duration::from_secs(1)).await;
+    let (old, me) = (b.listen_addr().port(), b.peer_id());
+    silenced.0.lock().unwrap().insert(old);
+    b.shutdown().await;
+    drop(b);
+    // Node 0 still holds both dead connections: the per-peer limit is full.
+    assert_eq!(a.connections(me).await.unwrap(), 2);
+    let boot = [(a.peer_id(), a.listen_addr())];
+    let (b, events) = start(1, &boot, Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let b_seen = collect(vec![events]).remove(0);
+    // Well inside the 30 s idle timeout that would otherwise free the limit.
+    assert!(
+        heard_each_way(
+            &[(0, &a, &a_seen)],
+            (&b, &b_seen),
+            "d35",
+            Duration::from_secs(10)
+        )
+        .await,
+        "the restarted peer is refused while two dead connections fill the limit"
+    );
+    // What the diagnosis shows of a peer heard again: one live connection, its subscriptions
+    // known, in the mesh of the topic it gossips on.
+    let report = a.peer_report(me).await.unwrap();
+    assert_eq!(report.connection_ages.len(), 1, "{report:?}");
+    let intents = GossipTopic::intents().as_str().to_owned();
+    assert!(report.subscribed.contains(&intents), "{report:?}");
+    assert!(report.gossip_score.is_some(), "{report:?}");
+}
+
+// ─── Stopping a node whose handles live on (G6 · S10, plan D33) ──────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d33_shutdown_stops_a_node_though_a_clone_of_its_handle_lives_on() {
+    let (a, a_events) = start(0, &[], None).await;
+    let _a_seen = collect(vec![a_events]);
+    let (b, mut b_events) = start(1, &[(a.peer_id(), a.listen_addr())], None).await;
+    let me = b.peer_id();
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await
+    );
+    // What a spawned task would hold: before D33, this clone alone kept `b`'s swarm running.
+    let clone = b.clone();
+    tokio::time::timeout(Duration::from_secs(5), b.shutdown())
+        .await
+        .expect("shutdown returns once the swarm is dropped");
+    drop(b);
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            !a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await,
+        "the stopped node is still connected"
+    );
+    assert!(
+        matches!(clone.connected_peers().await, Err(NodeError::Stopped)),
+        "a clone of a stopped node's handle is still served"
+    );
+    assert!(
+        clone.dial(a.peer_id(), a.listen_addr()).is_err(),
+        "a stopped node still takes commands"
+    );
+    // The event stream ends: what it held is drained, then `None`.
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while b_events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stopped node's events did not end");
+    // Idempotent: on a stopped node it returns at once.
+    tokio::time::timeout(Duration::from_secs(1), clone.shutdown())
+        .await
+        .expect("shutdown on a stopped node returns");
 }

@@ -44,17 +44,26 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    **Decided 2026-10-08: bind a `Transaction` key.** Spec §5 stands; the binding arrives with the
    validator-registration record (G6). Until then records stay on the `Transport` key, and this
    item stays open as the reminder that they must move. **Owner: protocol.**
+   **At G6 (2026-12-26): still open.** The registration G6 built binds the identity key, the
+   `Transport` `PeerId` and the vote keys, but no `Transaction` key, so DHT records still sign
+   with the `Transport` key. Binding one is a new registration field, which changes the
+   registration's layout and golden vector; it belongs with the devnet's discovery work (G7).
 2. **(found 2026-10-07) The first-flight margin is ≈ 150 B.** Measured on the wire by G5-T6 with
    Initial padding at 1,372 B and 4-byte connection IDs. The structural alternative is TLS **raw
    public keys** (RFC 7250): the identity *is* the key, so the X.509 wrapper and its self-signature
    (≈ 2.5 KB of the flight) carry nothing the `CertificateVerify` does not. That would be an
    ADR-0019 change. **Decided 2026-10-08: deferred, revisit at G6** — the margin holds (147–161 B
    over 15 runs) and G5-T6 guards it; G6 is where something may next want to grow the first
-   flight. **Owner: networking.**
+   flight. **Owner: networking.** **Revisited at G6 (2026-12-26):** G6 adds no bytes to the
+   TLS first flight (its traffic is GossipSub and request-response over established connections),
+   so the margin is unchanged and the item stays deferred.
 3. **SLH-DSA keys have no HD derivation path.** BIP32 yields 32 bytes; SLH-DSA-128s needs a 48-byte
    seed. `Keypair::generate` refuses rather than inventing a derivation;
    `Keypair::generate_from_seed` takes the 48 bytes. The `Identity` key's derivation needs
-   specifying before validator registration exists. **Owner: crypto.**
+   specifying before validator registration exists. **Owner: crypto.** **At G6 (2026-12-26):
+   still open, and now due.** G6 built registration, signed by the `Identity` key, but no HD path
+   for it: tests make identity keys from fixed 48-byte seeds. No operator makes a registration
+   before G7's tooling does, so the derivation must be specified by then.
 4. ~~**`multibase` is pinned at 0.9.2** in `Cargo.lock` because `base45` 3.2 needs rustc 1.88
    without declaring it. A `cargo update` without `--precise` will break the 1.85 build; the pin
    lifts when the toolchain moves. **Owner: build.**~~ **Closed 2026-12-15:** the toolchain moved
@@ -493,13 +502,14 @@ Not Layer-0 work, and not to be started early. Listed so the distance is visible
 | **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | **G2a closed** 2026-10-08. **G2b closed** 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559)): [plan](../18-implementation-plan/05-g2b-consensus-encoding.md) |
 | **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | **G3 closed** 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)): S1–S10 (output disclosure, domains, sparse Merkle set, `tx_root`, the STF, blocks and genesis, redb, pruning and snapshots, the gate suite, the specs); all five gate tests green on the three-architecture matrix; replay to a pinned root; D5–D13 accepted — PR [#30](https://github.com/ArunBabu98/huxplex/pull/30), [plan](../18-implementation-plan/06-g3-hrm-state.md#g3-exit) |
 | **G4** | Deterministic gas-metered execution, and parallel validation (G4a and G4-T4/T5 brought back in by [ADR-0025](../adr/0025-g4-huxvm-foundations.md) §1) | **G4 closed** 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR [#31](https://github.com/ArunBabu98/huxplex/pull/31)): S0–S11, S9a and S10a ([plan](../18-implementation-plan/07-g4-huxvm-execution.md#g4-exit)); an RV64IM interpreter of our own, programs as resources, parallel validation; G4-T1…T5 green on three architectures; the gas schedule V1 frozen ([spec](../15-specifications/08-huxvm.md)) |
-| **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | no code |
+| **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | **G6 built, closing in CI** (done locally 2026-12-26, PR [#34](https://github.com/ArunBabu98/huxplex/pull/34)): S1–S11 ([plan](../18-implementation-plan/08-g6-qbft-consensus.md)); Tendermint over the frozen phases, a core of our own, the write-ahead signer, double-sign evidence, the node on QUIC; G6-T1…T5, the soak and a fuzz target green locally; the DAG mempool deferred and no stake moved ([ADR-0026](../adr/0026-g6-consensus-foundations.md)); spec [04](../15-specifications/04-consensus-spec.md) |
 | **G7 ★** | 3–5 node devnet, 24-hour soak, research report — **the v1 exit gate** | no code |
 
 The v1 Definition of Done stands at **11 of 21** boxes as of 2026-12-18 (unchanged since 2026-12-16)
 ([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2; it was 3 at the 2026-09-23 audit and
 7 on 2026-12-15). The four new boxes are the ledger's (G3). G4 adds none: it builds the program
-logic the ledger box allowed to be stubbed. The boxes still open are consensus, the devnet, the
+logic the ledger box allowed to be stubbed. G6 ticks two when it closes in CI (the three-phase
+commit and the round-robin leader), making 13, and half-meets two more, which stay unticked. The boxes still open are consensus, the devnet, the
 economy and operability, the bulk of the effort. Its exit criteria (a 24-hour soak without a
 safety fault, a published research report, a security self-review) are not approachable until G6
 exists.

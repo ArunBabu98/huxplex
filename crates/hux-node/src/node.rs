@@ -1,0 +1,499 @@
+//! The network driver — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
+//! D7, D11, D26).
+//!
+//! A [`Validator`] runs an [`Engine`] over `hux-network`'s [`Node`]: one tokio task owns the
+//! engine and carries out its effects, so the engine needs no lock and sees one event at a time.
+//!
+//! | The engine asks | The driver does |
+//! |---|---|
+//! | [`Effect::PublishConsensus`], [`Effect::PublishTransaction`] | signs a gossip envelope with the transport key, publishes it on `huxplex/consensus` or `huxplex/shard/0/mempool` |
+//! | [`Effect::Fetch`] | asks each peer in turn with `GetBlock`, in a task of its own, and hands the first body back |
+//! | [`Effect::CatchUp`] | runs S5's [`catch_up`] with the peer, applying each block through the engine, and stops processing other events meanwhile (D11: a node behind stops voting while it syncs); each request waits at most `Timeouts::catch_up_request` (D36) |
+//! | [`Effect::Penalize`] | scores the offence in the node's peer table |
+//!
+//! Gossip on the consensus topic goes to [`Engine::on_consensus`] with the envelope's author and
+//! the relaying peer; on the mempool topic to [`Engine::on_transaction`]. Block requests are
+//! answered from [`Engine::answer`]. Time is `tokio::time`'s; the engine is ticked at its own
+//! next deadline.
+//!
+//! Every gossip envelope received, with the time `hux-network` took to verify it, and every
+//! consensus envelope published, once the network has accepted it, goes to the engine's
+//! [`crate::Meter`] (S9, D31); [`Validator::metrics`] reads it.
+//!
+//! A publish that fails (no peer subscribed yet, as for a validator alone) is not an error: the
+//! engine delivers its own messages to itself and re-broadcasts them (D26).
+
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
+use hux_network::{
+    message::GossipMessage,
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport},
+    peer::PeerId,
+    peers::{Offence, PeerState},
+    sync::catch_up,
+    topic::GossipTopic,
+    transport::socket::DatagramFilter,
+};
+use hux_signer::VoteSigner;
+use hux_state::{ledger::Ledger, store::StateStore};
+use hux_types::consensus::{Block, BlockId, BlockRequest, BlockResponse, Evidence, TxId};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::Instant,
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    engine::{Effect, Engine, EngineConfig, EngineError, Now, Status},
+    mempool::Refusal,
+    metrics::{Bytes, Report, envelope_bytes},
+    store::{ConsensusStore, InvalidProposal},
+};
+
+/// How a validator joins the network, besides its engine's configuration.
+pub struct ValidatorConfig {
+    pub engine: EngineConfig,
+    /// The keygen seed of the node's `Transport`-purpose ML-DSA-44 key: its `PeerId`, which the
+    /// validator's registration names.
+    pub transport_seed: Zeroizing<[u8; 32]>,
+    pub listen: SocketAddr,
+    /// Peers to dial on start, by identity and address.
+    pub bootstrap: Vec<(PeerId, SocketAddr)>,
+    /// GossipSub's heartbeat.
+    pub heartbeat: Duration,
+    /// Fault injection for tests (partitions, S8); `None` in production.
+    pub datagram_filter: Option<Arc<dyn DatagramFilter>>,
+}
+
+impl ValidatorConfig {
+    /// A configuration with no bootstrap peers, a 1 s heartbeat and no fault injection.
+    pub fn new(
+        engine: EngineConfig,
+        transport_seed: Zeroizing<[u8; 32]>,
+        listen: SocketAddr,
+    ) -> Self {
+        ValidatorConfig {
+            engine,
+            transport_seed,
+            listen,
+            bootstrap: Vec::new(),
+            heartbeat: Duration::from_secs(1),
+            datagram_filter: None,
+        }
+    }
+}
+
+/// Why a validator stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum NodeFault {
+    #[error("the network: {0}")]
+    Network(#[from] NodeError),
+    #[error("the engine: {0}")]
+    Engine(#[from] EngineError),
+    #[error("the transport key: {0}")]
+    Key(String),
+    #[error("the validator's task ended without its parts")]
+    Lost,
+}
+
+enum Command {
+    Submit(Vec<u8>, oneshot::Sender<Result<TxId, Refusal>>),
+    Evidence(oneshot::Sender<Result<Vec<Evidence>, String>>),
+    InvalidProposals(oneshot::Sender<Result<Vec<InvalidProposal>, String>>),
+    Metrics(oneshot::Sender<Report>),
+    Stop,
+}
+
+/// What a stopped validator gives back, so a test can restart it on the same stores.
+pub struct Parts<S: StateStore, V: VoteSigner> {
+    pub ledger: Ledger<S>,
+    pub signer: V,
+    pub store: ConsensusStore,
+}
+
+/// A running validator. See the module documentation.
+pub struct Validator<S: StateStore, V: VoteSigner> {
+    peer_id: PeerId,
+    listen_addr: SocketAddr,
+    node: NodeHandle,
+    commands: mpsc::UnboundedSender<Command>,
+    status: watch::Receiver<Status>,
+    task: JoinHandle<Result<Parts<S, V>, NodeFault>>,
+}
+
+impl<S, V> Validator<S, V>
+where
+    S: StateStore + Send + 'static,
+    V: VoteSigner + Send + 'static,
+{
+    /// Opens the engine on its stores and signer (recovering, D26), starts the network node,
+    /// and runs the validator in a task of its own.
+    pub async fn start(
+        config: ValidatorConfig,
+        ledger: Ledger<S>,
+        signer: V,
+        store: ConsensusStore,
+    ) -> Result<Self, NodeFault> {
+        let ValidatorConfig {
+            engine: engine_config,
+            transport_seed,
+            listen,
+            bootstrap,
+            heartbeat,
+            datagram_filter,
+        } = config;
+        let network = engine_config.set.network();
+        let transport = |seed: &Zeroizing<[u8; 32]>| {
+            Keypair::generate(SignatureSchemeId::Dilithium2, **seed)
+                .map_err(|e| NodeFault::Key(e.to_string()))
+        };
+        let gossip_key = transport(&transport_seed)?;
+
+        let origin = Instant::now();
+        let engine = Engine::open(engine_config, ledger, signer, store, now(origin))?;
+
+        let mut node_config = NodeConfig::new(network, transport(&transport_seed)?, listen);
+        node_config.bootstrap = bootstrap;
+        node_config.topics = vec![GossipTopic::consensus(), GossipTopic::shard_mempool(0)];
+        node_config.heartbeat = heartbeat;
+        node_config.datagram_filter = datagram_filter;
+        let node = Node::start(node_config).await?;
+        let (peer_id, listen_addr) = (node.peer_id(), node.listen_addr());
+        let (handle, events) = node.split();
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(engine.status());
+        let driver_node = handle.clone();
+        let driver = Driver {
+            engine,
+            node: handle,
+            gossip_key,
+            network: network.as_str(),
+            origin,
+            status: status_tx,
+        };
+        let task = tokio::spawn(driver.run(events, command_rx));
+        Ok(Validator {
+            peer_id,
+            listen_addr,
+            node: driver_node,
+            commands,
+            status,
+            task,
+        })
+    }
+
+    /// The node's `PeerId`.
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    /// The bound address.
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    /// The engine's status, updated after every event.
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
+    /// Submits a transaction: admitted to the mempool, then published.
+    pub async fn submit(&self, bytes: Vec<u8>) -> Result<Result<TxId, Refusal>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Submit(bytes, tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await.map_err(|_| NodeFault::Lost)
+    }
+
+    /// The evidence the validator keeps.
+    pub async fn evidence(&self) -> Result<Vec<Evidence>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Evidence(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await
+            .map_err(|_| NodeFault::Lost)?
+            .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+
+    /// The invalid proposals the validator recorded, in slot order (D34): kept locally, never
+    /// gossiped.
+    pub async fn invalid_proposals(&self) -> Result<Vec<InvalidProposal>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::InvalidProposals(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await
+            .map_err(|_| NodeFault::Lost)?
+            .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+
+    /// What verifying has cost this validator: the OpenMetrics text and the per-height records
+    /// (S9, D31).
+    pub async fn metrics(&self) -> Result<Report, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Metrics(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await.map_err(|_| NodeFault::Lost)
+    }
+
+    /// What this node's peer table says of `peer`: whether it is connected, or banned.
+    pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeFault> {
+        Ok(self.node.peer_state(peer).await?)
+    }
+
+    /// What this node's network knows of `peer`: its state, connections and GossipSub's view
+    /// ([`hux_network::node::PeerReport`]), for diagnosis.
+    pub async fn peer_report(&self, peer: PeerId) -> Result<PeerReport, NodeFault> {
+        Ok(self.node.peer_report(peer).await?)
+    }
+
+    /// Crashes the validator: its task is cancelled where it stands, and nothing graceful
+    /// runs. Its stores close as they are dropped, holding what they last committed, which is
+    /// what a restart opens (G6-T3). Its network node stops with it, as a crashed process's
+    /// would, though tasks the validator spawned still hold a handle to it (plan D33).
+    pub async fn abort(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        self.node.shutdown().await;
+    }
+
+    /// Stops the validator and gives back its stores and signer, its network node stopped
+    /// (plan D33: no task it spawned keeps the node speaking for its key). A fault that stopped
+    /// it earlier is returned instead.
+    pub async fn stop(self) -> Result<Parts<S, V>, NodeFault> {
+        let _ = self.commands.send(Command::Stop);
+        let stopped = self.task.await;
+        self.node.shutdown().await;
+        stopped.map_err(|_| NodeFault::Lost)?
+    }
+}
+
+/// The engine's clock from tokio's and the system's.
+fn now(origin: Instant) -> Now {
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    Now {
+        mono: origin.elapsed(),
+        wall_ms,
+    }
+}
+
+/// A fetched body coming back to the driver's loop.
+type Fetched = (Option<PeerId>, BlockId, Option<Block>);
+
+/// A consensus envelope the network accepted, coming back to the driver's loop for the meter:
+/// the height it names and its bytes.
+type Published = (Option<u64>, Bytes);
+
+/// Where the tasks the driver spawns send their results.
+struct Returns {
+    fetched: mpsc::UnboundedSender<Fetched>,
+    published: mpsc::UnboundedSender<Published>,
+}
+
+struct Driver<S: StateStore, V: VoteSigner> {
+    engine: Engine<S, V>,
+    node: NodeHandle,
+    gossip_key: Keypair,
+    network: &'static str,
+    origin: Instant,
+    status: watch::Sender<Status>,
+}
+
+impl<S, V> Driver<S, V>
+where
+    S: StateStore + Send + 'static,
+    V: VoteSigner + Send + 'static,
+{
+    async fn run(
+        mut self,
+        mut events: mpsc::Receiver<NodeEvent>,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+    ) -> Result<Parts<S, V>, NodeFault> {
+        let (fetched_tx, mut fetched) = mpsc::unbounded_channel::<Fetched>();
+        let (published_tx, mut published) = mpsc::unbounded_channel::<Published>();
+        let returns = Returns {
+            fetched: fetched_tx,
+            published: published_tx,
+        };
+        loop {
+            self.carry_out(&returns).await?;
+            self.status.send_replace(self.engine.status());
+            let deadline = self.origin + self.engine.next_deadline();
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(Command::Submit(bytes, reply)) => {
+                        let _ = reply.send(self.engine.submit(bytes));
+                    }
+                    Some(Command::Evidence(reply)) => {
+                        let _ = reply.send(self.engine.evidence().map_err(|e| e.to_string()));
+                    }
+                    Some(Command::InvalidProposals(reply)) => {
+                        let _ = reply
+                            .send(self.engine.invalid_proposals().map_err(|e| e.to_string()));
+                    }
+                    Some(Command::Metrics(reply)) => {
+                        let _ = reply.send(self.engine.meter().report());
+                    }
+                    Some(Command::Stop) | None => break,
+                },
+                event = events.recv() => match event {
+                    Some(event) => self.event(event)?,
+                    None => return Err(NodeError::Stopped.into()),
+                },
+                Some((from, id, block)) = fetched.recv() => {
+                    self.engine.on_block(now(self.origin), from, id, block)?;
+                }
+                Some((height, bytes)) = published.recv() => {
+                    self.engine.meter_mut().published(height, bytes);
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    self.engine.tick(now(self.origin))?;
+                }
+            }
+        }
+        let (ledger, signer, store) = self.engine.into_parts();
+        Ok(Parts {
+            ledger,
+            signer,
+            store,
+        })
+    }
+
+    fn event(&mut self, event: NodeEvent) -> Result<(), NodeFault> {
+        match event {
+            NodeEvent::Gossip {
+                message,
+                propagated_by,
+                verified_in,
+            } => {
+                self.engine.meter_mut().received(&message, verified_in);
+                if message.topic == GossipTopic::consensus() {
+                    let author = PeerId::from_ml_dsa_pk(message.from.clone());
+                    self.engine.on_consensus(
+                        now(self.origin),
+                        author,
+                        propagated_by,
+                        &message.payload,
+                    )?;
+                } else if message.topic == GossipTopic::shard_mempool(0) {
+                    // A refused transaction is the mempool's answer, not a fault.
+                    let _ = self.engine.on_transaction(&message.payload);
+                }
+            }
+            NodeEvent::BlockRequest { request, id, .. } => {
+                let response = self.engine.answer(&request);
+                let node = self.node.clone();
+                tokio::spawn(async move {
+                    // The peer may have gone or timed out; nothing to do about either.
+                    let _ = node.respond(id, response).await;
+                });
+            }
+            NodeEvent::PeerIdentified(_)
+            | NodeEvent::PeerDisconnected(_)
+            | NodeEvent::PeerBanned(_)
+            | NodeEvent::Rejected { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Carries out the engine's effects, until a catch-up leaves none.
+    async fn carry_out(&mut self, returns: &Returns) -> Result<(), NodeFault> {
+        loop {
+            let effects = self.engine.take_effects();
+            if effects.is_empty() {
+                return Ok(());
+            }
+            for effect in effects {
+                match effect {
+                    Effect::PublishConsensus(payload) => {
+                        self.publish(GossipTopic::consensus(), payload, Some(&returns.published))?;
+                    }
+                    Effect::PublishTransaction(payload) => {
+                        self.publish(GossipTopic::shard_mempool(0), payload, None)?;
+                    }
+                    Effect::Fetch { block, from } => {
+                        let fetched = returns.fetched.clone();
+                        tokio::spawn(fetch(self.node.clone(), block, from, fetched));
+                    }
+                    Effect::Penalize { peer, offence } => {
+                        // Only fails if the node has stopped, which the event stream reports.
+                        let _ = self.node.penalize(peer, offence);
+                    }
+                    Effect::CatchUp { peer } => {
+                        let set = self.engine.set().clone();
+                        let tip = self.engine.tip();
+                        let wait = self.engine.timeouts().catch_up_request;
+                        let engine = &mut self.engine;
+                        // A failed catch-up is the peer's (already penalised) or the network's;
+                        // a fault of this node is in `engine.fault()`, which `caught_up` reports.
+                        let _ = catch_up(&self.node, peer, &set, tip, wait, |entry, _| {
+                            engine.apply_committed(entry)
+                        })
+                        .await;
+                        self.engine.caught_up(now(self.origin))?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Signs a gossip envelope for `payload` and publishes it in a task of its own. With
+    /// `metered`, the envelope's bytes are sent there once the network accepts it.
+    fn publish(
+        &self,
+        topic: GossipTopic,
+        payload: Vec<u8>,
+        metered: Option<&mpsc::UnboundedSender<Published>>,
+    ) -> Result<(), NodeFault> {
+        let message = GossipMessage::sign(&self.gossip_key, topic, self.network, payload)
+            .map_err(|e| NodeFault::Key(e.to_string()))?;
+        let metered = metered.map(|tx| (tx.clone(), envelope_bytes(&message)));
+        let node = self.node.clone();
+        tokio::spawn(async move {
+            // No peer subscribed yet is not an error: the engine re-broadcasts (D26). Only what
+            // went out is counted as published.
+            if node.publish(message).await.is_ok()
+                && let Some((tx, published)) = metered
+            {
+                let _ = tx.send(published);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Asks each peer in turn for `block`'s body, and sends back the first one given.
+async fn fetch(
+    node: NodeHandle,
+    block: BlockId,
+    from: Vec<PeerId>,
+    fetched: mpsc::UnboundedSender<Fetched>,
+) {
+    for peer in from {
+        match node
+            .request_blocks(peer, BlockRequest::GetBlock(block))
+            .await
+        {
+            Ok(BlockResponse::Block(Some(body))) => {
+                let _ = fetched.send((Some(peer), block, Some(*body)));
+                return;
+            }
+            Ok(BlockResponse::Committed(_)) => {
+                let _ = node.penalize(peer, Offence::BadBlockResponse);
+            }
+            Ok(BlockResponse::Block(None)) | Err(_) => {}
+        }
+    }
+}
