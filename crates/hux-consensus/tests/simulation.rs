@@ -14,6 +14,7 @@
 //! | `liveness_after_gst_on_a_hostile_network` | heavy drops, duplicates and delays until a late GST | 300 |
 //! | `double_signers_are_caught_as_evidence` | each double-signing strategy produces evidence | (from the first) |
 //! | `a_seed_replays_exactly` | the same seed twice gives the same run | 3 |
+//! | `supplied_choices_drive_the_run` | (S10, D32) choices from bytes, as the fuzz target gives them: the same bytes replay a run, other bytes change it, and the invariants still hold | 3 |
 //!
 //! `HUX_SIM_SEEDS=k` multiplies every count by `k`; `HUX_SIM_SEED=0x…` replays one seed.
 
@@ -223,4 +224,41 @@ fn a_seed_replays_exactly() {
         let first = run(&cfg).unwrap();
         assert_eq!(run(&cfg).unwrap(), first);
     }
+}
+
+#[test]
+fn supplied_choices_drive_the_run() {
+    let cfg = |choices: &[u8]| {
+        let mut cfg = Config::new(4, 3, 0x5D);
+        cfg.byzantine = vec![(2, Strategy::DoubleVoter)];
+        cfg.choices = Some(choices.into());
+        cfg
+    };
+    let seeded = {
+        let mut seeded = cfg(&[]);
+        seeded.choices = None;
+        run(&seeded).unwrap()
+    };
+    // No bytes: every choice is the seeded generator's, as with no choices at all.
+    assert_eq!(run(&cfg(&[])).unwrap(), seeded);
+    let bytes: Vec<u8> = (0..4_096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let first = run(&cfg(&bytes)).unwrap_or_else(|v| panic!("{v}"));
+    assert_eq!(
+        run(&cfg(&bytes)).unwrap(),
+        first,
+        "the same bytes replay the run"
+    );
+    assert_ne!(first, seeded, "the bytes, not the seed, chose the schedule");
+    assert_eq!(first.decided.len(), 3);
+    // Each two bytes are a choice of their own: the same first choice with different bytes
+    // after it is another run.
+    let mut later = bytes.clone();
+    later[2..].reverse();
+    assert_ne!(
+        run(&cfg(&later)).unwrap_or_else(|v| panic!("{v}")),
+        first,
+        "only the first choice was read from the bytes"
+    );
 }

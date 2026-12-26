@@ -37,6 +37,15 @@
 //! `max(t, GST) + Δ`), as CometBFT's vote gossip provides it. They also serve a verified decision
 //! to a peer that shows it is a height behind (D11's catch-up, in miniature).
 //!
+//! # Chance
+//!
+//! Every random choice (a delay, a drop, a duplicate, a verdict's timing, what a Byzantine node
+//! does next) comes from one source. By default it is a generator seeded from
+//! [`Config::seed`], so a seed replays a run exactly. With [`Config::choices`] set, the choices
+//! are read from those bytes instead, two at a time, until they run out and the seeded
+//! generator takes over: how the `consensus_sim` fuzz target lets a coverage-guided fuzzer pick
+//! the schedule (plan D32), while the invariants above stay the oracle.
+//!
 //! # Bounds
 //!
 //! Every run is bounded: at most [`MAX_EVENTS`] events and [`MAX_TIME`] of virtual time, the
@@ -326,6 +335,9 @@ pub struct Config {
     pub verdict: u64,
     /// The gossip period.
     pub gossip: u64,
+    /// Bytes to draw the run's choices from before the seeded generator (the module
+    /// documentation's "Chance"); `None` in every seeded test.
+    pub choices: Option<Arc<[u8]>>,
 }
 
 impl Config {
@@ -344,6 +356,7 @@ impl Config {
             splits: Vec::new(),
             verdict: 50,
             gossip: 400,
+            choices: None,
         }
     }
 
@@ -520,15 +533,37 @@ enum Node {
     Byzantine(Byzantine),
 }
 
-/// xorshift64*: the run's only source of chance.
-struct Rng(u64);
+/// The run's only source of chance: the caller's choices while they last, then xorshift64*
+/// seeded from the run's seed (the module documentation's "Chance").
+struct Rng {
+    state: u64,
+    choices: Option<Arc<[u8]>>,
+    at: usize,
+}
 
 impl Rng {
+    fn new(cfg: &Config) -> Rng {
+        Rng {
+            state: cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            choices: cfg.choices.clone(),
+            at: 0,
+        }
+    }
+
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        if let Some(choices) = &self.choices
+            && self.at < choices.len()
+        {
+            // Two bytes a choice, little-endian; a last odd byte stands alone.
+            let low = u64::from(choices[self.at]);
+            let high = choices.get(self.at + 1).map_or(0, |&b| u64::from(b));
+            self.at += 2;
+            return low | high << 8;
+        }
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
     fn below(&mut self, n: u64) -> u64 {
@@ -598,7 +633,7 @@ pub fn run(cfg: &Config) -> Result<Report, Violation> {
     let mut sim = Sim {
         cfg: cfg.clone(),
         v,
-        rng: Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+        rng: Rng::new(cfg),
         now: 0,
         seq: 0,
         queue: BTreeMap::new(),
