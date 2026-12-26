@@ -1481,6 +1481,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hux-node"
+version = "0.1.0"
+dependencies = [
+ "hux-crypto",
+ "hux-state",
+ "hux-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "hux-signer"
 version = "0.1.0"
 dependencies = [

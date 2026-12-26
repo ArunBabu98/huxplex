@@ -8,11 +8,13 @@ members = [
     "crates/hux-vm",
     "crates/hux-state",
     "crates/hux-network",
+    "crates/hux-node",
 ]
 
 # Crates depend downward only — see docs/10-development/repository-structure.md.
-# Current layering: {hux-network, hux-state → hux-vm} → hux-types → hux-crypto, with hux-consensus
-# and hux-signer (G6) each on hux-types alone, never on each other. A cycle is a build failure.
+# Current layering: hux-node → {hux-network, hux-state → hux-vm} → hux-types → hux-crypto, with
+# hux-consensus and hux-signer (G6) each on hux-types alone, never on each other. A cycle is a
+# build failure.
 
 [workspace.package]
 version = "0.1.0"
@@ -77,6 +79,8 @@ hux-consensus = { path = "crates/hux-consensus" }
 hux-signer = { path = "crates/hux-signer" }
 hux-vm = { path = "crates/hux-vm" }
 hux-state = { path = "crates/hux-state" }
+hux-network = { path = "crates/hux-network" }
+hux-node = { path = "crates/hux-node" }
 
 # SLH-DSA-128s signing is a few hundred hash-tree evaluations per signature; unoptimised it turns
 # the conformance suite from seconds into minutes. Optimising only the hash-based signature crates

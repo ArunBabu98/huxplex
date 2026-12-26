@@ -1,0 +1,298 @@
+//! The v1 mempool — **G6 · S6**
+//! ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D12, D25).
+//!
+//! Linear: transactions are admitted in the order they arrive, held first-in first-out, and
+//! offered to the proposer in that order. Everything a peer can make the pool hold is bounded.
+//!
+//! # Admission
+//!
+//! [`Mempool::admit`] runs these steps in order, cheapest first, each refusal named:
+//!
+//! | Step | Refusal |
+//! |---|---|
+//! | canonical, bounded decode | [`Refusal::Undecodable`] |
+//! | a transaction already pooled, by `TxId` | [`Refusal::Duplicate`] |
+//! | the caps: [`Caps::transactions`] and [`Caps::bytes`] of encodings | [`Refusal::Full`] |
+//! | a nullifier or created commitment a pooled transaction already claims | [`Refusal::Conflict`] |
+//! | the STF's `validate` against the tip's state | [`Refusal::Invalid`] |
+//!
+//! **First seen wins.** Two transactions each valid against the tip, but spending one input or
+//! creating one resource, cannot both be in a block, so the second is refused before any
+//! signature work. An admitted transaction claims its nullifiers and its created commitments;
+//! the claims are what make the pool's contents a set the ledger accepts together.
+//!
+//! **Full refuses the newest**, and evicts nothing to make room: the order stays first-in
+//! first-out, and no one can push others out. (Fees and priority come with the economy.)
+//!
+//! **Validated against the tip only**, so a transaction spending another pooled transaction's
+//! output is refused: no chains within the pool in v1.
+//!
+//! # Selection, and after a commit
+//!
+//! [`Mempool::select`] takes transactions first-in first-out while their summed computed weight
+//! stays within the block limits (the ledger's own `check_limits`), skipping, not stopping at, one
+//! that does not fit. [`Mempool::committed`] removes a committed block's transactions and
+//! validates every other one again against the new tip: one that no longer is valid (an input the
+//! block spent, an output the block created first) is evicted with its reason, and its claims are
+//! released.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use hux_state::{
+    error::StoreError,
+    ledger::Ledger,
+    params::{LedgerParams, WeightTotals},
+    state::PendingState,
+    stf::{StfError, check_limits, computed_weight, validate},
+    store::StateStore,
+};
+use hux_types::{
+    codec::{Codec, CodecError},
+    consensus::{Block, Nullifier, ResourceCommitment, Transaction, TxId, TxWeight},
+};
+
+/// The pool's bounds (D12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// The most transactions held.
+    pub transactions: usize,
+    /// The most bytes of transaction encodings held.
+    pub bytes: usize,
+}
+
+impl Caps {
+    /// The devnet's: 8,192 transactions or 64 MiB.
+    pub const DEVNET: Caps = Caps {
+        transactions: 8_192,
+        bytes: 64 * 1024 * 1024,
+    };
+}
+
+/// Why a transaction is not admitted.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error("not a canonical, bounded transaction: {0}")]
+    Undecodable(CodecError),
+    #[error("already in the pool")]
+    Duplicate,
+    #[error("the pool is full: {transactions} transactions, {bytes} bytes")]
+    Full { transactions: usize, bytes: usize },
+    #[error("{what} is already claimed by pooled transaction {by:?}")]
+    Conflict { what: Claim, by: TxId },
+    #[error("invalid against the tip: {0}")]
+    Invalid(StfError),
+}
+
+/// Why a pooled transaction left the pool after a commit.
+#[derive(Debug, thiserror::Error)]
+pub enum Eviction {
+    #[error("included in the committed block")]
+    Included,
+    #[error("no longer valid against the new tip: {0}")]
+    Invalid(StfError),
+}
+
+/// Something a pooled transaction claims, so no other may: an input it spends, or an output it
+/// creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Claim {
+    Nullifier(Nullifier),
+    Created(ResourceCommitment),
+}
+
+impl std::fmt::Display for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Claim::Nullifier(n) => write!(f, "nullifier {:02x?}", &n.0[..4]),
+            Claim::Created(c) => write!(f, "created commitment {:02x?}", &c.0[..4]),
+        }
+    }
+}
+
+/// A pooled transaction.
+#[derive(Clone, Debug)]
+struct Entry {
+    tx: Transaction,
+    bytes: usize,
+    /// Its weight as the block-limit check computes it.
+    weight: TxWeight,
+}
+
+impl Entry {
+    fn claims(&self) -> impl Iterator<Item = Claim> + '_ {
+        let body = &self.tx.body;
+        body.nullifiers
+            .iter()
+            .map(|n| Claim::Nullifier(*n))
+            .chain(body.created.iter().map(|c| Claim::Created(*c)))
+    }
+}
+
+/// The pool. See the module documentation.
+#[derive(Debug)]
+pub struct Mempool {
+    params: LedgerParams,
+    caps: Caps,
+    /// Arrival order.
+    order: VecDeque<TxId>,
+    entries: HashMap<TxId, Entry>,
+    claims: BTreeMap<Claim, TxId>,
+    bytes: usize,
+}
+
+/// What a commit did to the pool.
+#[derive(Debug, Default)]
+pub struct Recheck {
+    /// Transactions that left the pool, and why.
+    pub evicted: Vec<(TxId, Eviction)>,
+}
+
+impl Mempool {
+    pub fn new(params: LedgerParams, caps: Caps) -> Self {
+        Mempool {
+            params,
+            caps,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            claims: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Transactions held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Bytes of transaction encodings held.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn contains(&self, id: &TxId) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// The pooled transactions' ids, in arrival order.
+    pub fn ids(&self) -> impl Iterator<Item = &TxId> {
+        self.order.iter()
+    }
+
+    /// Admits a transaction received as `bytes`, checked against `ledger`'s tip. See the module
+    /// documentation for the steps.
+    pub fn admit<S: StateStore>(
+        &mut self,
+        ledger: &Ledger<S>,
+        bytes: &[u8],
+    ) -> Result<TxId, Refusal> {
+        let tx = Transaction::decode(bytes).map_err(Refusal::Undecodable)?;
+        let id = tx.id();
+        if self.entries.contains_key(&id) {
+            return Err(Refusal::Duplicate);
+        }
+        if self.entries.len() >= self.caps.transactions
+            || self.bytes + bytes.len() > self.caps.bytes
+        {
+            return Err(Refusal::Full {
+                transactions: self.entries.len(),
+                bytes: self.bytes,
+            });
+        }
+        let entry = Entry {
+            weight: TxWeight::default(),
+            bytes: bytes.len(),
+            tx,
+        };
+        if let Some((what, by)) = entry
+            .claims()
+            .find_map(|claim| self.claims.get(&claim).map(|by| (claim, *by)))
+        {
+            return Err(Refusal::Conflict { what, by });
+        }
+        let pending =
+            PendingState::open(ledger.store()).map_err(|e| Refusal::Invalid(StfError::Store(e)))?;
+        validate(&self.params, &pending, &entry.tx).map_err(Refusal::Invalid)?;
+        // A transaction the STF accepts has a computable weight: the STF checked it.
+        let weight = computed_weight(&entry.tx).map_err(|e| Refusal::Invalid(e.into()))?;
+        let entry = Entry { weight, ..entry };
+        for claim in entry.claims().collect::<Vec<_>>() {
+            self.claims.insert(claim, id);
+        }
+        self.bytes += entry.bytes;
+        self.order.push_back(id);
+        self.entries.insert(id, entry);
+        Ok(id)
+    }
+
+    /// The transactions for a proposal: first-in first-out, each one whose weight keeps the
+    /// block within its limits, skipping one that does not fit.
+    pub fn select(&self) -> Vec<Transaction> {
+        let limits = &self.params.block_limits;
+        let mut totals = WeightTotals::default();
+        let mut chosen = Vec::new();
+        for id in &self.order {
+            let entry = &self.entries[id];
+            let Some(next) = totals.checked_add(&entry.weight) else {
+                continue;
+            };
+            if check_limits(&self.params, limits, &next).is_ok() {
+                totals = next;
+                chosen.push(entry.tx.clone());
+            }
+        }
+        chosen
+    }
+
+    /// After `block` has been applied to `ledger`: its transactions leave the pool, and every
+    /// other one is validated again against the new tip, evicted with its reason if it no longer
+    /// is valid.
+    pub fn committed<S: StateStore>(
+        &mut self,
+        ledger: &Ledger<S>,
+        block: &Block,
+    ) -> Result<Recheck, StoreError> {
+        let mut recheck = Recheck::default();
+        for tx in &block.body {
+            let id = tx.id();
+            if self.remove(&id) {
+                recheck.evicted.push((id, Eviction::Included));
+            }
+        }
+        let pending = PendingState::open(ledger.store())?;
+        let stale: Vec<(TxId, StfError)> = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                validate(&self.params, &pending, &self.entries[id].tx)
+                    .err()
+                    .map(|e| (*id, e))
+            })
+            .collect();
+        for (id, why) in stale {
+            // A store failure is the node's, not the transaction's: stop, and keep the pool.
+            if let StfError::Store(e) = why {
+                return Err(e);
+            }
+            self.remove(&id);
+            recheck.evicted.push((id, Eviction::Invalid(why)));
+        }
+        Ok(recheck)
+    }
+
+    /// Removes a pooled transaction and releases its claims. Whether it was pooled.
+    fn remove(&mut self, id: &TxId) -> bool {
+        let Some(entry) = self.entries.remove(id) else {
+            return false;
+        };
+        for claim in entry.claims() {
+            self.claims.remove(&claim);
+        }
+        self.bytes -= entry.bytes;
+        self.order.retain(|o| o != id);
+        true
+    }
+}

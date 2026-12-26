@@ -1,0 +1,21 @@
+[package]
+name = "hux-node"
+description = "Huxplex — the node (gate G6): where the ledger, the network, the consensus core, the signer and the mempool meet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The top layer (plan D19): the node may depend on every crate below it, and none on it. S6
+# brings the mempool; S7 wires the rest.
+[dependencies]
+hux-types.workspace = true
+hux-state.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hux-crypto.workspace = true

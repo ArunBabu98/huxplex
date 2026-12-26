@@ -37,6 +37,7 @@ LAYERS=(
   hux-vm
   hux-state
   hux-network
+  hux-node
 )
 
 # Pairs "a b": a may not depend on b, whatever their layers.
