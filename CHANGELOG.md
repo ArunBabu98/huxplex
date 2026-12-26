@@ -99,6 +99,26 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
   - One validator alone, and four over real QUIC, produce and finalize blocks with transactions;
     four finalize 100 heights; a restarted node resumes at its tip and rejoins. A 64-height chain
     over real ledgers is pinned by its block ids and state roots (D20).
+- **S8, the live gate tests** (2026-12-26):
+  - Plan D27 records how D16's live tests are built; G6-T1 to G6-T4 run against real
+    validators on localhost QUIC (`hux-node/tests/gate.rs`). G6-T1's adversary holds one
+    validator's vote keys with no signer, behind two network identities confined to two halves
+    of the honest nodes; G6-T2 partitions 2 | 2 and heals; G6-T3 crashes a leader after it signs
+    its proposal and restarts it from its files; G6-T4 injects five kinds of forged vote.
+  - Three faults the live tests found, each fixed with its own plan row and test:
+    - **D28** (`hux-network`): a validator restarted while its peers still held its dead QUIC
+      connection was never told their GossipSub subscriptions, so nothing it published reached
+      them. A late second connection now replaces the first, and a surviving younger connection
+      is closed when the oldest goes.
+    - **D29** (`hux-node`): a catch-up that brought nothing (a Byzantine or unreachable peer) was
+      never retried. While `f + 1` validators are ahead it is now retried every interval, with
+      each candidate peer in turn.
+    - **D30** (`hux-consensus`, chosen by the owner): a voter's first conflicting vote is now
+      counted for the block it names, and a leader's second proposal kept for the decision, so a
+      two-faced validator cannot leave honest nodes unable to see a quorum another honest node
+      decided with. Safe by quorum intersection; at most two messages per voter and slot.
+  - The validator's status counts refusals by kind and names its last proposal; `Validator`
+    gains `abort` (a crash in-process) and `peer_state`.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
