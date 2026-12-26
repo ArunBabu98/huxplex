@@ -91,7 +91,7 @@ fn face_of(i: usize) -> usize {
 fn assert_acted(
     k: u64,
     strategy: Strategy,
-    [double, two, replays, nil, _]: [u64; 5],
+    [double, two, replays, nil, read]: [u64; 5],
     heights: u64,
 ) {
     let pace = heights.div_ceil(4).max(1);
@@ -105,14 +105,15 @@ fn assert_acted(
         acts >= pace && others == 0,
         "cycle {k} ({}): the adversary did not play its strategy alone, at least {pace} times \
          over {heights} heights: {double} double votes, {two} two-block proposals, {replays} \
-         replays, {nil} nil rounds",
+         replays, {nil} nil rounds; {read} proposals read",
         strategy.name()
     );
 }
 
 /// What a stalled cycle reports, by honest validator: its tip, round, whether it holds the
-/// tip's certificate, votes it did not sign, what it refused, and how it sees each other honest
-/// validator (its peer state).
+/// tip's certificate, votes it did not sign, what it refused, and how its network sees each
+/// other honest validator (peer state, connection ages, GossipSub's score, subscriptions and
+/// mesh).
 async fn diagnose(nodes: &[Option<Node>]) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
@@ -121,7 +122,7 @@ async fn diagnose(nodes: &[Option<Node>]) -> Vec<String> {
         let mut peers = Vec::new();
         for (j, other) in nodes.iter().enumerate() {
             if let Some(other) = other.as_ref().filter(|_| j != i) {
-                peers.push((j, node.peer_state(other.peer_id()).await.ok()));
+                peers.push((j, node.peer_report(other.peer_id()).await.ok()));
             }
         }
         lines.push(format!(

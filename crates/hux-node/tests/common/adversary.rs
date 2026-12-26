@@ -15,11 +15,15 @@
 //! | [`Strategy::NilVoter`] | prevotes and precommits `nil` on both faces | nothing | answers |
 //!
 //! It follows the chain with `GetCommitted` from an honest peer of face 0, every 100 ms, so it
-//! can build on the real tip with the real certificate.
+//! can build on the real tip with the real certificate. The request runs beside the events, never
+//! in their way: one to a peer that is down waits out its 2-second timeout, and meanwhile the
+//! adversary must still read and answer every proposal (found by the 1-hour soak, S11).
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -48,13 +52,16 @@ use hux_state::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockId, BlockRequest, BlockResponse, ConsensusMessage, MAX_COMMITTED_BATCH,
-        ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
+        Block, BlockId, BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage,
+        MAX_COMMITTED_BATCH, ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
     },
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{Chain, NET, live::Wire, memory_ledger};
+
+/// A sync request in flight: the committed blocks it was answered with, empty if none.
+type Syncing = Pin<Box<dyn Future<Output = Vec<CommittedBlock>> + Send>>;
 
 /// How long the stale replayer holds a message before re-sending it.
 pub const REPLAY_AFTER: Duration = Duration::from_secs(2);
@@ -260,12 +267,23 @@ struct State {
 impl State {
     async fn run(mut self, mut e0: mpsc::Receiver<NodeEvent>, mut e1: mpsc::Receiver<NodeEvent>) {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        // The sync request in flight, if any: polled beside the events, so a peer that is down
+        // or unreachable delays the adversary's view of the tip, never its answers.
+        let mut syncing: Option<Syncing> = None;
         loop {
             tokio::select! {
                 Some(event) = e0.recv() => self.event(0, event).await,
                 Some(event) = e1.recv() => self.event(1, event).await,
+                batch = async { syncing.as_mut().expect("guarded by the branch condition").await },
+                    if syncing.is_some() =>
+                {
+                    syncing = None;
+                    self.apply_batch(batch);
+                }
                 _ = tick.tick() => {
-                    self.sync().await;
+                    if syncing.is_none() {
+                        syncing = Some(self.sync_request());
+                    }
                     match self.strategy() {
                         Strategy::TwoFaced => self.maybe_propose().await,
                         Strategy::StaleReplayer => self.replay().await,
@@ -339,18 +357,29 @@ impl State {
     }
 
     /// Follows the chain: committed blocks from an honest peer, checked and applied.
-    async fn sync(&mut self) {
+    /// Asks `sync_from`, through face 0, for the committed blocks above the adversary's tip.
+    /// The answer, or `None` if there is none within 2 s, is the future's; nothing is waited for
+    /// here.
+    fn sync_request(&self) -> Syncing {
         let tip = self.ledger.tip().unwrap().unwrap();
         let request = BlockRequest::GetCommitted {
             from: tip.height + 1,
             max: MAX_COMMITTED_BATCH,
         };
-        let asked = self.faces[0].request_blocks(self.sync_from, request);
-        let Ok(Ok(BlockResponse::Committed(batch))) =
-            tokio::time::timeout(Duration::from_secs(2), asked).await
-        else {
-            return;
-        };
+        let (face, peer) = (self.faces[0].clone(), self.sync_from);
+        Box::pin(async move {
+            let asked = face.request_blocks(peer, request);
+            match tokio::time::timeout(Duration::from_secs(2), asked).await {
+                Ok(Ok(BlockResponse::Committed(batch))) => batch,
+                _ => Vec::new(),
+            }
+        })
+    }
+
+    /// Applies a sync answer: checked as an honest node checks it, from the tip it was asked
+    /// from (only a sync moves the adversary's ledger, and one runs at a time).
+    fn apply_batch(&mut self, batch: Vec<CommittedBlock>) {
+        let tip = self.ledger.tip().unwrap().unwrap();
         let from = Tip {
             height: tip.height,
             id: tip.id(),
