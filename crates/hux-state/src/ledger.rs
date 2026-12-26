@@ -272,7 +272,10 @@ impl<S: StateStore> Ledger<S> {
         block: &Block,
         workers: usize,
     ) -> (Result<StateChanges, BlockError>, Validation) {
-        let mut validation = Validation { workers, inline: 0 };
+        let mut validation = Validation {
+            workers,
+            ..Validation::default()
+        };
         let result = self.check_block_with(block, Some(workers), &mut validation);
         (result, validation)
     }
@@ -312,9 +315,19 @@ impl<S: StateStore> Ledger<S> {
 
     /// Checks `block` and, if valid, commits it as the new tip, atomically.
     pub fn apply_block(&mut self, block: &Block) -> Result<(), BlockError> {
-        let changes = self.check_block(block)?;
-        self.store.commit(changes)?;
-        Ok(())
+        self.apply_block_on(block, self.workers()).0
+    }
+
+    /// [`Self::apply_block`] on exactly `workers` threads, with how the check went: how a node
+    /// measures the signature work of applying a block (G6 · S9, plan D31).
+    pub fn apply_block_on(
+        &mut self,
+        block: &Block,
+        workers: usize,
+    ) -> (Result<(), BlockError>, Validation) {
+        let (checked, validation) = self.check_block_on(block, workers);
+        let result = checked.and_then(|changes| Ok(self.store.commit(changes)?));
+        (result, validation)
     }
 
     /// The block a proposer would build on the tip from `txs`, with `tx_root` and `state_root`
@@ -389,7 +402,17 @@ impl<S: StateStore> Ledger<S> {
             };
             let result = pending.apply_with(&self.params, tx, Some(memo));
             validation.inline += memo.inline();
-            result.map_err(|error| in_block(index, error))?;
+            validation.signatures += memo.verified();
+            validation.verify_time += memo.verify_time();
+            if let Err(error) = result {
+                // Compute verified the later transactions too: that work was done, so it is
+                // reported, though Apply never reached them.
+                for later in memos.iter().skip(index + 1) {
+                    validation.signatures += later.verified();
+                    validation.verify_time += later.verify_time();
+                }
+                return Err(in_block(index, error));
+            }
         }
         Ok(())
     }

@@ -247,6 +247,84 @@ fn apply_counts_every_check_the_memo_did_not_answer() {
     );
 }
 
+/// G6 · S9 (plan D31): every witness verification a check makes is counted and timed, by
+/// Compute or inline, through `check_block_on` and `apply_block_on` alike, and a refused block
+/// reports the verifications Compute made for transactions Apply never reached. A program that
+/// verifies a signature inside HuxVM is a program run, not a witness verification.
+#[test]
+fn validation_counts_and_times_every_witness_verification() {
+    let mut base = Base::new();
+    let signed_by = |base: &Base, owner: usize| -> Vec<Resource> {
+        base.spendable()
+            .into_iter()
+            .filter(|r| r.logic_ref == signature_logic() && base.owner_of(r) == owner)
+            .collect()
+    };
+    // Two inputs of owner 0 share a witness, one of owner 1 has its own, and one is under
+    // `sig_lock`: two witness verifications.
+    let mut inputs: Vec<Resource> = signed_by(&base, 0).into_iter().take(2).collect();
+    inputs.extend(signed_by(&base, 1).into_iter().take(1));
+    inputs.push(base.under(&base.sig_lock));
+    let tx = base.spend(&inputs, vec![owned(&base.owners[2], HUX, 400, 903)]);
+
+    let empty = TxMemo::empty(0);
+    let mut inline = PendingState::open(base.ledger.store()).unwrap();
+    inline.apply_with(&params(), &tx, Some(&empty)).unwrap();
+    assert_eq!(empty.verified(), 2, "inline, by Apply");
+    let resolved = resolve(
+        &PendingState::open(base.ledger.store()).unwrap(),
+        std::slice::from_ref(&tx),
+    )
+    .unwrap();
+    let memo = compute(&params(), &tx, &resolved[0], 0);
+    assert_eq!(memo.verified(), 2, "by Compute");
+    assert!(memo.verify_time() > std::time::Duration::ZERO);
+
+    let tip = base.ledger.tip().unwrap().unwrap();
+    let block = base.ledger.propose(vec![tx], proposal(&tip)).unwrap();
+    for workers in [1, 4] {
+        let (result, validation) = base.ledger.check_block_on(&block, workers);
+        result.unwrap();
+        assert_eq!(validation.signatures, 2, "{workers} workers");
+        assert!(validation.verify_time > std::time::Duration::ZERO);
+    }
+    let (applied, validation) = base.ledger.apply_block_on(&block, 2);
+    applied.unwrap();
+    assert_eq!(
+        validation.signatures, 2,
+        "applying checks again, and counts again"
+    );
+    assert_eq!(base.ledger.tip().unwrap().unwrap().id(), block.id());
+
+    // Refused at its first transaction, a witness by the wrong key: Compute verified both.
+    let good = base.spend(
+        &signed_by(&base, 3)[..1],
+        vec![owned(&base.owners[3], HUX, 100, 904)],
+    );
+    let victim = signed_by(&base, 2)[..1].to_vec();
+    let spend = base.spend(&victim, vec![owned(&base.owners[2], HUX, 100, 905)]);
+    let forged = hux_state::builder::sign(
+        spend.body.clone(),
+        spend.outputs.clone(),
+        &[&base.owners[1]],
+        NET,
+    )
+    .unwrap();
+    let tip = base.ledger.tip().unwrap().unwrap();
+    let mut refused = base.ledger.propose(vec![good], proposal(&tip)).unwrap();
+    refused.body.insert(0, forged);
+    refused.header.tx_root = refused.compute_tx_root();
+    let (result, validation) = base.ledger.check_block_on(&refused, 2);
+    assert!(
+        matches!(result, Err(BlockError::Invalid(_))),
+        "the forged witness refuses the block: {result:?}"
+    );
+    assert_eq!(
+        validation.signatures, 2,
+        "the later transaction's verification is reported"
+    );
+}
+
 /// **G4-T5 — measured speedup, reported, and ≥ 1.0× in release.** A block at the weight limits:
 /// one-input, two-output ML-DSA transfers, every tenth a spend through `sig_lock` (a program that
 /// verifies an ML-DSA witness). Each validation is timed three times, best kept, sequential and
