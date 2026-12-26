@@ -147,13 +147,25 @@ fn collect(events: Vec<Receiver<NodeEvent>>) -> Vec<Arc<Mutex<Vec<NodeEvent>>>> 
         .collect()
 }
 
+/// The payloads delivered, each checked to come with the time its envelope's signature check
+/// took (G6 · S9, D31): an ML-DSA verification is never free.
 fn payloads(events: &Mutex<Vec<NodeEvent>>) -> HashSet<Vec<u8>> {
     events
         .lock()
         .unwrap()
         .iter()
         .filter_map(|e| match e {
-            NodeEvent::Gossip { message, .. } => Some(message.payload.clone()),
+            NodeEvent::Gossip {
+                message,
+                verified_in,
+                ..
+            } => {
+                assert!(
+                    *verified_in > Duration::ZERO,
+                    "a delivered envelope reports no verification time"
+                );
+                Some(message.payload.clone())
+            }
             _ => None,
         })
         .collect()

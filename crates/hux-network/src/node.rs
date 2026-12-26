@@ -179,6 +179,9 @@ pub enum NodeEvent {
     Gossip {
         message: GossipMessage,
         propagated_by: PeerId,
+        /// How long checking the envelope's signature took, which the node did before handing
+        /// it on: what an application reporting its verification cost counts (G6 · S9, D31).
+        verified_in: Duration,
     },
     /// Something a peer sent was refused.
     Rejected {
@@ -903,7 +906,7 @@ impl Driver {
                 } else {
                     self.peers.active(source);
                     match self.check_gossip(&message.data, message.topic.as_str()) {
-                        Ok(envelope) => (MessageAcceptance::Accept, Some(Ok(envelope))),
+                        Ok(checked) => (MessageAcceptance::Accept, Some(Ok(checked))),
                         Err(offence) => (MessageAcceptance::Reject, Some(Err(offence))),
                     }
                 };
@@ -912,9 +915,10 @@ impl Driver {
                     .gossipsub
                     .report_message_validation_result(&message_id, &propagation_source, acceptance);
                 match verdict {
-                    Some(Ok(message)) => self.emit(NodeEvent::Gossip {
+                    Some(Ok((message, verified_in))) => self.emit(NodeEvent::Gossip {
                         message,
                         propagated_by: source,
+                        verified_in,
                     }),
                     Some(Err(offence)) => {
                         self.penalize(source, offence);
@@ -944,16 +948,20 @@ impl Driver {
         }
     }
 
-    /// Decode, then bind to context, then verify — cheapest refusal first.
-    fn check_gossip(&self, data: &[u8], topic: &str) -> Result<GossipMessage, Offence> {
+    /// Decode, then bind to context, then verify — cheapest refusal first. A valid envelope
+    /// comes back with the time its signature check took.
+    fn check_gossip(&self, data: &[u8], topic: &str) -> Result<(GossipMessage, Duration), Offence> {
         let envelope = GossipMessage::decode(data).map_err(|_| Offence::Malformed)?;
         // A valid envelope arriving on a different topic or network than it was signed for is a
         // replay attempt even before its signature is checked.
         if envelope.network != self.network || envelope.topic.as_str() != topic {
             return Err(Offence::CrossContextReplay);
         }
-        match envelope.verify() {
-            Ok(true) => Ok(envelope),
+        let start = Instant::now();
+        let verified = envelope.verify();
+        let took = start.elapsed();
+        match verified {
+            Ok(true) => Ok((envelope, took)),
             Ok(false) => Err(Offence::InvalidSignature),
             Err(_) => Err(Offence::Malformed),
         }
