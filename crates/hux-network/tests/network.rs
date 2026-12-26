@@ -938,3 +938,101 @@ async fn removing_the_listener_keeps_outbound_connections() {
         "a removed listener still accepted a connection"
     );
 }
+
+// ─── Reconnection after a crash (G6 · S8, plan D28) ──────────────────────────────────────────
+
+/// Drops everything sent from the ports in it: a crashed process sends nothing, not even a close.
+#[derive(Debug, Default)]
+struct Silenced(Mutex<HashSet<u16>>);
+
+impl DatagramFilter for Silenced {
+    fn deliver(&self, from: SocketAddr, _: SocketAddr, _: &[u8]) -> bool {
+        !self.0.lock().unwrap().contains(&from.port())
+    }
+}
+
+/// Starts node 1 dialling `a`, crashes it `crash_after` its connection to `a` is up, and
+/// restarts it on the same key and a new port, while `a` still holds the dead connection.
+async fn crash_and_restart(
+    a: &NodeHandle,
+    silenced: &Arc<Silenced>,
+    crash_after: Duration,
+) -> (NodeHandle, Arc<Mutex<Vec<NodeEvent>>>) {
+    let boot = [(a.peer_id(), a.listen_addr())];
+    let (b, events) = start(1, &boot, Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let _drained = collect(vec![events]);
+    let me = b.peer_id();
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            a.connected_peers().await.unwrap().contains(&me)
+        })
+        .await
+    );
+    tokio::time::sleep(crash_after).await;
+    silenced.0.lock().unwrap().insert(b.listen_addr().port());
+    drop(b);
+    let (b, events) = start(1, &boot, Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    (b, collect(vec![events]).remove(0))
+}
+
+/// Whether, within `within`, gossip from `b` reaches `a` and gossip from `a` reaches `b`. Each
+/// attempt publishes fresh payloads: a publish with no subscribed peer is refused, not queued.
+async fn gossips_both_ways(
+    (a, a_seen): (&NodeHandle, &Arc<Mutex<Vec<NodeEvent>>>),
+    (b, b_seen): (&NodeHandle, &Arc<Mutex<Vec<NodeEvent>>>),
+    within: Duration,
+) -> bool {
+    let attempt = AtomicU32::new(0);
+    eventually(within, || async {
+        let n = attempt.fetch_add(1, Ordering::Relaxed);
+        let _ = b
+            .publish(gossip(
+                1,
+                GossipTopic::intents(),
+                format!("from b {n}").as_bytes(),
+            ))
+            .await;
+        let _ = a
+            .publish(gossip(
+                0,
+                GossipTopic::intents(),
+                format!("from a {n}").as_bytes(),
+            ))
+            .await;
+        let heard = |seen: &Mutex<Vec<NodeEvent>>, prefix: &[u8]| {
+            payloads(seen).iter().any(|p| p.starts_with(prefix))
+        };
+        heard(a_seen, b"from b") && heard(b_seen, b"from a")
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d28_a_peer_restarted_while_its_old_connection_lingers_is_heard_again_at_once() {
+    let silenced = Arc::new(Silenced::default());
+    let (a, events) = start(0, &[], Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let a_seen = collect(vec![events]).remove(0);
+    // Older than `REPLACE_AFTER` when it dies: the restarted peer's connection replaces it.
+    let crash_after = hux_network::node::REPLACE_AFTER + Duration::from_secs(1);
+    let (b, b_seen) = crash_and_restart(&a, &silenced, crash_after).await;
+    // Well inside the 30 s QUIC idle timeout, so the dead connection is still open on `a`: only
+    // starting over makes the restarted peer learn `a`'s subscriptions.
+    assert!(
+        gossips_both_ways((&a, &a_seen), (&b, &b_seen), Duration::from_secs(10)).await,
+        "the restarted peer is not heard, or does not hear"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d28_a_peer_restarted_at_once_is_heard_again_when_its_old_connection_times_out() {
+    let silenced = Arc::new(Silenced::default());
+    let (a, events) = start(0, &[], Some(silenced.clone() as Arc<dyn DatagramFilter>)).await;
+    let a_seen = collect(vec![events]).remove(0);
+    // Restarted at once: the dead connection is too young to count as stale, so the new one
+    // joins it as a second, until the idle timeout closes the dead one.
+    let (b, b_seen) = crash_and_restart(&a, &silenced, Duration::ZERO).await;
+    assert!(
+        gossips_both_ways((&a, &a_seen), (&b, &b_seen), Duration::from_secs(60)).await,
+        "the restarted peer is never heard, or never hears"
+    );
+}

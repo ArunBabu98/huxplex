@@ -31,7 +31,7 @@
 //!
 //! | What | Bound |
 //! |---|---|
-//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, two per peer (`connection_limits`) |
+//! | Connections | [`NodeConfig::max_peers`] established, [`MAX_PENDING_INCOMING`] mid-handshake, two per peer (`connection_limits`); see also *Reconnection* below |
 //! | Dials driven by discovery | only while fewer than [`NodeConfig::target_peers`] are connected |
 //! | Events awaiting the application | [`NodeConfig::event_buffer`]; beyond it events are **dropped**, never queued |
 //! | The peer table | disconnected peers forgotten after `PeerPolicy::forget_after` |
@@ -41,6 +41,30 @@
 //! | Inbound block requests awaiting an answer | [`MAX_PENDING_BLOCK_REQUESTS`]; beyond it a request is dropped, and its stream times out |
 //!
 //! The command channel is unbounded: only the local application can write to it.
+//!
+//! # Reconnection
+//!
+//! GossipSub tells a peer which topics this node subscribes to once, on the **first**
+//! connection to it (`libp2p-gossipsub` 0.50, `on_connection_established`), and every
+//! connection to a peer drains one shared send queue. A peer that crashes sends no close, so its
+//! connection lingers here until the QUIC idle timeout; if it restarts and connects again in
+//! that time, the new connection is the second, the peer never learns what this node
+//! subscribes to, and refuses everything it would publish to this node, for as long as the new
+//! connection lasts. G6-T3, a validator crashed and restarted, found this (plan D28).
+//!
+//! No dial path of this node runs while it is connected to the peer (the peer table's
+//! `may_dial`, and libp2p's default `DisconnectedAndNotDialing` for Kademlia and the block
+//! protocol), so a second connection is either half of a simultaneous dial, both born within a
+//! handshake of each other, or a sign that the peer has lost the first. Hence two rules:
+//!
+//! - a connection established more than [`REPLACE_AFTER`] after the oldest open one to the
+//!   same peer means that one is stale: every connection to the peer is closed, so the next
+//!   connection is the first on both sides;
+//! - if the oldest connection to a peer closes while younger ones stay open, they never carried
+//!   the subscriptions, and the same happens: so no connection that missed them outlives it.
+//!
+//! The peer is then found again as it was first: Kademlia's periodic bootstrap, every 5 s on
+//! both sides, dials the peers in its table that are not connected.
 
 use std::{
     collections::HashMap,
@@ -73,7 +97,7 @@ use libp2p::{
         self, InboundRequestId, OutboundFailure, OutboundRequestId, ProtocolSupport,
         ResponseChannel,
     },
-    swarm::{NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
+    swarm::{ConnectionId, NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -118,6 +142,12 @@ pub struct NodeConfig {
 
 /// Connections allowed to sit in the TLS handshake at once.
 pub const MAX_PENDING_INCOMING: u32 = 64;
+
+/// How much younger than the oldest open connection to a peer a new one must be for the oldest
+/// to count as stale (see *Reconnection*). The two connections of a simultaneous dial complete
+/// within one handshake of each other, well under this; a peer that crashed and restarted takes
+/// longer, and if it does not, the second rule catches it at the idle timeout.
+pub const REPLACE_AFTER: Duration = Duration::from_secs(5);
 
 impl NodeConfig {
     pub fn new(network: Network, keypair: Keypair, listen: SocketAddr) -> Self {
@@ -317,6 +347,7 @@ impl Node {
             pending_puts: HashMap::new(),
             pending_requests: HashMap::new(),
             inbound: HashMap::new(),
+            connections: HashMap::new(),
         };
         for (peer, addr) in config.bootstrap {
             driver.dial(peer, addr);
@@ -523,6 +554,8 @@ struct Driver {
     pending_requests: HashMap<OutboundRequestId, oneshot::Sender<Result<BlockResponse, NodeError>>>,
     /// Block requests peers sent, awaiting the application's answer.
     inbound: HashMap<InboundId, ResponseChannel<BlockResponse>>,
+    /// Each open connection to each peer and when it was established, oldest first.
+    connections: HashMap<libp2p::PeerId, Vec<(ConnectionId, Instant)>>,
 }
 
 impl Driver {
@@ -697,6 +730,12 @@ impl Driver {
         self.peers.prune(now);
     }
 
+    /// Closes every connection to `peer`, so that the next one is the first on both sides (see
+    /// *Reconnection*).
+    fn start_over(&mut self, peer: libp2p::PeerId) {
+        let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
     fn penalize(&mut self, peer: PeerId, offence: Offence) {
         self.emit(NodeEvent::Rejected {
             from: peer,
@@ -726,6 +765,7 @@ impl Driver {
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
+                connection_id,
                 endpoint,
                 num_established,
                 ..
@@ -736,6 +776,11 @@ impl Driver {
                     return;
                 };
                 self.peers.identified(peer);
+                let open = self.connections.entry(peer_id).or_default();
+                open.push((connection_id, now));
+                if now.duration_since(open[0].1) > REPLACE_AFTER {
+                    self.start_over(peer_id);
+                }
                 if let ConnectedPoint::Listener { send_back_addr, .. } = endpoint {
                     // One QUIC socket listens and dials, so the remote address is dialable.
                     self.swarm
@@ -749,9 +794,20 @@ impl Driver {
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
-                num_established: 0,
+                connection_id,
+                num_established,
                 ..
             } => {
+                let open = self.connections.entry(peer_id).or_default();
+                let oldest = open.first().is_some_and(|(id, _)| *id == connection_id);
+                open.retain(|(id, _)| *id != connection_id);
+                if num_established > 0 {
+                    if oldest {
+                        self.start_over(peer_id);
+                    }
+                    return;
+                }
+                self.connections.remove(&peer_id);
                 if let Some(peer) = PeerId::from_libp2p(&peer_id) {
                     self.peers.disconnected(peer, false, now);
                     self.emit(NodeEvent::PeerDisconnected(peer));
