@@ -168,6 +168,28 @@ impl Wire {
         }
     }
 
+    /// Lifts the partition between `a` and `b` only, both ways: other blocked pairs (an
+    /// adversary's faces kept to their halves) stay blocked.
+    pub fn join(&self, a: &[u16], b: &[u16]) {
+        let mut blocked = self.blocked.lock().unwrap();
+        for &x in a {
+            for &y in b {
+                blocked.remove(&(x, y));
+                blocked.remove(&(y, x));
+            }
+        }
+    }
+
+    /// Forgets every rule naming `port`, muted or partitioned: what a test does once the process
+    /// that had it is gone, since the system may give the port to the next process to bind.
+    pub fn forget(&self, port: u16) {
+        self.blocked
+            .lock()
+            .unwrap()
+            .retain(|&(x, y)| x != port && y != port);
+        self.muted.lock().unwrap().remove(&port);
+    }
+
     /// Lifts every partition.
     pub fn heal(&self) {
         self.blocked.lock().unwrap().clear();

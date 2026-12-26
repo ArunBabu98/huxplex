@@ -176,7 +176,7 @@ async fn g6_t1_a_two_faced_validator_cannot_split_the_chain() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0
     );
-    adversary.stop();
+    adversary.stop().await;
     stop_and_agree(nodes, target).await;
 }
 

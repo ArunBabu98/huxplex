@@ -1,25 +1,30 @@
-//! The live adversary of G6-T1 ([plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D16, D27): one validator's vote keys held directly, with no signer and so no guard, behind
-//! two network identities ("faces"), each confined by the shared [`Wire`] to one half of the
-//! honest validators.
+//! The live adversary of G6-T1 and the soak ([plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
+//! D16, D27, D32): one validator's vote keys held directly, with no signer and so no guard,
+//! behind two network identities ("faces"), each confined by the shared [`Wire`] to one half of
+//! the honest validators. It signs with the vote key of each height's epoch, so it follows
+//! rotations.
 //!
-//! | It sees | It does |
-//! |---|---|
-//! | an honest proposal at `(h, r)` | prevotes and precommits the block on face 0, `nil` on face 1: two double signs |
-//! | its own round-0 turn as leader, once synced | builds two valid blocks and proposes one per face, prevoting and precommitting each on its own face |
-//! | a `GetBlock` | answers with either of its blocks |
+//! What it does depends on its [`Strategy`], which the soak changes while it runs (G6-T1 keeps
+//! the first):
+//!
+//! | Strategy | On an honest proposal at `(h, r)` | As round-0 leader, once synced | On a `GetBlock` |
+//! |---|---|---|---|
+//! | [`Strategy::TwoFaced`] | prevotes and precommits the block on face 0, `nil` on face 1: two double signs | builds two valid blocks and proposes one per face, voting for each on its own face | answers with either of its blocks |
+//! | [`Strategy::Silent`] | nothing | nothing | no answer |
+//! | [`Strategy::StaleReplayer`] | keeps every consensus message it receives, and re-sends each to both faces [`REPLAY_AFTER`] later | nothing | answers |
+//! | [`Strategy::NilVoter`] | prevotes and precommits `nil` on both faces | nothing | answers |
 //!
 //! It follows the chain with `GetCommitted` from an honest peer of face 0, every 100 ms, so it
 //! can build on the real tip with the real certificate.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hux_consensus::{Tip, check_batch};
@@ -51,6 +56,49 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{Chain, NET, live::Wire, memory_ledger};
 
+/// How long the stale replayer holds a message before re-sending it.
+pub const REPLAY_AFTER: Duration = Duration::from_secs(2);
+
+/// Messages the stale replayer holds at most; past it, the oldest is dropped.
+const REPLAY_CAP: usize = 512;
+
+/// What the adversary does (the module documentation's table; plan D32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strategy {
+    TwoFaced,
+    Silent,
+    StaleReplayer,
+    NilVoter,
+}
+
+impl Strategy {
+    /// The soak's rotation, in order.
+    pub const ALL: [Strategy; 4] = [
+        Strategy::TwoFaced,
+        Strategy::Silent,
+        Strategy::StaleReplayer,
+        Strategy::NilVoter,
+    ];
+
+    fn from_u8(code: u8) -> Strategy {
+        Strategy::ALL[usize::from(code) % Strategy::ALL.len()]
+    }
+
+    fn code(self) -> u8 {
+        Strategy::ALL.iter().position(|&s| s == self).unwrap() as u8
+    }
+
+    /// The strategy's name, for a report (`Debug` output ignores width and alignment).
+    pub fn name(self) -> &'static str {
+        match self {
+            Strategy::TwoFaced => "TwoFaced",
+            Strategy::Silent => "Silent",
+            Strategy::StaleReplayer => "StaleReplayer",
+            Strategy::NilVoter => "NilVoter",
+        }
+    }
+}
+
 /// What the adversary did, for the test to check that it did attack.
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -58,12 +106,36 @@ pub struct Stats {
     pub equivocations: AtomicU64,
     /// Pairs of conflicting votes it sent.
     pub double_votes: AtomicU64,
+    /// Messages it re-sent late.
+    pub replays: AtomicU64,
+    /// `(height, round)`s it voted `nil` in, in both phases.
+    pub nil_votes: AtomicU64,
+    /// Proposals it read (all but the stale replayer, which holds every message unread): what
+    /// the two-faced and `nil`-voting strategies answer.
+    pub proposals: AtomicU64,
+}
+
+impl Stats {
+    /// The counts now: double votes, two-block proposals, replays, `nil` rounds, proposals read.
+    pub fn snapshot(&self) -> [u64; 5] {
+        [
+            &self.double_votes,
+            &self.equivocations,
+            &self.replays,
+            &self.nil_votes,
+            &self.proposals,
+        ]
+        .map(|count| count.load(Ordering::Relaxed))
+    }
 }
 
 /// A running adversary.
 pub struct Adversary {
     pub stats: Arc<Stats>,
     pub id: ValidatorId,
+    strategy: Arc<AtomicU8>,
+    ports: [u16; 2],
+    faces: [NodeHandle; 2],
     task: JoinHandle<()>,
 }
 
@@ -101,13 +173,17 @@ impl Adversary {
             keys.push(Keypair::generate(SignatureSchemeId::Dilithium2, *seed).unwrap());
         }
         let stats = Arc::new(Stats::default());
+        let strategy = Arc::new(AtomicU8::new(Strategy::TwoFaced.code()));
         let id = chain.keys[me].id;
+        let ports = [faces[0].listen_addr().port(), faces[1].listen_addr().port()];
+        let handles = [faces[0].clone(), faces[1].clone()];
         let mut ledger = memory_ledger();
         ledger.init_genesis(&chain.genesis).unwrap();
         let state = State {
-            vote_key: chain.keys[me].vote_key(0),
             chain,
+            me,
             id,
+            vote_keys: HashMap::new(),
             faces: [faces[0].clone(), faces[1].clone()],
             gossip_keys: [keys.remove(0), keys.remove(0)],
             ledger,
@@ -115,23 +191,58 @@ impl Adversary {
             blocks: HashMap::new(),
             proposed: BTreeSet::new(),
             voted: BTreeSet::new(),
+            held: VecDeque::new(),
+            strategy: strategy.clone(),
             stats: stats.clone(),
             sync_from,
         };
         let (e1, e0) = (events.pop().unwrap(), events.pop().unwrap());
         let task = tokio::spawn(state.run(e0, e1));
-        Adversary { stats, id, task }
+        Adversary {
+            stats,
+            id,
+            strategy,
+            ports,
+            faces: handles,
+            task,
+        }
     }
 
-    pub fn stop(self) {
+    /// Switches to `strategy`, from its next event on.
+    pub fn set_strategy(&self, strategy: Strategy) {
+        self.strategy.store(strategy.code(), Ordering::Relaxed);
+    }
+
+    /// Its two faces' ports: face `s` must stay cut off from the honest half it was not given,
+    /// so a test that restarts an honest node on a new port confines the faces again.
+    pub fn face_ports(&self) -> [u16; 2] {
+        self.ports
+    }
+
+    /// Has face `face` dial an honest node that restarted on a new port. Nothing else would:
+    /// the restarted node dials the nodes it is given, and the faces know only the addresses
+    /// they started with. Without it, the adversary loses each honest node at its first
+    /// restart, and a long soak ends with an adversary that reaches no one.
+    pub fn reach(&self, face: usize, (peer, addr): (PeerId, SocketAddr)) {
+        self.faces[face].dial(peer, addr).unwrap();
+    }
+
+    /// Stops the adversary, both faces' network nodes included (plan D33).
+    pub async fn stop(self) {
         self.task.abort();
+        for face in &self.faces {
+            face.shutdown().await;
+        }
     }
 }
 
 struct State {
     chain: Arc<Chain>,
+    /// Its position in `chain.keys`.
+    me: usize,
     id: ValidatorId,
-    vote_key: Keypair,
+    /// Its vote keys, by epoch, made as heights reach them.
+    vote_keys: HashMap<u64, Keypair>,
     faces: [NodeHandle; 2],
     gossip_keys: [Keypair; 2],
     ledger: Ledger<MemoryStore>,
@@ -139,6 +250,9 @@ struct State {
     blocks: HashMap<BlockId, Block>,
     proposed: BTreeSet<u64>,
     voted: BTreeSet<(u64, u32)>,
+    /// The stale replayer's messages, with when each arrived.
+    held: VecDeque<(Instant, Vec<u8>)>,
+    strategy: Arc<AtomicU8>,
     stats: Arc<Stats>,
     sync_from: PeerId,
 }
@@ -152,30 +266,65 @@ impl State {
                 Some(event) = e1.recv() => self.event(1, event).await,
                 _ = tick.tick() => {
                     self.sync().await;
-                    self.maybe_propose().await;
+                    match self.strategy() {
+                        Strategy::TwoFaced => self.maybe_propose().await,
+                        Strategy::StaleReplayer => self.replay().await,
+                        Strategy::Silent | Strategy::NilVoter => {}
+                    }
                 }
             }
         }
     }
 
+    fn strategy(&self) -> Strategy {
+        Strategy::from_u8(self.strategy.load(Ordering::Relaxed))
+    }
+
     async fn event(&mut self, side: usize, event: NodeEvent) {
+        let strategy = self.strategy();
         match event {
             NodeEvent::Gossip { message, .. } if message.topic == GossipTopic::consensus() => {
-                if let Ok(ConsensusMessage::Proposal(envelope)) =
+                if strategy == Strategy::StaleReplayer {
+                    if self.held.len() >= REPLAY_CAP {
+                        self.held.pop_front();
+                    }
+                    self.held
+                        .push_back((Instant::now(), message.payload.clone()));
+                    return;
+                }
+                let Ok(ConsensusMessage::Proposal(envelope)) =
                     ConsensusMessage::decode(&message.payload)
-                {
-                    let vote = envelope.pre_prepare();
-                    if vote.voter != self.id && self.voted.insert((vote.height, vote.round)) {
+                else {
+                    return;
+                };
+                self.stats.proposals.fetch_add(1, Ordering::Relaxed);
+                let vote = envelope.pre_prepare();
+                if vote.voter == self.id || !self.voted.insert((vote.height, vote.round)) {
+                    return;
+                }
+                let (h, r, block) = (vote.height, vote.round, vote.block_id);
+                match strategy {
+                    Strategy::TwoFaced => {
                         // The block to face 0, nil to face 1, in both voting phases.
-                        let (h, r, block) = (vote.height, vote.round, vote.block_id);
                         for phase in [VotePhase::Prepare, VotePhase::Commit] {
                             self.vote(0, h, r, phase, block).await;
                             self.vote(1, h, r, phase, BlockId::NIL).await;
                             self.stats.double_votes.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    Strategy::NilVoter => {
+                        for phase in [VotePhase::Prepare, VotePhase::Commit] {
+                            for face in 0..2 {
+                                self.vote(face, h, r, phase, BlockId::NIL).await;
+                            }
+                        }
+                        self.stats.nil_votes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Strategy::Silent | Strategy::StaleReplayer => {}
                 }
             }
+            // Silent: it answers nothing; the asker times out.
+            NodeEvent::BlockRequest { .. } if strategy == Strategy::Silent => {}
             NodeEvent::BlockRequest { request, id, .. } => {
                 let response = match request {
                     BlockRequest::GetBlock(block) => {
@@ -216,6 +365,21 @@ impl State {
                 return;
             }
             self.tip_commit = Some(entry.commit);
+        }
+    }
+
+    /// The stale replayer's turn: every held message older than [`REPLAY_AFTER`] is re-sent
+    /// to both faces, under its own transport key.
+    async fn replay(&mut self) {
+        while let Some((at, _)) = self.held.front() {
+            if at.elapsed() < REPLAY_AFTER {
+                break;
+            }
+            let (_, payload) = self.held.pop_front().unwrap();
+            for face in 0..2 {
+                self.publish_raw(face, payload.clone()).await;
+            }
+            self.stats.replays.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -264,32 +428,41 @@ impl State {
         self.stats.double_votes.fetch_add(2, Ordering::Relaxed);
     }
 
-    fn sign(&self, height: u64, round: u32, phase: VotePhase, block: BlockId) -> Vote {
+    /// Signs with the vote key of `height`'s epoch.
+    fn sign(&mut self, height: u64, round: u32, phase: VotePhase, block: BlockId) -> Vote {
         let suite = AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1);
-        Vote::sign(
-            &self.vote_key,
-            suite,
-            NET,
-            height,
-            round,
-            phase,
-            block,
-            self.id,
-        )
-        .unwrap()
+        let epoch = height / self.chain.epoch_heights;
+        let (chain, me) = (&self.chain, self.me);
+        let key = self
+            .vote_keys
+            .entry(epoch)
+            .or_insert_with(|| chain.keys[me].vote_key(epoch));
+        Vote::sign(key, suite, NET, height, round, phase, block, self.id).unwrap()
     }
 
-    async fn vote(&self, side: usize, height: u64, round: u32, phase: VotePhase, block: BlockId) {
+    async fn vote(
+        &mut self,
+        side: usize,
+        height: u64,
+        round: u32,
+        phase: VotePhase,
+        block: BlockId,
+    ) {
         let vote = self.sign(height, round, phase, block);
         self.publish(side, ConsensusMessage::Vote(vote)).await;
     }
 
     async fn publish(&self, side: usize, message: ConsensusMessage) {
+        self.publish_raw(side, message.encode()).await;
+    }
+
+    /// Publishes `payload` on face `side`, in an envelope under that face's transport key.
+    async fn publish_raw(&self, side: usize, payload: Vec<u8>) {
         let gossip = GossipMessage::sign(
             &self.gossip_keys[side],
             GossipTopic::consensus(),
             NET.as_str(),
-            message.encode(),
+            payload,
         )
         .unwrap();
         let _ = self.faces[side].publish(gossip).await;

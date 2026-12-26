@@ -29,7 +29,7 @@ use hux_crypto::{
 };
 use hux_network::{peer::PeerId, peers::Offence};
 use hux_node::{Caps, ConsensusStore, Effect, Engine, EngineConfig, Now, Timeouts};
-use hux_signer::{LocalSigner, keygen};
+use hux_signer::{LocalSigner, SignerError, keygen};
 use hux_state::{
     builder,
     ledger::{GenesisConfig, Ledger},
@@ -89,19 +89,20 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// Validator `i`'s keys, with a registration for `chain` signed now. SLH-DSA signing is
-    /// randomised, so two calls give two registrations, and two chain specs.
-    fn new(i: u8, chain: &ChainName) -> Keys {
+    /// Validator `i`'s keys, with a registration for `chain` signed now: `epochs` vote keys, each
+    /// for `epoch_heights` heights. SLH-DSA signing is randomised, so two calls give two
+    /// registrations, and two chain specs.
+    fn new(i: u8, chain: &ChainName, epoch_heights: u64, epochs: u64) -> Keys {
         let (master, transport_seed, peer) = Self::seeds(i);
         let identity =
             Keypair::generate_from_seed(SignatureSchemeId::SlhDsa128s, &[i; 48]).unwrap();
         let terms = RegistrationTerms {
             suite: AlgoSuite::new(SigRole::Identity, SuiteVersion::V1),
             chain: chain.clone(),
-            epoch_heights: EPOCH_HEIGHTS,
+            epoch_heights,
             transport: peer.id,
             vote_suite: qc_suite(),
-            vote_keys: keygen::vote_public_keys(&master, 0, EPOCHS).unwrap(),
+            vote_keys: keygen::vote_public_keys(&master, 0, epochs).unwrap(),
         };
         let registration = ValidatorRegistration::sign(&identity, NET, terms).unwrap();
         Self::with(registration, master, transport_seed, peer)
@@ -159,18 +160,30 @@ pub struct Chain {
     /// In `ValidatorId` order: the set's order, so `keys[i]` is `set.ids()[i]`.
     pub keys: Vec<Keys>,
     pub genesis: GenesisConfig,
+    /// Heights per vote-key epoch.
+    pub epoch_heights: u64,
+    /// The vote keys each validator registered, one per epoch from 0.
+    pub epochs: u64,
 }
 
 impl Chain {
-    /// `n` validators (identities `1..=n`), registered now, and a genesis giving each owner
-    /// its coins.
+    /// `n` validators (identities `1..=n`), registered now with [`EPOCHS`] keys of
+    /// [`EPOCH_HEIGHTS`] heights, and a genesis giving each owner its coins.
     pub fn new(n: u8, name: &str) -> Chain {
+        Self::with_epochs(n, name, EPOCH_HEIGHTS, EPOCHS)
+    }
+
+    /// As [`Chain::new`], with `epochs` vote keys of `epoch_heights` heights each: the soak's
+    /// short epochs, which make every validator rotate its vote key many times (D18, D32).
+    pub fn with_epochs(n: u8, name: &str, epoch_heights: u64, epochs: u64) -> Chain {
         let chain = ChainName::new(name).unwrap();
-        let keys: Vec<Keys> = (1..=n).map(|i| Keys::new(i, &chain)).collect();
+        let keys: Vec<Keys> = (1..=n)
+            .map(|i| Keys::new(i, &chain, epoch_heights, epochs))
+            .collect();
         let spec = ChainSpec::new(
             NET,
             chain,
-            EPOCH_HEIGHTS,
+            epoch_heights,
             keys.iter().map(|k| k.registration.clone()).collect(),
         )
         .unwrap();
@@ -195,6 +208,8 @@ impl Chain {
 
     fn assemble(spec: ChainSpec, mut keys: Vec<Keys>) -> Chain {
         keys.sort_by_key(|k| k.id);
+        let epoch_heights = spec.epoch_heights();
+        let epochs = keys[0].registration.terms().vote_keys.len() as u64;
         let set = Arc::new(ValidatorSet::from_spec(spec).unwrap());
         let genesis = GenesisConfig {
             suite: qc_suite(),
@@ -208,7 +223,13 @@ impl Chain {
             timestamp: GENESIS_MS / 1_000,
             chain_spec: Some(set.spec_id()),
         };
-        Chain { set, keys, genesis }
+        Chain {
+            set,
+            keys,
+            genesis,
+            epoch_heights,
+            epochs,
+        }
     }
 
     pub fn n(&self) -> usize {
@@ -232,10 +253,13 @@ impl Chain {
         let keys = &self.keys[i];
         let mut signer =
             LocalSigner::open(dir.join("signer.redb"), NET, keys.registration.clone()).unwrap();
-        for epoch in 0..EPOCHS {
-            signer
-                .import_key(epoch, &keygen::vote_seed(&keys.master, 0, epoch).unwrap())
-                .unwrap();
+        for epoch in 0..self.epochs {
+            // On a restart past a rotation, the signer refuses the keys it retired, as it must:
+            // those are skipped, and the rest imported (a key already held is a no-op).
+            match signer.import_key(epoch, &keygen::vote_seed(&keys.master, 0, epoch).unwrap()) {
+                Ok(()) | Err(SignerError::KeyRetired { .. }) => {}
+                Err(error) => panic!("importing epoch {epoch}'s key: {error}"),
+            }
         }
         signer
     }
