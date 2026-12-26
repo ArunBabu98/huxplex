@@ -577,8 +577,10 @@ fn inputs_that_change_nothing_say_why() {
 
 // ── Evidence ───────────────────────────────────────────────────────────────────────────────────
 
+/// D30 changed this test: a voter's first conflicting vote was dropped ("never counted"); it is
+/// now counted for the block it names, and only a later one is dropped.
 #[test]
-fn a_double_vote_is_reported_once_and_never_counted() {
+fn a_double_vote_is_reported_once_and_its_first_conflict_counted() {
     let (mut core, _) = core(0, H);
     feed(&mut core, [timeout(H, 0, Step::Propose)]);
     feed(&mut core, [vote(1, H, 0, PREVOTE, A)]);
@@ -590,25 +592,65 @@ fn a_double_vote_is_reported_once_and_never_counted() {
     assert_eq!(
         core.handle(vote(1, H, 0, PREVOTE, B)),
         Err(Ignored::ReportedConflict),
-        "reported once per slot, and a later conflict says it changed nothing"
+        "reported once per slot, and a third message is dropped"
     );
-    // Position 1's nil was not counted: two nil prevotes are not a quorum for nil, though
-    // three voters prevoted something.
-    let out = feed(
-        &mut core,
-        [vote(2, H, 0, PREVOTE, NIL), vote(3, H, 0, PREVOTE, NIL)],
+    assert_eq!(
+        core.handle(vote(1, H, 0, PREVOTE, NIL)),
+        Err(Ignored::Duplicate),
+        "the kept conflict, seen again"
     );
-    assert_eq!(out, vec![schedule(H, 0, Step::Prevote)]);
-    assert_eq!(core.step(), Step::Prevote);
+    // Position 1 voted twice but is one voter: with position 2, two voters prevoted something,
+    // short of the quorum that schedules timeoutPrevote (line 34).
+    assert_eq!(feed(&mut core, [vote(2, H, 0, PREVOTE, NIL)]), vec![]);
+    // Position 1's nil is counted: with position 3, three nil prevotes are a quorum for nil.
+    let out = feed(&mut core, [vote(3, H, 0, PREVOTE, NIL)]);
+    assert!(out.contains(&ask(H, 0, PRECOMMIT, NIL)), "{out:?}");
+    assert_eq!(core.step(), Step::Precommit);
 }
 
+/// G6-T1's stall (D30): this node holds a two-faced voter's `nil` precommit first; another node
+/// decided with that voter's precommit for the block. Counted, the conflict completes the same
+/// quorum here.
 #[test]
-fn a_second_proposal_from_the_leader_is_evidence_and_is_not_validated() {
+fn a_quorum_completed_by_an_equivocators_conflicting_precommit_decides() {
+    let (mut core, _) = core(0, H);
+    feed(&mut core, [propose(H, 0, A, None), verdict(A, true)]);
+    feed(&mut core, [vote(1, H, 0, PRECOMMIT, NIL)]);
+    let out = feed(&mut core, [vote(1, H, 0, PRECOMMIT, A)]);
+    assert!(
+        matches!(out.first(), Some(Output::Evidence(_))),
+        "the conflict is still evidence: {out:?}"
+    );
+    let out = feed(&mut core, [2, 3].map(|i| vote(i, H, 0, PRECOMMIT, A)));
+    let Some(Output::Decide(decision)) = out.last().cloned() else {
+        panic!("no decision: {out:?}");
+    };
+    assert_eq!(decision.block_id, A);
+    let commit = verify_qc(&set(), decision.commit, PRECOMMIT).unwrap();
+    assert_eq!(commit.qc().signers(), &[v(1), v(2), v(3)]);
+}
+
+/// D30 changed this test: a leader's second proposal was evidence only and never validated; it
+/// is now kept for line 49, so the ledger is asked about it, while the prevote still follows the
+/// first proposal.
+#[test]
+fn a_second_proposal_from_the_leader_is_evidence_and_can_be_decided() {
     let (mut core, _) = core(0, H);
     feed(&mut core, [propose(H, 0, A, None)]);
     let out = feed(&mut core, [propose(H, 0, B, None)]);
     assert!(
-        matches!(out.as_slice(), [Output::Evidence(Evidence::DoubleSign(d))] if d.phase() == VotePhase::PrePrepare),
+        matches!(out.as_slice(), [Output::Validate(b), Output::Evidence(Evidence::DoubleSign(d))] if *b == B && d.phase() == VotePhase::PrePrepare),
+        "{out:?}"
+    );
+    feed(&mut core, [verdict(A, true), verdict(B, true)]);
+    assert_eq!(
+        core.own_vote(0, PREVOTE),
+        Some(A),
+        "the first proposal is prevoted"
+    );
+    let out = feed(&mut core, [1, 2, 3].map(|i| vote(i, H, 0, PRECOMMIT, B)));
+    assert!(
+        matches!(out.last(), Some(Output::Decide(d)) if d.block_id == B),
         "{out:?}"
     );
 }

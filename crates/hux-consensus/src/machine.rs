@@ -139,7 +139,7 @@ pub enum Ignored {
     ProposalAsVote,
     #[error("a message seen before")]
     Duplicate,
-    /// Not counted, and the voter's conflict at this slot is already reported: nothing changes.
+    /// A third message for a slot whose conflict was already kept and reported: nothing changes.
     #[error("another conflicting message for a slot whose conflict was already reported")]
     ReportedConflict,
     #[error(
@@ -307,8 +307,10 @@ impl Core {
                 self.check_height(proposal.height())?;
                 let block_id = proposal.block_id();
                 let added = self.keeper.add_proposal(proposal);
-                // Only a kept proposal needs the ledger's verdict.
-                if matches!(added, Added::New) && !self.verdicts.contains_key(&block_id) {
+                // Only a kept proposal needs the ledger's verdict, a leader's conflicting one
+                // included: line 49 may decide it (D30).
+                let kept = matches!(added, Added::New | Added::Conflict { counted: true, .. });
+                if kept && !self.verdicts.contains_key(&block_id) {
                     self.verdicts.insert(block_id, None);
                     out.push(Output::Validate(block_id));
                 }
@@ -616,12 +618,19 @@ impl Core {
             Added::New | Added::Upgraded => Ok(()),
             Added::Duplicate => Err(Ignored::Duplicate),
             Added::Stale => Err(Ignored::Stale),
-            // The first conflict at a slot is evidence; a later one changes nothing.
-            Added::Conflict(Some(evidence)) => {
-                out.push(Output::Evidence(*evidence));
-                Ok(())
+            // The first conflict at a slot is evidence, and is counted (D30); a later one
+            // changes nothing.
+            Added::Conflict { evidence, counted } => {
+                let reported = evidence.is_some();
+                if let Some(evidence) = evidence {
+                    out.push(Output::Evidence(*evidence));
+                }
+                if counted || reported {
+                    Ok(())
+                } else {
+                    Err(Ignored::ReportedConflict)
+                }
             }
-            Added::Conflict(None) => Err(Ignored::ReportedConflict),
         }
     }
 

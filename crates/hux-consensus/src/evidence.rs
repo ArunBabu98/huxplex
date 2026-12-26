@@ -2,8 +2,9 @@
 //! §5; [plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D5, D22).
 //!
 //! Two verified votes from one validator for one `(height, round, phase)` with different blocks
-//! (`nil` included) convict it. The keeper keeps the first and counts only it; this module turns
-//! the pair into [`Evidence::DoubleSign`], **once** per slot, so a validator that keeps
+//! (`nil` included) convict it. The keeper keeps the first and the first conflicting one, and
+//! counts each for the block it names (plan D30); this module turns the pair into
+//! [`Evidence::DoubleSign`], **once** per slot, so a validator that keeps
 //! equivocating at one slot produces one piece of evidence, not one per message.
 //!
 //! Both votes already passed verification, so the evidence verifies with the set alone

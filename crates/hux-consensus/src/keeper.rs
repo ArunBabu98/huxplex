@@ -6,9 +6,23 @@
 //!
 //! Per round: the leader's proposal, and each voter's **first** prevote and precommit. A second
 //! message from one voter for one `(round, phase)` is a duplicate when it names the same block and
-//! a conflict when it does not: a conflict is not counted, and is reported once as evidence
-//! ([`crate::evidence`]). A proposal seen again with a proof-of-lock where the first copy had none
-//! replaces it: `vr` is outside the signed bytes, so a relayer may have stripped it.
+//! a conflict when it does not. The **first conflict** at a slot is reported as evidence
+//! ([`crate::evidence`]) and **kept and counted** for the block it names (plan D30); any later
+//! one is dropped, so a voter holds at most two messages per slot. A proposal seen again with a
+//! proof-of-lock where the first copy had none replaces it: `vr` is outside the signed bytes, so a
+//! relayer may have stripped it.
+//!
+//! # Why a conflict is counted (D30)
+//!
+//! A two-faced validator can send one honest node a precommit for a block and the others a
+//! precommit for `nil`. If the first node decides with it, the others, holding the `nil` first,
+//! would never see that quorum, and with only one validator ahead nothing makes them catch up:
+//! G6-T1 found exactly this stall. Counting the conflict is safe: two quorums of `2f + 1` in a set
+//! of `3f + 1` share `f + 1` voters, at least one of them honest, and an honest validator never
+//! votes twice in one slot, so no two conflicting quorums can form however equivocations are
+//! counted. Likewise a leader's second proposal is kept, but only for Algorithm 1's decision
+//! (line 49): the prevote and the polka (lines 22–36) follow the first proposal seen, as an honest
+//! node's would.
 //!
 //! # The bound
 //!
@@ -46,28 +60,52 @@ pub(crate) enum Added {
     Duplicate,
     /// Below the voter's highest future round: dropped (the module's bound).
     Stale,
-    /// A second, different message for one slot: not counted. The evidence, the first time
-    /// (boxed: two signed votes would make every `Added` that large).
-    Conflict(Option<Box<Evidence>>),
+    /// A second, different message for one slot. The first such is kept and counted (D30), and
+    /// its evidence returned (boxed: two signed votes would make every `Added` that large); a
+    /// later one is dropped.
+    Conflict {
+        evidence: Option<Box<Evidence>>,
+        counted: bool,
+    },
+}
+
+/// One phase's votes in one round: each voter's first, and its first conflicting one (D30).
+#[derive(Debug, Default)]
+struct PhaseVotes {
+    first: BTreeMap<ValidatorId, VerifiedVote>,
+    conflicting: BTreeMap<ValidatorId, VerifiedVote>,
+}
+
+impl PhaseVotes {
+    /// Every kept vote for `block_id`: at most one per voter, since a voter's two kept votes
+    /// name different blocks.
+    fn for_block(&self, block_id: BlockId) -> impl Iterator<Item = &VerifiedVote> {
+        self.first
+            .values()
+            .chain(self.conflicting.values())
+            .filter(move |v| v.vote().block_id == block_id)
+    }
 }
 
 /// One round's messages.
 #[derive(Debug, Default)]
 struct RoundVotes {
     proposal: Option<VerifiedProposal>,
-    prevotes: BTreeMap<ValidatorId, VerifiedVote>,
-    precommits: BTreeMap<ValidatorId, VerifiedVote>,
+    /// The leader's conflicting proposal, kept for the decision only (D30).
+    conflicting_proposal: Option<VerifiedProposal>,
+    prevotes: PhaseVotes,
+    precommits: PhaseVotes,
 }
 
 impl RoundVotes {
-    fn votes(&self, phase: VotePhase) -> &BTreeMap<ValidatorId, VerifiedVote> {
+    fn votes(&self, phase: VotePhase) -> &PhaseVotes {
         match phase {
             VotePhase::Commit => &self.precommits,
             _ => &self.prevotes,
         }
     }
 
-    fn votes_mut(&mut self, phase: VotePhase) -> &mut BTreeMap<ValidatorId, VerifiedVote> {
+    fn votes_mut(&mut self, phase: VotePhase) -> &mut PhaseVotes {
         match phase {
             VotePhase::Commit => &mut self.precommits,
             _ => &mut self.prevotes,
@@ -75,7 +113,22 @@ impl RoundVotes {
     }
 
     fn is_empty(&self) -> bool {
-        self.proposal.is_none() && self.prevotes.is_empty() && self.precommits.is_empty()
+        self.proposal.is_none()
+            && self.conflicting_proposal.is_none()
+            && self.prevotes.first.is_empty()
+            && self.precommits.first.is_empty()
+    }
+}
+
+/// A proposal arriving at a slot that holds `kept`: the same block (with a proof-of-lock where
+/// the kept copy had none, it replaces the copy), or not.
+fn same_proposal(slot: &mut Option<VerifiedProposal>, proposal: VerifiedProposal) -> Added {
+    match slot {
+        Some(kept) if kept.proof().is_none() && proposal.proof().is_some() => {
+            *slot = Some(proposal);
+            Added::Upgraded
+        }
+        _ => Added::Duplicate,
     }
 }
 
@@ -124,12 +177,27 @@ impl Keeper {
             return Added::Stale;
         }
         let votes = self.rounds.entry(round).or_default().votes_mut(phase);
-        match votes.get(&voter) {
-            Some(kept) if kept.vote().block_id == vote.vote().block_id => Added::Duplicate,
-            Some(kept) => Added::Conflict(self.detector.conflict(kept, &vote).map(Box::new)),
+        let block_id = vote.vote().block_id;
+        let Some(kept) = votes.first.get(&voter) else {
+            votes.first.insert(voter, vote);
+            return Added::New;
+        };
+        if kept.vote().block_id == block_id {
+            return Added::Duplicate;
+        }
+        match votes.conflicting.get(&voter) {
+            Some(second) if second.vote().block_id == block_id => Added::Duplicate,
+            Some(_) => Added::Conflict {
+                evidence: self.detector.conflict(kept, &vote).map(Box::new),
+                counted: false,
+            },
             None => {
-                votes.insert(voter, vote);
-                Added::New
+                let evidence = self.detector.conflict(kept, &vote).map(Box::new);
+                votes.conflicting.insert(voter, vote);
+                Added::Conflict {
+                    evidence,
+                    counted: true,
+                }
             }
         }
     }
@@ -140,24 +208,32 @@ impl Keeper {
         if !self.admit(leader, round) {
             return Added::Stale;
         }
-        let slot = &mut self.rounds.entry(round).or_default().proposal;
-        match slot {
-            Some(kept) if kept.block_id() == proposal.block_id() => {
-                if kept.proof().is_none() && proposal.proof().is_some() {
-                    *slot = Some(proposal);
-                    Added::Upgraded
-                } else {
-                    Added::Duplicate
-                }
+        let votes = self.rounds.entry(round).or_default();
+        let Some(kept) = &votes.proposal else {
+            votes.proposal = Some(proposal);
+            return Added::New;
+        };
+        if kept.block_id() == proposal.block_id() {
+            return same_proposal(&mut votes.proposal, proposal);
+        }
+        let evidence = self
+            .detector
+            .conflict(kept.verified_vote(), proposal.verified_vote())
+            .map(Box::new);
+        match &votes.conflicting_proposal {
+            Some(second) if second.block_id() == proposal.block_id() => {
+                same_proposal(&mut votes.conflicting_proposal, proposal)
             }
-            Some(kept) => Added::Conflict(
-                self.detector
-                    .conflict(kept.verified_vote(), proposal.verified_vote())
-                    .map(Box::new),
-            ),
+            Some(_) => Added::Conflict {
+                evidence,
+                counted: false,
+            },
             None => {
-                *slot = Some(proposal);
-                Added::New
+                votes.conflicting_proposal = Some(proposal);
+                Added::Conflict {
+                    evidence,
+                    counted: true,
+                }
             }
         }
     }
@@ -186,14 +262,14 @@ impl Keeper {
     /// Drops every message of `voter` at `round`.
     fn forget(&mut self, voter: ValidatorId, round: u32) {
         if let Some(votes) = self.rounds.get_mut(&round) {
-            votes.prevotes.remove(&voter);
-            votes.precommits.remove(&voter);
-            if votes
-                .proposal
-                .as_ref()
-                .is_some_and(|p| p.proposer() == voter)
-            {
-                votes.proposal = None;
+            for phase in [&mut votes.prevotes, &mut votes.precommits] {
+                phase.first.remove(&voter);
+                phase.conflicting.remove(&voter);
+            }
+            for slot in [&mut votes.proposal, &mut votes.conflicting_proposal] {
+                if slot.as_ref().is_some_and(|p| p.proposer() == voter) {
+                    *slot = None;
+                }
             }
             if votes.is_empty() {
                 self.rounds.remove(&round);
@@ -206,29 +282,30 @@ impl Keeper {
         self.rounds.get(&round)?.proposal.as_ref()
     }
 
-    /// Every kept proposal, by round.
+    /// Every kept proposal, by round, a leader's conflicting one included: what line 49 may
+    /// decide (D30).
     pub(crate) fn proposals(&self) -> impl Iterator<Item = (u32, &VerifiedProposal)> {
-        self.rounds
-            .iter()
-            .filter_map(|(round, votes)| Some((*round, votes.proposal.as_ref()?)))
-    }
-
-    /// Distinct voters whose `phase` vote at `round` is for `block_id` (`nil` included).
-    pub(crate) fn count(&self, round: u32, phase: VotePhase, block_id: BlockId) -> usize {
-        self.rounds.get(&round).map_or(0, |votes| {
-            votes
-                .votes(phase)
-                .values()
-                .filter(|v| v.vote().block_id == block_id)
-                .count()
+        self.rounds.iter().flat_map(|(round, votes)| {
+            [&votes.proposal, &votes.conflicting_proposal]
+                .into_iter()
+                .filter_map(move |p| Some((*round, p.as_ref()?)))
         })
     }
 
-    /// Distinct voters with any `phase` vote at `round`: Algorithm 1's `⟨…, ∗⟩`.
+    /// Distinct voters with a kept `phase` vote at `round` for `block_id` (`nil` included), a
+    /// voter's conflicting vote counted for the block it names (D30).
+    pub(crate) fn count(&self, round: u32, phase: VotePhase, block_id: BlockId) -> usize {
+        self.rounds
+            .get(&round)
+            .map_or(0, |votes| votes.votes(phase).for_block(block_id).count())
+    }
+
+    /// Distinct voters with any `phase` vote at `round`: Algorithm 1's `⟨…, ∗⟩`. A voter that
+    /// voted twice is one voter.
     pub(crate) fn count_any(&self, round: u32, phase: VotePhase) -> usize {
         self.rounds
             .get(&round)
-            .map_or(0, |votes| votes.votes(phase).len())
+            .map_or(0, |votes| votes.votes(phase).first.len())
     }
 
     /// The certificate of a quorum of `phase` votes for `block_id` at `round`, if there is one:
@@ -243,8 +320,7 @@ impl Keeper {
             .rounds
             .get(&round)?
             .votes(phase)
-            .values()
-            .filter(|v| v.vote().block_id == block_id)
+            .for_block(block_id)
             .map(|v| v.vote().clone())
             .collect();
         if votes.len() < self.quorum {

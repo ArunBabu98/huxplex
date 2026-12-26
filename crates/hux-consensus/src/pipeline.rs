@@ -25,7 +25,7 @@
 //! The pipeline remembers what it let through, by content, and drops a second copy before any
 //! signature work: re-gossip costs a lookup, not an ML-DSA verification. A **conflicting** vote
 //! (same voter and slot, another block) is not a duplicate: it is verified and passed on, so the
-//! core keeps the first and reports the pair as evidence (D5). The memory forgets heights below
+//! core reports the pair as evidence (D5) and counts both (D30). The memory forgets heights below
 //! `current − 1` and is emptied if it ever holds [`SEEN_CAP`] entries, which costs only
 //! re-verification.
 
