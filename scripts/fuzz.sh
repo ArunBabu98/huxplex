@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # G2b · E8 — fuzz every canonical decoder, and prove the fuzzing is real.
 # G4 · S10 — and the HuxVM and parallel-validation oracle targets, held to the same standard.
+# G6 · S10 — and the consensus core under fuzzer-chosen schedules (plan D32).
 #
 #   docs/18-implementation-plan/05-g2b-consensus-encoding.md, task E8:
 #   "cargo-fuzz targets — one per Codec::decode, wire types included — and a CI job running each
@@ -70,6 +71,7 @@ ORACLES=(
   "vm_validate|vm::validate|$VM_VECTORS|$VM_CANARY|vm_validate:accepted"
   "vm_execute|vm::execute|$VM_VECTORS|$VM_CANARY|vm_execute:exited"
   "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
+  "consensus_sim|consensus::sim|fuzz/seeds/consensus_sim/*.hex|fuzz/seeds/consensus_sim/*.hex|consensus_sim:decided"
 )
 
 # Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and
