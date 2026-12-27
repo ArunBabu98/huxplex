@@ -93,8 +93,8 @@ use std::{
 };
 
 use hux_consensus::{
-    Checked, Core, CoreError, Input, Output, Pipeline, Refusal as PipelineRefusal, Step, Timeout,
-    Tip, ValidatorSet, VoteRequest, verify_qc,
+    Checked, Core, CoreError, Ignored, Input, Output, Pipeline, Refusal as PipelineRefusal, Step,
+    Timeout, Tip, ValidatorSet, VoteRequest, verify_qc,
 };
 use hux_network::{peer::PeerId, peers::Offence, sync::committed_response};
 use hux_signer::{SignerError, Slot, VoteSigner};
@@ -924,6 +924,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.buffer(relay, checked);
             return Ok(());
         }
+        let memory = Pipeline::memory(&checked);
         let input = match checked {
             Checked::Proposal { proposal, header } => {
                 self.learn_sources(relay, &header);
@@ -938,12 +939,28 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             }
             Checked::Evidence(_) => unreachable!("evidence is kept above"),
         };
-        self.feed(now, input)
+        let Some(core) = &mut self.core else {
+            return Ok(());
+        };
+        match core.handle(input) {
+            Ok(outputs) => self.run(now, outputs),
+            // Dropped by the keeper's bound: forgotten, so its voter's next re-broadcast is
+            // checked again and counted once its round is kept (D38).
+            Err(Ignored::Stale) => {
+                self.pipeline.forget(memory);
+                Ok(())
+            }
+            Err(_ignored) => Ok(()),
+        }
     }
 
+    /// Holds a checked message until its height starts. A full buffer drops it, and the pipeline
+    /// forgets it, so a later copy can still be checked and held (D38).
     fn buffer(&mut self, relay: Option<PeerId>, checked: Checked) {
         if self.buffered.len() < MAX_BUFFERED {
             self.buffered.push((relay, checked));
+        } else {
+            self.pipeline.forget(Pipeline::memory(&checked));
         }
     }
 

@@ -187,6 +187,11 @@ G6-T4 tests them one by one:
   cost nothing (D26).
 - The duplicate memory forgets heights below `current − 1` and empties itself at 100,000
   entries (`SEEN_CAP`), which costs only re-verification.
+- A message let through but **not kept** is forgotten (D38): a vote the keeper drops at a lower
+  future round than its voter's highest (§5), and a message for the next height dropped by a full
+  buffer. Remembered, no copy of it could arrive again, and a round that needs it would never
+  complete: the soak held two honest validators at a round for good this way, the third a round
+  ahead. Forgetting costs a replayed message one verification, as any new message costs.
 - A **conflicting** vote (same voter and slot, another block) is not a duplicate: it is verified
   and passed on, so the core reports the pair as evidence and counts the first conflict (§5.4).
 
@@ -256,7 +261,8 @@ finds its block and envelope in the consensus store and re-broadcasts the **same
   messages per voter and slot. Without it, a two-faced validator could give one honest node a
   decision the others could never see.
 - Above the current round, only each voter's highest round is kept, so a Byzantine validator
-  cannot fill memory with future rounds.
+  cannot fill memory with future rounds. A vote dropped by this bound is forgotten by the
+  pipeline, so its voter's re-broadcast is counted once the round is reached (D38, §4.1).
 - A voter's two different votes at one slot are reported once as `Evidence::DoubleSign`.
 
 ## 6. Timing

@@ -310,6 +310,42 @@ fn a_duplicate_is_dropped_before_signature_work() {
     assert!(p.check(H, &bytes(signed(2, H, 0, PREVOTE, A))).is_ok());
 }
 
+/// A message the node did not keep is forgotten, so a later copy is checked again instead of
+/// refused as a duplicate (D38): what [`Pipeline::memory`] names is what [`Pipeline::check`]
+/// remembered, for a vote, a fresh proposal, a re-proposal with its proof-of-lock, and evidence.
+#[test]
+fn d38_a_forgotten_message_is_checked_again() {
+    let mut p = pipeline();
+    let messages = [
+        bytes(signed(1, H, 0, PREVOTE, A)),
+        envelope(leader(H, 0), 0, header(H, leader(H, 0)), None),
+        envelope(
+            leader(H, 2),
+            2,
+            header(H, leader(H, 0)),
+            Some((1, &[0, 1, 2])),
+        ),
+        ConsensusMessage::Evidence(Evidence::DoubleSign(
+            DoubleSign::new(signed(3, H, 0, PREVOTE, A), signed(3, H, 0, PREVOTE, B)).unwrap(),
+        ))
+        .encode(),
+    ];
+    for message in messages {
+        let checked = p.check(H, &message).expect("passes the first time");
+        assert_eq!(refused(&mut p, H, message.clone()), Refusal::Duplicate);
+        p.forget(Pipeline::memory(&checked));
+        assert_eq!(
+            p.check(H, &message).expect("checked again once forgotten"),
+            checked
+        );
+        assert_eq!(
+            refused(&mut p, H, message),
+            Refusal::Duplicate,
+            "remembered again"
+        );
+    }
+}
+
 #[test]
 fn a_pre_prepare_travels_only_in_an_envelope() {
     let lone = signed(leader(H, 0), H, 0, VotePhase::PrePrepare, A);

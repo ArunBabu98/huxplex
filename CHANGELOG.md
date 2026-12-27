@@ -216,6 +216,12 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
       either rule, rests a whole interval from the end of the last, so a peer that never answers
       cannot keep a node stopped.
+    - **D38** (`hux-consensus`, `hux-node`): found while diagnosing the macOS soak's stall. A
+      voter's vote at a round the node was about to reach could arrive after its vote at a
+      higher round; the vote keeper dropped it, as its bound drops a voter's lower future
+      rounds, while the pipeline remembered it, refusing every re-broadcast as a duplicate. A
+      message the node does not keep, dropped as stale or by a full buffer, is now forgotten by
+      the pipeline, so a later copy is checked and counted.
     - **Catch-up diagnostics** (`hux-node`): `Status` reports catch-ups started and those that
       moved nothing, whether one is running, and whether an undecided quorum is held; the soak's
       stall report and the gate tests' failures print them. G6-T4's wait for a new height fails

@@ -42,7 +42,7 @@ pub mod set;
 pub mod sync;
 
 pub use machine::{Core, CoreError, Decision, Ignored, Input, Output, Step, Timeout, VoteRequest};
-pub use pipeline::{Checked, Pipeline, Refusal};
+pub use pipeline::{Checked, Memory, Pipeline, Refusal};
 pub use qc::{
     EvidenceRefusal, ProposalRefusal, QcRefusal, VerifiedEvidence, VerifiedProposal, VerifiedQc,
     VerifiedVote, VoteRefusal, verify_evidence, verify_proposal, verify_qc, verify_vote,

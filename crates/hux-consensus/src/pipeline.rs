@@ -28,6 +28,16 @@
 //! core reports the pair as evidence (D5) and counts both (D30). The memory forgets heights below
 //! `current − 1` and is emptied if it ever holds [`SEEN_CAP`] entries, which costs only
 //! re-verification.
+//!
+//! A message let through but then **not kept** downstream must be forgotten, or no copy of it
+//! could ever arrive again: the core's keeper drops a vote at a lower future round than its
+//! voter's highest (the keeper's bound), and the node drops a message for the next height when its
+//! buffer is full. Such a vote can be the one a round needs, and its voter's re-broadcasts would
+//! all be refused here as duplicates (plan D38, found by the soak on the CI matrix: two honest
+//! validators held at a round for good, the third a round ahead). [`Pipeline::memory`] names what
+//! the pipeline remembers of a checked message, and [`Pipeline::forget`] drops it, so a later copy
+//! is verified and offered again. That costs a Byzantine voter's replayed message one
+//! verification, as any new message of its costs.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -132,6 +142,18 @@ impl Seen {
         }
     }
 
+    fn evidence(evidence: &Evidence) -> Self {
+        let Evidence::DoubleSign(double) = evidence;
+        let (a, b) = double.votes();
+        Seen::Evidence {
+            height: a.height,
+            round: a.round,
+            phase: u8::from(a.phase),
+            offender: a.voter,
+            blocks: (a.block_id, b.block_id),
+        }
+    }
+
     fn vote(v: &Vote) -> Self {
         Seen::Vote {
             height: v.height,
@@ -142,6 +164,11 @@ impl Seen {
         }
     }
 }
+
+/// What the pipeline remembers of a message it let through: give it back to
+/// [`Pipeline::forget`] when the message was not kept downstream (D38).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory(Seen);
 
 /// D10's pipeline for one validator set. See the module documentation.
 #[derive(Debug)]
@@ -180,15 +207,7 @@ impl Pipeline {
                 (seen, self.proposal(current, envelope)?)
             }
             ConsensusMessage::Evidence(evidence) => {
-                let Evidence::DoubleSign(double) = &evidence;
-                let (a, b) = double.votes();
-                let seen = Seen::Evidence {
-                    height: a.height,
-                    round: a.round,
-                    phase: u8::from(a.phase),
-                    offender: a.voter,
-                    blocks: (a.block_id, b.block_id),
-                };
+                let seen = Seen::evidence(&evidence);
                 self.fresh(&seen)?;
                 (seen, Checked::Evidence(self.evidence(current, evidence)?))
             }
@@ -198,6 +217,26 @@ impl Pipeline {
         }
         self.seen.insert(seen);
         Ok(checked)
+    }
+
+    /// What the pipeline remembers of `message`, as [`Self::check`] remembered it.
+    pub fn memory(message: &Checked) -> Memory {
+        Memory(match message {
+            Checked::Vote(vote) => Seen::vote(vote.vote()),
+            Checked::Proposal { proposal, .. } => Seen::Proposal {
+                height: proposal.height(),
+                round: proposal.round(),
+                block: proposal.block_id(),
+                valid_round: proposal.valid_round(),
+            },
+            Checked::Evidence(evidence) => Seen::evidence(evidence.evidence()),
+        })
+    }
+
+    /// Forgets a message it let through, so a later copy is checked again instead of refused as
+    /// a duplicate: for a message the node did not keep (D38).
+    pub fn forget(&mut self, memory: Memory) {
+        self.seen.remove(&memory.0);
     }
 
     /// Forgets messages below `height`: the window has moved past them.

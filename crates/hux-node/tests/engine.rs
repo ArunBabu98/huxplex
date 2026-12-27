@@ -13,6 +13,7 @@
 //! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
 //! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
 //! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
@@ -854,6 +855,54 @@ fn d37_an_undecided_quorum_catches_up_from_the_voters_after_a_wait() {
     assert_eq!(second.len(), 1);
     assert!(registered.contains(&second[0]));
     assert_ne!(second[0], first[0], "the turn moves on");
+}
+
+/// The soak found two honest validators held at a round for good, the third a round ahead (D38).
+/// The third's vote at the round they were about to reach had arrived after its vote at a higher
+/// one: the keeper dropped it, as its bound drops a voter's lower future round, while the
+/// pipeline remembered it, so every re-broadcast of it was refused as a duplicate. Here: voter X
+/// at round 2, then X's precommit at round 1 (dropped); the node skips to round 1, where A and B
+/// precommit, and X's precommit arrives again. Counted, it completes the round's `2f + 1`
+/// precommits, and the node moves on to round 2.
+#[test]
+fn d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let (a, b, x) = (others[0], others[1], others[2]);
+    let deliver = |verdict: &mut Verdict, v: usize, round: u32, phase: VotePhase| {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 1, round, phase, BlockId::NIL);
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    };
+    // X is two rounds ahead, and its round-1 precommit arrives after its round-2 prevote: the
+    // keeper drops it, below X's highest future round.
+    deliver(&mut verdict, x, 2, VotePhase::Prepare);
+    deliver(&mut verdict, x, 1, VotePhase::Commit);
+    assert_eq!(verdict.engine.status().round, Some(0));
+    // A at round 1 too: f + 1 validators above round 0, so the node skips to round 1.
+    deliver(&mut verdict, a, 1, VotePhase::Prepare);
+    assert_eq!(verdict.engine.status().round, Some(1), "skipped to round 1");
+    // A and B precommit at round 1, and X's precommit comes again, as its re-broadcast would.
+    deliver(&mut verdict, a, 1, VotePhase::Commit);
+    deliver(&mut verdict, b, 1, VotePhase::Commit);
+    deliver(&mut verdict, x, 1, VotePhase::Commit);
+    // Three precommits at round 1 start its precommit timeout; when it fires, round 2.
+    let later = Now {
+        mono: Duration::from_secs(5),
+        wall_ms: NOW.wall_ms,
+    };
+    verdict.engine.tick(later).unwrap();
+    assert!(
+        verdict.engine.status().round >= Some(2),
+        "held at round {:?}: the re-sent precommit was refused as a duplicate",
+        verdict.engine.status().round
+    );
 }
 
 #[test]
