@@ -21,7 +21,8 @@ pub mod node;
 pub mod store;
 
 pub use engine::{
-    ApplyError, Effect, Engine, EngineConfig, EngineError, Now, Status, Timeouts, refusal_kind,
+    ApplyError, Effect, Engine, EngineConfig, EngineError, Now, RoundVotes, Status, Timeouts,
+    refusal_kind,
 };
 pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
 pub use metrics::{BlockCost, Bytes, HeightCost, Meter, Report, Site, Verifications};

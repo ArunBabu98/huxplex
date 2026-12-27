@@ -678,6 +678,30 @@ impl Core {
         self.decision.as_ref()
     }
 
+    /// What the keeper holds at `round`: distinct prevoters, distinct precommitters, and whether
+    /// the round's leader's proposal is kept. For a node's diagnosis of a round that does not
+    /// end: which phase is short of `2f + 1`.
+    pub fn held(&self, round: u32) -> (usize, usize, bool) {
+        (
+            self.keeper.count_any(round, VotePhase::Prepare),
+            self.keeper.count_any(round, VotePhase::Commit),
+            self.keeper.proposal(round).is_some(),
+        )
+    }
+
+    /// Every kept `phase` vote at `round` as `(voter, block)`, a voter's conflicting vote after
+    /// its first. For a node's diagnosis: which voter a phase short of `2f + 1` lacks.
+    pub fn voters(&self, round: u32, phase: VotePhase) -> Vec<(ValidatorId, BlockId)> {
+        self.keeper.voters(round, phase)
+    }
+
+    /// The block of the leader's proposal at `round`, if kept, and the ledger's verdict on it
+    /// (`None` while unasked or unanswered). For a node's diagnosis.
+    pub fn proposal_verdict(&self, round: u32) -> Option<(BlockId, Option<bool>)> {
+        let block_id = self.keeper.proposal(round)?.block_id();
+        Some((block_id, self.verdict(block_id)))
+    }
+
     /// The block this validator asked to sign at `(round, phase)`, if any.
     pub fn own_vote(&self, round: u32, phase: VotePhase) -> Option<BlockId> {
         self.own.get(&(round, u8::from(phase))).copied()

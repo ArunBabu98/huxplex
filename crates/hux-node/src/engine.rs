@@ -213,6 +213,9 @@ pub enum Effect {
     Penalize { peer: PeerId, offence: Offence },
 }
 
+/// One phase's votes held at a round, as `(voter's index in the set, block)`: [`Status::voters`].
+pub type RoundVotes = Vec<(usize, BlockId)>;
+
 /// What the engine reports about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -248,6 +251,29 @@ pub struct Status {
     /// Whether a quorum of `Commit` votes for a block at the current height is held without a
     /// decision (D37).
     pub undecided_quorum: bool,
+    /// The core's step in its round, `None` between heights.
+    pub step: Option<Step>,
+    /// At the current round: distinct prevoters and precommitters held, and whether the
+    /// leader's proposal is held. A round that does not end shows which is short.
+    pub held: (usize, usize, bool),
+    /// Timeouts scheduled and not yet fired: none, with a phase short of `2f + 1`, means the
+    /// node waits on votes only.
+    pub timeouts_pending: usize,
+    /// Those timeouts as `(step, round, ms)`, `ms` from the last [`Engine::tick`] to the
+    /// deadline: one long overdue means the engine is not being ticked.
+    pub timers: Vec<(Step, u32, i64)>,
+    /// At the current round, the prevotes and precommits held, as `(voter's index in the set,
+    /// block)`: a phase short of `2f + 1` shows whose vote it lacks.
+    pub voters: (RoundVotes, RoundVotes),
+    /// The core's lock and valid value (Algorithm 1's `lockedRound/Value`, `validRound/Value`).
+    pub lock: Option<(u32, BlockId)>,
+    pub valid: Option<(u32, BlockId)>,
+    /// This node's own prevote and precommit at the current round, if asked.
+    pub own: (Option<BlockId>, Option<BlockId>),
+    /// The current round's proposal and the ledger's verdict on it.
+    pub proposal_verdict: Option<(BlockId, Option<bool>)>,
+    /// Bodies asked for and not yet held.
+    pub awaiting: usize,
 }
 
 /// Why the engine stopped. Each is a fault of this node, not of a peer: a store or signer
@@ -323,6 +349,8 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     proposals: BTreeMap<BlockId, (Vote, BlockHeader)>,
     /// Blocks the core asked to validate whose bodies are not held yet.
     awaiting: BTreeSet<BlockId>,
+    /// When [`Self::tick`] last ran, for [`Status::timers`].
+    last_tick: Duration,
     /// Checked messages for a height the core has not started, with who delivered them.
     buffered: Vec<(Option<PeerId>, Checked)>,
     /// Validators seen at the next height, and a peer that delivered one of their messages.
@@ -466,6 +494,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             sources: BTreeMap::new(),
             proposals: BTreeMap::new(),
             awaiting: BTreeSet::new(),
+            last_tick: now.mono,
             buffered: Vec::new(),
             ahead: BTreeMap::new(),
             commit_votes: BTreeMap::new(),
@@ -584,6 +613,52 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             catch_ups: self.catch_ups,
             catch_ups_empty: self.catch_ups_empty,
             undecided_quorum: self.decided_at.is_some(),
+            step: self.core.as_ref().map(Core::step),
+            held: self
+                .core
+                .as_ref()
+                .map_or((0, 0, false), |core| core.held(core.round())),
+            timeouts_pending: self.timers.len(),
+            timers: self
+                .timers
+                .iter()
+                .map(|((deadline, _), timeout)| {
+                    let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+                    (
+                        timeout.step,
+                        timeout.round,
+                        ms(*deadline) - ms(self.last_tick),
+                    )
+                })
+                .collect(),
+            voters: self.core.as_ref().map_or_else(Default::default, |core| {
+                let index = |voters: Vec<(ValidatorId, BlockId)>| {
+                    voters
+                        .into_iter()
+                        .map(|(voter, block)| {
+                            let at = self.set.ids().iter().position(|id| *id == voter);
+                            (at.unwrap_or(usize::MAX), block)
+                        })
+                        .collect()
+                };
+                (
+                    index(core.voters(core.round(), VotePhase::Prepare)),
+                    index(core.voters(core.round(), VotePhase::Commit)),
+                )
+            }),
+            lock: self.core.as_ref().and_then(Core::lock),
+            valid: self.core.as_ref().and_then(Core::valid),
+            own: self.core.as_ref().map_or((None, None), |core| {
+                (
+                    core.own_vote(core.round(), VotePhase::Prepare),
+                    core.own_vote(core.round(), VotePhase::Commit),
+                )
+            }),
+            proposal_verdict: self
+                .core
+                .as_ref()
+                .and_then(|core| core.proposal_verdict(core.round())),
+            awaiting: self.awaiting.len(),
         }
     }
 
@@ -612,6 +687,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// Lets time pass: fires every timeout that is due, starts the next height when
     /// `timeout_commit` has passed, and re-broadcasts when its interval has.
     pub fn tick(&mut self, now: Now) -> Result<(), EngineError> {
+        self.last_tick = now.mono;
         while let Some(entry) = self.timers.first_entry() {
             if entry.key().0 > now.mono {
                 break;

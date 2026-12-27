@@ -300,6 +300,20 @@ impl Keeper {
             .map_or(0, |votes| votes.votes(phase).for_block(block_id).count())
     }
 
+    /// Every kept `phase` vote at `round` as `(voter, block)`, by voter, a voter's conflicting
+    /// vote after its first: for a node's diagnosis of a round that does not end.
+    pub(crate) fn voters(&self, round: u32, phase: VotePhase) -> Vec<(ValidatorId, BlockId)> {
+        self.rounds.get(&round).map_or_else(Vec::new, |votes| {
+            let votes = votes.votes(phase);
+            votes
+                .first
+                .iter()
+                .chain(&votes.conflicting)
+                .map(|(voter, vote)| (*voter, vote.vote().block_id))
+                .collect()
+        })
+    }
+
     /// Distinct voters with any `phase` vote at `round`: Algorithm 1's `⟨…, ∗⟩`. A voter that
     /// voted twice is one voter.
     pub(crate) fn count_any(&self, round: u32, phase: VotePhase) -> usize {

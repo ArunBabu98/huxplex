@@ -222,6 +222,11 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       rounds, while the pipeline remembered it, refusing every re-broadcast as a duplicate. A
       message the node does not keep, dropped as stale or by a full buffer, is now forgotten by
       the pipeline, so a later copy is checked and counted.
+    - **Stall diagnostics** (`hux-consensus`, `hux-node`): `Status` also reports the core's
+      step, lock and valid value, its own votes at the round, the round's proposal and its
+      verdict, the bodies awaited, the prevotes and precommits held by voter, and each pending
+      timeout with when it is due; the soak's stall report prints them. They located D39 and
+      D40.
     - **Catch-up diagnostics** (`hux-node`): `Status` reports catch-ups started and those that
       moved nothing, whether one is running, and whether an undecided quorum is held; the soak's
       stall report and the gate tests' failures print them. G6-T4's wait for a new height fails
