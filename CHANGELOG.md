@@ -209,9 +209,18 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     cores (reproduced locally beside a CPU load):
     - **D37** (`hux-node`): G6-T3 stayed at height 0 on every runner. The next leader had missed
       a proposal while holding a quorum of `Commit` votes for its block; the core decides only
-      on a proposal, and the others waited for the leader in silence. Such a quorum, held one
-      catch-up interval without a decision, now starts a catch-up from the voters. A quorum
-      cannot be faked by a Byzantine minority, and a catch-up applies only certified blocks.
+      on a proposal, and the others waited for the leader in silence. Such a quorum, held a
+      re-broadcast and a catch-up interval without a decision, now starts a catch-up from the
+      voters' own transport peers. A quorum cannot be faked by a Byzantine minority, and a
+      catch-up applies only certified blocks. Amended after the first CI run with it: the wait
+      gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
+      either rule, rests a whole interval from the end of the last, so a peer that never answers
+      cannot keep a node stopped.
+    - **Catch-up diagnostics** (`hux-node`): `Status` reports catch-ups started and those that
+      moved nothing, whether one is running, and whether an undecided quorum is held; the soak's
+      stall report and the gate tests' failures print them. G6-T4's wait for a new height fails
+      after a minute with the node's status instead of hanging (the CI matrix waited 15 minutes
+      there once).
     - **The meter** (`hux-node`, D31): a validator's own vote, accepted by the network only after
       the validator had moved on, was counted at its current height when it kept no record for
       the vote's own (the genesis vote). G6-T5's observer counts it at the height it names, and
