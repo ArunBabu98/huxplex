@@ -1,5 +1,5 @@
 //! The engine — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D9, D11, D13, D14, D26, D39).
+//! D9, D11, D13, D14, D26, D39, D40).
 //!
 //! Where a validator's parts meet, without I/O: one height's [`Core`], the [`Ledger`], the
 //! signer, the [`Mempool`], the D10 [`Pipeline`] and the [`ConsensusStore`]. The engine takes
@@ -58,6 +58,18 @@
 //! adversary that never votes, where every round needs every honest validator, stalled on it
 //! (plan D39).
 //!
+//! # What is forwarded (D40)
+//!
+//! The network forwards a consensus message only once the engine has judged it
+//! ([`Engine::on_consensus`] returns the [`Propagation`]): what the pipeline lets through is
+//! forwarded; a copy it has seen is forwarded only when the envelope carrying it is signed by the
+//! validator that signed the vote or proposal, re-broadcasting it (below) for peers that missed
+//! it; everything else is withheld, at no one's cost. A valid gossip envelope can carry any
+//! message ever sent, re-signed by whoever re-sends it; forwarding those made every honest
+//! validator re-send an adversary's replays to every other, and in the soak their own votes
+//! waited behind that traffic in GossipSub's per-peer queue until they were dropped, with every
+//! connection up.
+//!
 //! # Gossip and a node behind (D26, D11)
 //!
 //! Every `rebroadcast` interval the engine re-publishes its own messages at the current height
@@ -109,7 +121,7 @@ use hux_consensus::{
     Checked, Core, CoreError, Ignored, Input, Output, Pipeline, Refusal as PipelineRefusal, Step,
     Timeout, Tip, ValidatorSet, VoteRequest, verify_qc,
 };
-use hux_network::{peer::PeerId, peers::Offence, sync::committed_response};
+use hux_network::{node::Propagation, peer::PeerId, peers::Offence, sync::committed_response};
 use hux_signer::{SignerError, Slot, VoteSigner};
 use hux_state::{
     StoreError,
@@ -748,20 +760,30 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// A consensus message from gossip: `bytes` is the gossip payload, `author` the peer whose
-    /// envelope signature carried it, `relay` the peer that delivered it.
+    /// envelope signature carried it, `relay` the peer that delivered it. Returns whether the
+    /// network should forward it (D40): a message the pipeline lets through is forwarded; a copy
+    /// it has seen is forwarded only when its envelope's author is the validator that signed
+    /// it, re-broadcasting it for peers that missed it (D26), never when someone else re-sends
+    /// it; anything else refused is withheld.
     pub fn on_consensus(
         &mut self,
         now: Now,
         author: PeerId,
         relay: PeerId,
         bytes: &[u8],
-    ) -> Result<(), EngineError> {
+    ) -> Result<Propagation, EngineError> {
         match self.check(bytes) {
-            Ok(checked) => self.accept(now, Some(relay), checked),
+            Ok(checked) => {
+                self.accept(now, Some(relay), checked)?;
+                Ok(Propagation::Forward)
+            }
             Err(refusal) => {
                 self.refused += 1;
                 *self.refused_by.entry(refusal_kind(&refusal)).or_default() += 1;
                 match refusal {
+                    PipelineRefusal::Duplicate if self.sent_by_signer(author, bytes) => {
+                        return Ok(Propagation::Forward);
+                    }
                     PipelineRefusal::Duplicate => {}
                     PipelineRefusal::OutsideWindow { height, current } => {
                         if height > current {
@@ -771,9 +793,24 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                     PipelineRefusal::Undecodable(_) => self.penalize(author, Offence::Malformed),
                     _ => self.penalize(author, Offence::InvalidSignature),
                 }
-                Ok(())
+                Ok(Propagation::Withhold)
             }
         }
+    }
+
+    /// Whether `author`, the peer whose envelope carried `bytes`, is the registered transport
+    /// peer of the validator that signed the vote or proposal in it: its own re-broadcast, not
+    /// a copy someone else re-sends (D40). Evidence names two signers and is anyone's to relay,
+    /// so a copy of it is never anyone's own.
+    fn sent_by_signer(&self, author: PeerId, bytes: &[u8]) -> bool {
+        let signer = match ConsensusMessage::decode(bytes) {
+            Ok(ConsensusMessage::Vote(vote)) => vote.voter,
+            Ok(ConsensusMessage::Proposal(envelope)) => envelope.pre_prepare().voter,
+            _ => return false,
+        };
+        self.set
+            .registration(&signer)
+            .is_some_and(|r| r.terms().transport == author.id)
     }
 
     /// A transaction from gossip. A refusal is the mempool's answer, not a fault.

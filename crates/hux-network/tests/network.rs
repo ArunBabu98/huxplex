@@ -10,6 +10,7 @@
 //! | **D28** | a peer that crashed and restarted on its key is heard again, while its dead connection lingers and once it times out |
 //! | **D35** | a peer that crashed while holding two connections, the per-peer limit, is heard again at once: the refusal of its new connection replaces the dead ones |
 //! | **D33** | `shutdown` stops a node though a clone of its handle lives on: its peers see it go, its events end, its clones are refused |
+//! | **D40** | on a judged topic a node forwards a message only when its application says so, and never one it withholds; other topics are forwarded as before |
 //!
 //! The attacker in G5-T3 and G5-T5 is a real libp2p peer with a valid Huxplex transport identity
 //! — the strongest adversary that can reach a node at all — built here from the public transport
@@ -34,7 +35,7 @@ use hux_crypto::{
 };
 use hux_network::{
     message::{DhtEntry, GossipMessage},
-    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle},
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, Propagation},
     peer::PeerId,
     peers::Offence,
     topic::GossipTopic,
@@ -1264,4 +1265,125 @@ async fn d33_shutdown_stops_a_node_though_a_clone_of_its_handle_lives_on() {
     tokio::time::timeout(Duration::from_secs(1), clone.shutdown())
         .await
         .expect("shutdown on a stopped node returns");
+}
+
+// ─── D40 — the application judges what is forwarded ──────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d40_a_judged_topic_is_forwarded_only_as_the_application_says() {
+    // relay ←→ bystander, and a publisher connected to the relay only. The relay judges the
+    // intents topic: it forwards what its application says to and withholds the rest.
+    let (relay, mut relay_events) = start_with(47, &[], None, |c| {
+        c.judged_topics = vec![GossipTopic::intents()];
+    })
+    .await;
+    let bystander = start(48, &[(relay.peer_id(), relay.listen_addr())], None).await;
+    let handles = [relay.clone(), bystander.0.clone()];
+    assert!(eventually(Duration::from_secs(10), || fully_connected(&handles)).await);
+    let seen = collect(vec![bystander.1]);
+
+    // The relay's application: forward what says so, withhold the rest, and note whether each
+    // message came with a judgement.
+    let judged = Arc::new(Mutex::new(Vec::new()));
+    let notes = judged.clone();
+    let answering = relay.clone();
+    tokio::spawn(async move {
+        while let Some(event) = relay_events.recv().await {
+            if let NodeEvent::Gossip {
+                message, judgement, ..
+            } = event
+            {
+                notes
+                    .lock()
+                    .unwrap()
+                    .push((message.payload.clone(), judgement.is_some()));
+                if let Some(judgement) = judgement {
+                    let propagation = if message.payload.starts_with(b"forward") {
+                        Propagation::Forward
+                    } else {
+                        Propagation::Withhold
+                    };
+                    answering.propagate(judgement, propagation).unwrap();
+                }
+            }
+        }
+    });
+
+    let (mut swarm, publisher) = attacker(49);
+    for topic in ["huxplex/intents", "huxplex/shard/0/blocks"] {
+        swarm
+            .behaviour_mut()
+            .gossipsub
+            .subscribe(&IdentTopic::new(topic))
+            .unwrap();
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let _log = run_attacker(swarm, rx);
+    tx.send(AttackerCommand::Dial(relay.peer_id(), relay.listen_addr()))
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            let h = relay.clone();
+            async move { h.connected_peers().await.unwrap().contains(&publisher) }
+        })
+        .await,
+        "the publisher never connected"
+    );
+
+    // What reached the bystander through the relay, by payload prefix.
+    let relayed = |prefix: &'static [u8]| {
+        let relay_id = relay.peer_id();
+        seen[0].lock().unwrap().iter().any(|e| {
+            matches!(e, NodeEvent::Gossip { message, propagated_by, .. }
+                if *propagated_by == relay_id && message.payload.starts_with(prefix))
+        })
+    };
+    // Each round withheld first, so a forwarded copy behind it shows the withheld one had its
+    // chance. GossipSub publishes to nobody until the relay is in the publisher's mesh: send
+    // until both forwarded kinds arrive.
+    let publish = |topic: GossipTopic, payload: String| {
+        let message = gossip(49, topic.clone(), payload.as_bytes());
+        tx.send(AttackerCommand::Publish(
+            topic.as_str().into(),
+            message.encode(),
+        ))
+        .unwrap();
+    };
+    let mut sent = 0u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(relayed(b"forward") && relayed(b"unjudged")) && tokio::time::Instant::now() < deadline {
+        publish(GossipTopic::intents(), format!("withhold {sent}"));
+        publish(GossipTopic::intents(), format!("forward {sent}"));
+        publish(GossipTopic::shard_blocks(0), format!("unjudged {sent}"));
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        relayed(b"forward"),
+        "a message judged Forward never crossed the relay ({sent} sent)"
+    );
+    assert!(
+        relayed(b"unjudged"),
+        "a message on a topic not judged never crossed the relay ({sent} sent)"
+    );
+    // Give a withheld message time to arrive, if it ever would.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !relayed(b"withhold"),
+        "a message judged Withhold crossed the relay"
+    );
+    // The relay's application saw the withheld messages, each with a judgement to answer, and
+    // the other topic's without one.
+    let judged = judged.lock().unwrap();
+    assert!(
+        judged
+            .iter()
+            .any(|(p, held)| p.starts_with(b"withhold") && *held)
+    );
+    assert!(
+        judged
+            .iter()
+            .filter(|(p, _)| p.starts_with(b"unjudged"))
+            .all(|(_, held)| !held)
+    );
 }

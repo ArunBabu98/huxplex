@@ -1,5 +1,5 @@
 //! The network driver — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D7, D11, D26, D39).
+//! D7, D11, D26, D39, D40).
 //!
 //! A [`Validator`] runs an [`Engine`] over `hux-network`'s [`Node`]: one tokio task owns the
 //! engine and carries out its effects, so the engine needs no lock and sees one event at a time.
@@ -12,7 +12,10 @@
 //! | [`Effect::Penalize`] | scores the offence in the node's peer table |
 //!
 //! Gossip on the consensus topic goes to [`Engine::on_consensus`] with the envelope's author and
-//! the relaying peer; on the mempool topic to [`Engine::on_transaction`]. Block requests are
+//! the relaying peer; on the mempool topic to [`Engine::on_transaction`]. The consensus topic is
+//! judged (D40): `hux-network` forwards a consensus message only once the driver hands it the
+//! engine's answer ([`NodeHandle::propagate`]), so a valid envelope re-sending a message the
+//! network already carried is not forwarded by honest validators. Block requests are
 //! answered from [`Engine::answer`]. Time is `tokio::time`'s; the engine is ticked at its own
 //! next deadline.
 //!
@@ -32,7 +35,7 @@ use std::{
 use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
 use hux_network::{
     message::GossipMessage,
-    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport},
+    node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport, Propagation},
     peer::PeerId,
     peers::PeerState,
     sync::{catch_up, fetch_block},
@@ -161,6 +164,8 @@ where
         let mut node_config = NodeConfig::new(network, transport(&transport_seed)?, listen);
         node_config.bootstrap = bootstrap;
         node_config.topics = vec![GossipTopic::consensus(), GossipTopic::shard_mempool(0)];
+        // Consensus messages are forwarded only once the engine has judged them (D40).
+        node_config.judged_topics = vec![GossipTopic::consensus()];
         node_config.heartbeat = heartbeat;
         node_config.datagram_filter = datagram_filter;
         let node = Node::start(node_config).await?;
@@ -377,11 +382,14 @@ where
                 message,
                 propagated_by,
                 verified_in,
+                judgement,
             } => {
                 self.engine.meter_mut().received(&message, verified_in);
+                // Only the consensus topic is judged; anything else held would be forwarded.
+                let mut propagation = Propagation::Forward;
                 if message.topic == GossipTopic::consensus() {
                     let author = PeerId::from_ml_dsa_pk(message.from.clone());
-                    self.engine.on_consensus(
+                    propagation = self.engine.on_consensus(
                         now(self.origin),
                         author,
                         propagated_by,
@@ -390,6 +398,10 @@ where
                 } else if message.topic == GossipTopic::shard_mempool(0) {
                     // A refused transaction is the mempool's answer, not a fault.
                     let _ = self.engine.on_transaction(&message.payload);
+                }
+                if let Some(judgement) = judgement {
+                    // Fails only if the network node has stopped, which its events report.
+                    let _ = self.node.propagate(judgement, propagation);
                 }
             }
             NodeEvent::BlockRequest { request, id, .. } => {

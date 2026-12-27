@@ -349,6 +349,20 @@ the transport's signed `GossipMessage` under `huxplex-{network}:gossip:huxplex/c
 (D24). A gossiped vote therefore carries two ML-DSA signatures: the vote's and the envelope's
 (measured by G6-T5).
 
+**What is forwarded (D40).** The consensus topic is judged ([05 §5](05-network-wire-protocol.md)):
+a validator forwards a consensus message only once its engine has judged it. A message the
+pipeline lets through is forwarded. A copy of one it has seen is forwarded only when the
+envelope carrying it is signed by the registered transport key of the validator that signed the
+vote or proposal inside, which is that validator re-broadcasting it (§9.3) for peers that missed
+it; a copy anyone else re-sends is withheld. A copy of evidence is never forwarded again: it
+names two signers and is anyone's to relay. Anything the pipeline refuses is withheld, at no
+peer's cost beyond the penalty its author already bears. Forwarding every valid envelope let one
+peer re-send old messages under its own signatures and have every honest validator relay them to
+every other: in the soak, with an adversary re-sending all it heard, honest validators' own votes
+waited behind that traffic in GossipSub's per-peer queue until GossipSub dropped them (a publish
+waits at most 5 s), with every connection up, and a round that needed every honest vote never
+completed.
+
 ### 9.2 Block bodies
 
 A body is fetched by `GetBlock` on `/huxplex/{network}/block/1.0.0` (libp2p request-response)

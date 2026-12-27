@@ -7,7 +7,13 @@
 //! - **Gossip.** Every message is decoded with the canonical codec and verified — descriptor,
 //!   role, context, signature — **before** it is accepted or forwarded (`validate_messages`).
 //!   Rejected messages are never forwarded, so a flood of garbage is not amplified (**G5-T3**);
-//!   the propagating peer is penalised. Message ids are SHAKE-256 of the envelope bytes: content
+//!   the propagating peer is penalised. On a topic in [`NodeConfig::judged_topics`], a message
+//!   whose envelope checks is held unforwarded until the application judges it
+//!   ([`NodeEvent::Gossip`]'s `judgement`, answered with [`NodeHandle::propagate`]): a valid
+//!   envelope can carry a payload the network has already delivered, re-sent under a new
+//!   signature, and only the application knows. Forwarding such replays let one peer make every
+//!   honest node re-send its traffic to every other, until their own messages waited behind it
+//!   long enough for GossipSub to drop them (G6 plan D40, found by the soak). Message ids are SHAKE-256 of the envelope bytes: content
 //!   addressed, so duplicates collapse and nothing is ever re-signed on forward (wire spec §5).
 //! - **DHT.** A record is stored only if it decodes as a [`DhtEntry`], verifies, belongs to this
 //!   node's network, **and** is keyed by its signer's own `PeerId` — so a record cannot be
@@ -39,6 +45,7 @@
 //! | Dial configs, accepted connections | see `transport::quic` and `transport::p2p` |
 //! | Block-protocol messages | a request ≤ 64 B, a response ≤ `MAX_BLOCK_RESPONSE_LEN`, [`crate::block::MAX_CONCURRENT_STREAMS`] streams per connection |
 //! | Inbound block requests awaiting an answer | [`MAX_PENDING_BLOCK_REQUESTS`]; beyond it a request is dropped, and its stream times out |
+//! | Gossip awaiting the application's judgement | GossipSub's message cache: a message not judged within its history window is never forwarded; one whose event was dropped is withheld at once |
 //!
 //! The command channel is unbounded: only the local application can write to it.
 //!
@@ -74,7 +81,7 @@
 //! both sides, dials the peers in its table that are not connected.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -147,6 +154,10 @@ pub struct NodeConfig {
     /// Events held for the application before new ones are dropped. A node must never grow
     /// without bound because its application stopped reading.
     pub event_buffer: usize,
+    /// Topics whose messages are forwarded only once the application says so (G6 plan D40):
+    /// each arrives with a [`Judgement`] to answer with [`NodeHandle::propagate`]. Messages on
+    /// other topics are forwarded as soon as their envelope checks.
+    pub judged_topics: Vec<GossipTopic>,
 }
 
 /// What a node knows of one peer ([`NodeHandle::peer_report`]).
@@ -192,8 +203,27 @@ impl NodeConfig {
             target_peers: 32,
             max_peers: 128,
             event_buffer: 4096,
+            judged_topics: Vec::new(),
         }
     }
+}
+
+/// A gossip message on a judged topic, held unforwarded until the application answers with
+/// [`NodeHandle::propagate`] (G6 plan D40). Unanswered, it is never forwarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judgement {
+    id: MessageId,
+    source: libp2p::PeerId,
+}
+
+/// The application's judgement of a held gossip message ([`Judgement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Propagation {
+    /// Forward it to the mesh: it is new, or its author sends it again.
+    Forward,
+    /// Do not forward it, and penalise no one: a copy already delivered, re-sent by someone
+    /// else, or a message the application refused (whose author it penalises itself).
+    Withhold,
 }
 
 /// What a node reports.
@@ -211,6 +241,9 @@ pub enum NodeEvent {
         /// How long checking the envelope's signature took, which the node did before handing
         /// it on: what an application reporting its verification cost counts (G6 · S9, D31).
         verified_in: Duration,
+        /// On a judged topic, the handle to say whether to forward it ([`Propagation`]); `None`
+        /// on other topics, already forwarded (G6 plan D40).
+        judgement: Option<Judgement>,
     },
     /// Something a peer sent was refused.
     Rejected {
@@ -274,6 +307,7 @@ enum Command {
         oneshot::Sender<Result<(), NodeError>>,
     ),
     Penalize(PeerId, Offence),
+    Propagate(Judgement, Propagation),
     /// Stop the driver, then answer: see [`NodeHandle::shutdown`]. Handled by `Driver::run`.
     Shutdown(oneshot::Sender<()>),
 }
@@ -384,6 +418,11 @@ impl Node {
             pending_requests: HashMap::new(),
             inbound: HashMap::new(),
             connections: HashMap::new(),
+            judged_topics: config
+                .judged_topics
+                .iter()
+                .map(|topic| topic.as_str().to_owned())
+                .collect(),
         };
         for (peer, addr) in config.bootstrap {
             driver.dial(peer, addr);
@@ -520,6 +559,18 @@ impl NodeHandle {
             .map_err(|_| NodeError::Stopped)
     }
 
+    /// Answers a held gossip message's [`Judgement`]: forward it to the mesh or withhold it
+    /// (G6 plan D40). A message judged after it left GossipSub's cache is not forwarded.
+    pub fn propagate(
+        &self,
+        judgement: Judgement,
+        propagation: Propagation,
+    ) -> Result<(), NodeError> {
+        self.commands
+            .send(Command::Propagate(judgement, propagation))
+            .map_err(|_| NodeError::Stopped)
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
@@ -625,6 +676,8 @@ struct Driver {
     inbound: HashMap<InboundId, ResponseChannel<BlockResponse>>,
     /// Each open connection to each peer and when it was established, oldest first.
     connections: HashMap<libp2p::PeerId, Vec<(ConnectionId, Instant)>>,
+    /// The topics whose messages wait for the application's judgement (D40).
+    judged_topics: HashSet<String>,
 }
 
 impl Driver {
@@ -649,9 +702,24 @@ impl Driver {
         }
     }
 
-    /// Hands an event to the application, or drops it if the application is not keeping up.
-    fn emit(&self, event: NodeEvent) {
-        let _ = self.events.try_send(event);
+    /// Hands an event to the application, or drops it if the application is not keeping up;
+    /// says which.
+    fn emit(&self, event: NodeEvent) -> bool {
+        self.events.try_send(event).is_ok()
+    }
+
+    /// Reports the application's judgement of a held gossip message to GossipSub (D40):
+    /// `Forward` accepts it, which forwards it to the mesh; `Withhold` ignores it, which drops it
+    /// and penalises no one. A message no longer in GossipSub's cache is left as it is.
+    fn judged(&mut self, judgement: &Judgement, propagation: Propagation) {
+        let acceptance = match propagation {
+            Propagation::Forward => MessageAcceptance::Accept,
+            Propagation::Withhold => MessageAcceptance::Ignore,
+        };
+        self.swarm
+            .behaviour_mut()
+            .gossipsub
+            .report_message_validation_result(&judgement.id, &judgement.source, acceptance);
     }
 
     /// The record this node holds for `key`, if it is valid.
@@ -779,6 +847,9 @@ impl Driver {
                 let _ = reply.send(result);
             }
             Command::Penalize(peer, offence) => self.penalize(peer, offence),
+            Command::Propagate(judgement, propagation) => {
+                self.judged(&judgement, propagation);
+            }
             // `run` stops on it before it gets here.
             Command::Shutdown(_) => {}
         }
@@ -1045,24 +1116,47 @@ impl Driver {
                     return;
                 };
                 let (acceptance, verdict) = if !self.peers.may_process(&source) {
-                    (MessageAcceptance::Ignore, None)
+                    (Some(MessageAcceptance::Ignore), None)
                 } else {
                     self.peers.active(source);
                     match self.check_gossip(&message.data, message.topic.as_str()) {
-                        Ok(checked) => (MessageAcceptance::Accept, Some(Ok(checked))),
-                        Err(offence) => (MessageAcceptance::Reject, Some(Err(offence))),
+                        // On a judged topic the application answers, through `propagate` (D40).
+                        Ok(checked) if self.judged_topics.contains(message.topic.as_str()) => {
+                            (None, Some(Ok(checked)))
+                        }
+                        Ok(checked) => (Some(MessageAcceptance::Accept), Some(Ok(checked))),
+                        Err(offence) => (Some(MessageAcceptance::Reject), Some(Err(offence))),
                     }
                 };
-                self.swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .report_message_validation_result(&message_id, &propagation_source, acceptance);
+                if let Some(acceptance) = acceptance {
+                    self.swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .report_message_validation_result(
+                            &message_id,
+                            &propagation_source,
+                            acceptance,
+                        );
+                }
                 match verdict {
-                    Some(Ok((message, verified_in))) => self.emit(NodeEvent::Gossip {
-                        message,
-                        propagated_by: source,
-                        verified_in,
-                    }),
+                    Some(Ok((message, verified_in))) => {
+                        let judgement = acceptance.is_none().then_some(Judgement {
+                            id: message_id,
+                            source: propagation_source,
+                        });
+                        let held = judgement.clone();
+                        let emitted = self.emit(NodeEvent::Gossip {
+                            message,
+                            propagated_by: source,
+                            verified_in,
+                            judgement,
+                        });
+                        // An event the application will never see is never judged: withhold it
+                        // now rather than leave it to age out of GossipSub's cache.
+                        if !emitted && let Some(judgement) = held {
+                            self.judged(&judgement, Propagation::Withhold);
+                        }
+                    }
                     Some(Err(offence)) => {
                         self.penalize(source, offence);
                         // The rejection just reported has updated GossipSub's score. If it has

@@ -231,6 +231,13 @@ the same `PeerId` as the restarted node. Test:
 - **Validate before forward.** A message is decoded, bound to its topic and network, and
   verified *before* it is accepted or relayed; a refused message is never forwarded, and the
   delivering peer is penalised (§3). This is what bounds amplification (**G5-T3**).
+- **Judged topics** (G6 plan D40). A valid envelope can carry a payload the network already
+  carried, re-signed by whoever re-sends it, and only the application can tell. On a topic the
+  application judges (`NodeConfig::judged_topics`; the validator judges `huxplex/consensus`), a
+  message whose envelope verifies is held unforwarded until the application answers: `Forward`
+  relays it to the mesh, `Withhold` drops it and penalises no one. A message unanswered while in
+  GossipSub's message cache is never forwarded, and one whose event the application could not
+  take is withheld at once. Other topics are forwarded once the envelope verifies, as above.
 - Max payload sizes per topic are governance parameters; the signing path already handles ≥64 KB
   payloads (tested).
 

@@ -14,6 +14,7 @@
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
+//! | a consensus message is forwarded when new, a copy only when its signer re-sends it, nothing refused (D40) | `d40_a_copy_is_forwarded_only_when_its_signer_sends_it` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
 //! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
@@ -29,7 +30,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
 use hux_consensus::verify_qc;
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
-use hux_network::{peer::PeerId, peers::Offence};
+use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
 use hux_node::{ConsensusStore, Effect, Engine, Now};
 use hux_state::{
     ledger::{Ledger, Proposal},
@@ -512,6 +513,59 @@ fn a_body_that_is_not_the_headers_costs_the_peer() {
     );
     // The right body still counts when it comes.
     assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+}
+
+/// D40: what the engine tells the network to forward. A vote or proposal the pipeline lets
+/// through is forwarded, whoever carried it; a copy of one is forwarded only when the envelope's
+/// author is the validator that signed it (its re-broadcast), and withheld when anyone else
+/// re-sends it; a message refused for what it is, or outside the window, is withheld.
+#[test]
+fn d40_a_copy_is_forwarded_only_when_its_signer_sends_it() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let judge = |verdict: &mut Verdict, author: usize, bytes: &[u8]| {
+        let (author, relay) = (chain.keys[author].peer, chain.keys[2].peer);
+        verdict
+            .engine
+            .on_consensus(NOW, author, relay, bytes)
+            .unwrap()
+    };
+    let leader = verdict.leader;
+    let (voter, other) = ((leader + 2) % 4, (leader + 3) % 4);
+    // A vote, first carried by someone else's envelope: new, so forwarded.
+    let vote = vote_bytes(&chain, voter, 1, 0, VotePhase::Prepare, BlockId::NIL);
+    assert_eq!(judge(&mut verdict, other, &vote), Propagation::Forward);
+    // A copy re-sent by its voter (a re-broadcast): forwarded. By anyone else: withheld.
+    assert_eq!(judge(&mut verdict, voter, &vote), Propagation::Forward);
+    assert_eq!(judge(&mut verdict, other, &vote), Propagation::Withhold);
+    // A proposal and its copies, the same way: its signer is the round's leader.
+    let block = verdict.block(verdict.genesis_certificate(3));
+    let keys = &chain.keys[leader];
+    let pre_prepare = Vote::sign(
+        &keys.vote_key(0),
+        qc_suite(),
+        NET,
+        1,
+        0,
+        VotePhase::PrePrepare,
+        block.id(),
+        keys.id,
+    )
+    .unwrap();
+    let proposal = ConsensusMessage::Proposal(
+        ProposalEnvelope::new(pre_prepare, None, None, block.header.clone()).unwrap(),
+    )
+    .encode();
+    assert_eq!(judge(&mut verdict, other, &proposal), Propagation::Forward);
+    assert_eq!(judge(&mut verdict, leader, &proposal), Propagation::Forward);
+    assert_eq!(judge(&mut verdict, other, &proposal), Propagation::Withhold);
+    // Refused for what it is, or outside the window: withheld, even from the voter itself.
+    assert_eq!(
+        judge(&mut verdict, voter, b"not a message"),
+        Propagation::Withhold
+    );
+    let far = vote_bytes(&chain, voter, 9, 0, VotePhase::Prepare, BlockId::NIL);
+    assert_eq!(judge(&mut verdict, voter, &far), Propagation::Withhold);
 }
 
 /// The fetches among `effects`, by block, with the peers each asks.

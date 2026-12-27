@@ -216,6 +216,14 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
       either rule, rests a whole interval from the end of the last, so a peer that never answers
       cannot keep a node stopped.
+    - **D40** (`hux-network`, `hux-node`; option C, chosen by the owner): after D39 the soak
+      still stalled under load in the stale replayer's cycle. Every honest validator forwarded
+      the adversary's replays, each a valid envelope it had signed around an old message, to
+      every other, and GossipSub, which queues a peer's own publishes behind its forwards,
+      dropped honest votes that waited 5 s. `hux-network` now holds messages on a judged topic
+      unforwarded until the application answers (`NodeConfig::judged_topics`,
+      `NodeHandle::propagate`); the validator judges the consensus topic, forwarding what its
+      engine accepts as new and a copy only when the validator that signed it re-sends it.
     - **D39** (`hux-network`, `hux-node`): the macOS soak stalled at its cycle with an adversary
       that never votes, where every round needs all three honest validators. A trace showed
       why: a block body was fetched from one source after another, each for the block

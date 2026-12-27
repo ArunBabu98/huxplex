@@ -110,7 +110,7 @@ exit criterion 3 needs is now measured; exporting it is G7's. What remains is G6
 
 **G6 (Q-BFT consensus) is built and green locally**; it closes when CI's three-architecture
 matrix runs the G6 gate suite green (standing rule #1). Tasks S1–S11 are done; S0, the spike, was
-not run, by the owner's choice. Tasks, decisions D1–D37 and evidence: the
+not run, by the owner's choice. Tasks, decisions D1–D40 and evidence: the
 [G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md). Foundations:
 [ADR-0026](../adr/0026-g6-consensus-foundations.md), which amends ADR-0004 and ADR-0014.
 
