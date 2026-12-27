@@ -1,5 +1,5 @@
 //! The network driver — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D7, D11, D26).
+//! D7, D11, D26, D39).
 //!
 //! A [`Validator`] runs an [`Engine`] over `hux-network`'s [`Node`]: one tokio task owns the
 //! engine and carries out its effects, so the engine needs no lock and sees one event at a time.
@@ -7,7 +7,7 @@
 //! | The engine asks | The driver does |
 //! |---|---|
 //! | [`Effect::PublishConsensus`], [`Effect::PublishTransaction`] | signs a gossip envelope with the transport key, publishes it on `huxplex/consensus` or `huxplex/shard/0/mempool` |
-//! | [`Effect::Fetch`] | asks each peer in turn with `GetBlock`, in a task of its own, and hands the first body back |
+//! | [`Effect::Fetch`] | asks every peer at once with `GetBlock` ([`fetch_block`]), each for at most `Timeouts::fetch_request`, in a task of its own, and hands back the first body that matches, or `None` when none did (D39) |
 //! | [`Effect::CatchUp`] | runs S5's [`catch_up`] with the peer, applying each block through the engine, and stops processing other events meanwhile (D11: a node behind stops voting while it syncs); each request waits at most `Timeouts::catch_up_request` (D36) |
 //! | [`Effect::Penalize`] | scores the offence in the node's peer table |
 //!
@@ -34,14 +34,14 @@ use hux_network::{
     message::GossipMessage,
     node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport},
     peer::PeerId,
-    peers::{Offence, PeerState},
-    sync::catch_up,
+    peers::PeerState,
+    sync::{catch_up, fetch_block},
     topic::GossipTopic,
     transport::socket::DatagramFilter,
 };
 use hux_signer::VoteSigner;
 use hux_state::{ledger::Ledger, store::StateStore};
-use hux_types::consensus::{Block, BlockId, BlockRequest, BlockResponse, Evidence, TxId};
+use hux_types::consensus::{Block, BlockId, Evidence, TxId};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -425,7 +425,8 @@ where
                     }
                     Effect::Fetch { block, from } => {
                         let fetched = returns.fetched.clone();
-                        tokio::spawn(fetch(self.node.clone(), block, from, fetched));
+                        let wait = self.engine.timeouts().fetch_request;
+                        tokio::spawn(fetch(self.node.clone(), block, from, wait, fetched));
                     }
                     Effect::Penalize { peer, offence } => {
                         // Only fails if the node has stopped, which the event stream reports.
@@ -477,26 +478,18 @@ where
     }
 }
 
-/// Asks each peer in turn for `block`'s body, and sends back the first one given.
+/// Asks every peer in `from` at once for `block`'s body, each for at most `wait`, and sends back
+/// the first one that matches, or `None` when none did, so the engine knows the fetch has ended
+/// (D39).
 async fn fetch(
     node: NodeHandle,
     block: BlockId,
     from: Vec<PeerId>,
+    wait: Duration,
     fetched: mpsc::UnboundedSender<Fetched>,
 ) {
-    for peer in from {
-        match node
-            .request_blocks(peer, BlockRequest::GetBlock(block))
-            .await
-        {
-            Ok(BlockResponse::Block(Some(body))) => {
-                let _ = fetched.send((Some(peer), block, Some(*body)));
-                return;
-            }
-            Ok(BlockResponse::Committed(_)) => {
-                let _ = node.penalize(peer, Offence::BadBlockResponse);
-            }
-            Ok(BlockResponse::Block(None)) | Err(_) => {}
-        }
-    }
+    let answer = fetch_block(&node, block, &from, wait).await;
+    let (peer, body) = answer.map_or((None, None), |(peer, body)| (Some(peer), Some(body)));
+    // Fails only once the driver has stopped, when no one waits for the body.
+    let _ = fetched.send((peer, block, body));
 }

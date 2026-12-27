@@ -1,5 +1,5 @@
 //! The engine — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D9, D11, D13, D14, D26).
+//! D9, D11, D13, D14, D26, D39).
 //!
 //! Where a validator's parts meet, without I/O: one height's [`Core`], the [`Ledger`], the
 //! signer, the [`Mempool`], the D10 [`Pipeline`] and the [`ConsensusStore`]. The engine takes
@@ -44,6 +44,19 @@
 //! consensus store ([`InvalidProposal`]). The record is for this operator and the research data,
 //! never gossiped: whether a block is valid depends on the ledger, so no other node could check it
 //! with the validator set alone, as it can a double sign.
+//!
+//! # Fetching a body (D26, D39)
+//!
+//! An envelope carries the header; the body is fetched ([`Effect::Fetch`]) from every source
+//! known at once: the peers that relayed the envelope, the builder's registered transport peer,
+//! and those of the validators whose vote named the block, who judged it and so held it. The
+//! first body that matches wins. Each request waits at most `fetch_request`, and a block is not
+//! fetched again while a fetch for it may still be running. Asking one source after another,
+//! each for the block protocol's 30 s, let one unreachable peer (cut off, or restarted on a new
+//! port) hold a body back for many rounds while another source held it, with a new request to
+//! that peer at every re-broadcast until its connection refused more: the soak's cycle with an
+//! adversary that never votes, where every round needs every honest validator, stalled on it
+//! (plan D39).
 //!
 //! # Gossip and a node behind (D26, D11)
 //!
@@ -152,13 +165,16 @@ pub struct Timeouts {
     /// How long one catch-up request waits for its answer (D36): what a peer that never
     /// answers costs a node behind, which votes on nothing while it syncs (D11).
     pub catch_up_request: Duration,
+    /// How long one body fetch waits for its answers (D39): a block is not fetched again while
+    /// a fetch for it may still be running.
+    pub fetch_request: Duration,
 }
 
 impl Timeouts {
-    /// The devnet's (D9, D14, D26, D36): propose 1 s + 0.5 s per round, prevote and precommit
-    /// 0.5 s + 0.25 s per round, 1 s between heights, re-broadcast every 2 s, a catch-up at most
-    /// every second, and 10 s for one catch-up request: a full batch, at most
-    /// `MAX_BLOCK_RESPONSE_LEN`, is about 7 s at 20 Mbit/s.
+    /// The devnet's (D9, D14, D26, D36, D39): propose 1 s + 0.5 s per round, prevote and
+    /// precommit 0.5 s + 0.25 s per round, 1 s between heights, re-broadcast every 2 s, a
+    /// catch-up at most every second, and 10 s for one catch-up request or body fetch: a full
+    /// batch or body, at most `MAX_BLOCK_RESPONSE_LEN`, is about 7 s at 20 Mbit/s.
     pub const DEVNET: Timeouts = Timeouts {
         propose: Duration::from_millis(1_000),
         propose_delta: Duration::from_millis(500),
@@ -168,6 +184,7 @@ impl Timeouts {
         rebroadcast: Duration::from_millis(2_000),
         catch_up: Duration::from_millis(1_000),
         catch_up_request: Duration::from_secs(10),
+        fetch_request: Duration::from_secs(10),
     };
 
     /// How long a timeout for `step` at `round` runs.
@@ -203,8 +220,10 @@ pub enum Effect {
     PublishConsensus(Vec<u8>),
     /// Publish this canonical transaction on the mempool topic.
     PublishTransaction(Vec<u8>),
-    /// Fetch `block`'s body with `GetBlock`, asking each peer in turn until one has it, and
-    /// hand the answer to [`Engine::on_block`].
+    /// Fetch `block`'s body with `GetBlock`, asking every peer in `from` at once, each for at
+    /// most [`Timeouts::fetch_request`], and hand the first body that matches the id to
+    /// [`Engine::on_block`], or `None` once every peer has answered without one or timed out
+    /// (D39).
     Fetch { block: BlockId, from: Vec<PeerId> },
     /// Catch up with `peer` (S5's catch-up), applying each block through
     /// [`Engine::apply_committed`], then call [`Engine::caught_up`].
@@ -311,7 +330,8 @@ pub enum ApplyError {
     Fault(String),
 }
 
-/// Where a proposed body can be fetched from, in the order to ask.
+/// Where a proposed body can be fetched from: the peers that relayed its envelope, the
+/// builder's registered transport peer, and those of validators whose vote named it (D39).
 #[derive(Debug, Default)]
 struct Sources {
     peers: Vec<PeerId>,
@@ -349,6 +369,8 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     proposals: BTreeMap<BlockId, (Vote, BlockHeader)>,
     /// Blocks the core asked to validate whose bodies are not held yet.
     awaiting: BTreeSet<BlockId>,
+    /// Fetches that may still be running, by block, with when each started (D39).
+    fetching: BTreeMap<BlockId, Duration>,
     /// When [`Self::tick`] last ran, for [`Status::timers`].
     last_tick: Duration,
     /// Checked messages for a height the core has not started, with who delivered them.
@@ -494,6 +516,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             sources: BTreeMap::new(),
             proposals: BTreeMap::new(),
             awaiting: BTreeSet::new(),
+            fetching: BTreeMap::new(),
             last_tick: now.mono,
             buffered: Vec::new(),
             ahead: BTreeMap::new(),
@@ -703,7 +726,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.start_height(now)?;
         }
         if self.next_rebroadcast <= now.mono {
-            self.rebroadcast()?;
+            self.rebroadcast(now)?;
             self.next_rebroadcast = now.mono + self.timeouts.rebroadcast;
         }
         if self
@@ -766,7 +789,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// The answer to a `GetBlock` asked by [`Effect::Fetch`]: `block` from `from`, `None` if
-    /// every peer asked said it had none.
+    /// every peer asked answered without one or timed out. Either way the fetch has ended, so
+    /// the block may be fetched again at the next re-broadcast (D39).
     pub fn on_block(
         &mut self,
         now: Now,
@@ -774,6 +798,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         id: BlockId,
         block: Option<Block>,
     ) -> Result<(), EngineError> {
+        self.fetching.remove(&id);
         let Some(block) = block else {
             return Ok(());
         };
@@ -947,6 +972,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.sources.clear();
         self.proposals.clear();
         self.awaiting.clear();
+        self.fetching.clear();
         self.ahead.clear();
         self.commit_votes.clear();
         self.decided_at = None;
@@ -1011,6 +1037,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             }
             Checked::Vote(vote) => {
                 self.count_commit(now, vote.vote());
+                self.learn_voter(vote.vote());
                 Input::Vote(vote)
             }
             Checked::Evidence(_) => unreachable!("evidence is kept above"),
@@ -1054,6 +1081,27 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             if Some(peer) != me && !sources.peers.contains(&peer) {
                 sources.peers.push(peer);
             }
+        }
+    }
+
+    /// A vote at the current height for a proposed block makes its voter's registered transport
+    /// peer a source of the body: a validator prevotes or precommits a block only once it has
+    /// judged it, which needs the body (D39). Only blocks whose envelope was seen gain sources,
+    /// so votes for blocks never proposed cost nothing.
+    fn learn_voter(&mut self, vote: &Vote) {
+        // `nil` needs no check: no envelope proposes it, so it has no sources.
+        if vote.voter == self.me {
+            return;
+        }
+        let Some(peer) = self.set.registration(&vote.voter).map(|r| PeerId {
+            id: r.terms().transport,
+        }) else {
+            return;
+        };
+        if let Some(sources) = self.sources.get_mut(&vote.block_id)
+            && !sources.peers.contains(&peer)
+        {
+            sources.peers.push(peer);
         }
     }
 
@@ -1173,7 +1221,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                     });
                 } else {
                     self.awaiting.insert(id);
-                    self.fetch(id);
+                    self.fetch(now, id);
                 }
             }
             Output::Schedule(timeout) => {
@@ -1408,20 +1456,34 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         checked
     }
 
-    fn fetch(&mut self, id: BlockId) {
+    /// Asks every known source for `id`'s body at once, unless a fetch for it may still be
+    /// running (D39). One fetch per block at a time: a peer that never answers would otherwise
+    /// gather a new request from every re-broadcast until its connection refuses more, and a
+    /// fetch that ended (its answer handed to [`Self::on_block`]) or outlived
+    /// [`Timeouts::fetch_request`] frees the block for the next one, with every source learnt
+    /// since.
+    fn fetch(&mut self, now: Now, id: BlockId) {
+        let running = self
+            .fetching
+            .get(&id)
+            .is_some_and(|started| now.mono < *started + self.timeouts.fetch_request);
+        if running {
+            return;
+        }
         let from: Vec<PeerId> = self
             .sources
             .get(&id)
             .map(|s| s.peers.clone())
             .unwrap_or_default();
         if !from.is_empty() {
+            self.fetching.insert(id, now.mono);
             self.effects.push(Effect::Fetch { block: id, from });
         }
     }
 
     /// Re-publishes own messages at the current height and own `Commit` votes at the tip's,
-    /// and asks again for bodies still missing (D26).
-    fn rebroadcast(&mut self) -> Result<(), EngineError> {
+    /// and asks again for bodies still missing (D26) whose last fetch has ended (D39).
+    fn rebroadcast(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
         let below = self
             .signer
@@ -1447,7 +1509,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             ));
         }
         for id in self.awaiting.clone() {
-            self.fetch(id);
+            self.fetch(now, id);
         }
         Ok(())
     }

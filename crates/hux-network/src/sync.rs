@@ -17,6 +17,17 @@
 //!
 //! The responder's side is [`committed_response`]: as many committed blocks as fit the response
 //! bound, from the height asked, at most as many as asked.
+//!
+//! # A proposed block's body (plan D39)
+//!
+//! [`fetch_block`] asks every source at once for one body (`GetBlock`), each for at most the
+//! caller's `request_timeout`, and returns the first that matches the id asked for. Asking one
+//! source after another let a peer that never answers, being cut off or restarted on a new port,
+//! hold the body back for the whole 30 s request timeout while the next source held it; a node
+//! that judges the body late prevotes `nil`, and when every honest validator's vote is needed,
+//! the round is lost (the G6 soak's stall). A body whose id or `tx_root` is not the one asked for
+//! costs its sender [`Offence::BadBlockResponse`] and the fetch waits for the others; silence and
+//! "none" cost nothing.
 
 use std::{fmt::Display, time::Duration};
 
@@ -24,7 +35,8 @@ use hux_consensus::{SyncRefusal, Tip, ValidatorSet, VerifiedQc, check_batch};
 use hux_types::{
     codec::to_canonical,
     consensus::{
-        BlockRequest, BlockResponse, CommittedBlock, MAX_BLOCK_RESPONSE_LEN, MAX_COMMITTED_BATCH,
+        Block, BlockId, BlockRequest, BlockResponse, CommittedBlock, MAX_BLOCK_RESPONSE_LEN,
+        MAX_COMMITTED_BATCH,
     },
 };
 
@@ -120,6 +132,49 @@ pub async fn catch_up<E: Display>(
             applied += 1;
         }
     }
+}
+
+/// Fetches `block`'s body from every peer in `from` at once, each request waiting at most
+/// `request_timeout`, and returns the first body whose id and `tx_root` are `block`'s, with the
+/// peer that sent it; `None` once every peer has answered without one or timed out. A peer whose
+/// answer is a wrong body or a batch is penalised ([`Offence::BadBlockResponse`]) and the others
+/// are still awaited. The requests still running when a body is found are dropped (plan D39).
+pub async fn fetch_block(
+    node: &NodeHandle,
+    block: BlockId,
+    from: &[PeerId],
+    request_timeout: Duration,
+) -> Option<(PeerId, Block)> {
+    let mut asks = tokio::task::JoinSet::new();
+    for &peer in from {
+        let node = node.clone();
+        asks.spawn(async move {
+            let request = node.request_blocks(peer, BlockRequest::GetBlock(block));
+            (peer, tokio::time::timeout(request_timeout, request).await)
+        });
+    }
+    while let Some(joined) = asks.join_next().await {
+        // A request task only ends by returning: none is aborted while the set is held.
+        let Ok((peer, answer)) = joined else {
+            continue;
+        };
+        match answer {
+            Ok(Ok(BlockResponse::Block(Some(body)))) => {
+                if body.id() == block && body.compute_tx_root() == body.header.tx_root {
+                    // Dropping the set aborts the requests still running.
+                    return Some((peer, *body));
+                }
+                // Fails only if the node has stopped, which ends the fetch's purpose anyway.
+                let _ = node.penalize(peer, Offence::BadBlockResponse);
+            }
+            Ok(Ok(BlockResponse::Committed(_))) => {
+                let _ = node.penalize(peer, Offence::BadBlockResponse);
+            }
+            // "None", a failed request or silence: nothing proven, nothing penalised.
+            Ok(Ok(BlockResponse::Block(None)) | Err(_)) | Err(_) => {}
+        }
+    }
+    None
 }
 
 /// The answer to `GetCommitted { from, max }`: the committed blocks `get` yields from `from` on,

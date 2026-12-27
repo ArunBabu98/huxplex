@@ -277,6 +277,7 @@ Timeouts are node configuration, local timers, never consensus data (D8, D9):
 | re-broadcast (§9.3) | fixed | 2 s |
 | catch-up retry (§9.4) | fixed | 1 s |
 | one catch-up request (§9.4, D36) | fixed | 10 s |
+| one body fetch (§9.2, D39) | fixed | 10 s |
 
 - **Empty blocks are produced** (D14): after `timeout_commit` the leader proposes whatever the
   mempool holds, possibly nothing.
@@ -350,10 +351,21 @@ the transport's signed `GossipMessage` under `huxplex-{network}:gossip:huxplex/c
 
 ### 9.2 Block bodies
 
-A body is fetched by `GetBlock` on `/huxplex/{network}/block/1.0.0` (libp2p request-response,
-30 s request timeout), from the peer that relayed its envelope, then from the proposer's
-registered transport peer. A body whose id or `tx_root` is not the header's costs the sender
-`BadBlockResponse`. Fetched bodies are not persisted: they can be fetched again (D26).
+A body is fetched by `GetBlock` on `/huxplex/{network}/block/1.0.0` (libp2p request-response)
+from **every source at once** (D39): the peers that relayed its envelope, the proposer's
+registered transport peer, and the registered transport peers of validators whose prevote or
+precommit named the block, since a validator votes for a block only once it has judged it. Each
+request waits at most `fetch_request` (devnet 10 s), not the protocol's 30 s, and the first body
+whose id and `tx_root` are the header's is taken; the requests still running are dropped. A body
+that is not the header's costs its sender `BadBlockResponse`, and the fetch waits for the other
+sources; "none" and silence cost nothing. A node runs one fetch per block at a time, asked again
+at the next re-broadcast once the last ended or outlived `fetch_request`. Fetched bodies are not
+persisted: they can be fetched again (D26).
+
+Asking one source after another, each for 30 s, let a source that was cut off or had restarted
+hold a body back for many rounds while another source held it: a body judged after the propose
+timeout earns a `nil` prevote, and the soak's stall was the round lost each time, in its cycle
+where an adversary that never votes makes every honest vote necessary.
 
 ### 9.3 Re-broadcast
 
@@ -471,7 +483,7 @@ same constants on `x86_64`, `aarch64` Linux and `arm64` macOS.
 | buffered next-height messages | 4,096 | `MAX_BUFFERED` |
 | committed blocks per catch-up request | 1..=64 | `MAX_COMMITTED_BATCH` |
 | consensus message | ≤ 2 MiB | `MAX_CONSENSUS_MESSAGE_LEN` |
-| block request timeout | 30 s; a catch-up request waits at most `Timeouts::catch_up_request` (D36) | `block::REQUEST_TIMEOUT` |
+| block request timeout | 30 s; a catch-up request waits at most `Timeouts::catch_up_request` (D36), a body fetch `Timeouts::fetch_request` (D39) | `block::REQUEST_TIMEOUT` |
 | devnet timeouts | §6 | `Timeouts::DEVNET` |
 | devnet mempool | 8,192 transactions or 64 MiB | `Caps::DEVNET` |
 

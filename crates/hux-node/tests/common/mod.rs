@@ -68,6 +68,7 @@ pub const FAST: Timeouts = Timeouts {
     rebroadcast: Duration::from_millis(500),
     catch_up: Duration::from_millis(200),
     catch_up_request: Duration::from_secs(2),
+    fetch_request: Duration::from_secs(2),
 };
 
 fn tx_suite() -> AlgoSuite {
@@ -355,6 +356,8 @@ pub enum Delivery {
         hux_types::consensus::BlockId,
         Box<hux_types::consensus::Block>,
     ),
+    /// A fetch that ended without a body: every peer asked had none or was cut off (D39).
+    NoBlock(hux_types::consensus::BlockId),
 }
 
 /// Engines over an in-process bus on virtual time: every message is delivered in the order it
@@ -465,9 +468,13 @@ impl<S: StateStore> Harness<S> {
                                 _ => None,
                             }
                         });
-                        if let Some((j, body)) = answer {
-                            self.queue
-                                .push_back((i, j, Delivery::Block(block, Box::new(body))));
+                        // Either way the driver reports the fetch's end, as `node.rs` does (D39).
+                        match answer {
+                            Some((j, body)) => {
+                                self.queue
+                                    .push_back((i, j, Delivery::Block(block, Box::new(body))))
+                            }
+                            None => self.queue.push_back((i, i, Delivery::NoBlock(block))),
                         }
                     }
                     Effect::CatchUp { peer } => self.catch_up(i, peer),
@@ -535,6 +542,7 @@ impl<S: StateStore> Harness<S> {
                     Delivery::Block(id, block) => {
                         engine.on_block(now, Some(peer), id, Some(*block)).unwrap();
                     }
+                    Delivery::NoBlock(id) => engine.on_block(now, None, id, None).unwrap(),
                 }
                 self.drain(to);
             }

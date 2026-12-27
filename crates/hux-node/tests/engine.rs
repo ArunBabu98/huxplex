@@ -13,6 +13,7 @@
 //! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
 //! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
@@ -511,6 +512,85 @@ fn a_body_that_is_not_the_headers_costs_the_peer() {
     );
     // The right body still counts when it comes.
     assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+}
+
+/// The fetches among `effects`, by block, with the peers each asks.
+fn fetches(effects: &[Effect]) -> Vec<(BlockId, Vec<PeerId>)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Fetch { block, from } => Some((*block, from.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D39: a body is asked of every source at once (the relay, the builder, and validators whose
+/// vote named the block), and asked again only once the last fetch ended or outlived
+/// `fetch_request`, never at every re-broadcast while one may be running.
+#[test]
+fn d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    // The helper checks the first fetch: from the relay, who is also the builder.
+    verdict.propose(&block);
+    let leader = chain.keys[verdict.leader].peer;
+    let (voter, other) = ((verdict.leader + 2) % 4, (verdict.leader + 3) % 4);
+    let deliver = |verdict: &mut Verdict, v: usize, id: BlockId| {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, id);
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    };
+    // A prevote for the block makes its voter a source; a prevote for a block never proposed
+    // makes no one a source of anything.
+    deliver(&mut verdict, voter, block.id());
+    deliver(&mut verdict, other, BlockId([7; 32]));
+    let at = |ms: u64| Now {
+        mono: Duration::from_millis(ms),
+        wall_ms: NOW.wall_ms + ms,
+    };
+    // Re-broadcasts while the first fetch may still run ask for nothing.
+    let rebroadcast = common::FAST.rebroadcast.as_millis() as u64;
+    let bound = common::FAST.fetch_request.as_millis() as u64;
+    let mut ms = rebroadcast;
+    while ms < bound {
+        verdict.engine.tick(at(ms)).unwrap();
+        assert_eq!(
+            fetches(&verdict.engine.take_effects()),
+            vec![],
+            "fetched again at {ms} ms, while the first fetch may still run"
+        );
+        ms += rebroadcast;
+    }
+    // Past the bound, the next re-broadcast asks every source learnt, the voter included.
+    verdict.engine.tick(at(ms)).unwrap();
+    let sources = vec![leader, chain.keys[voter].peer];
+    assert_eq!(
+        fetches(&verdict.engine.take_effects()),
+        vec![(block.id(), sources.clone())]
+    );
+    // That fetch ends without a body: the next re-broadcast asks again, without waiting out the
+    // bound.
+    verdict
+        .engine
+        .on_block(at(ms), None, block.id(), None)
+        .unwrap();
+    ms += rebroadcast;
+    verdict.engine.tick(at(ms)).unwrap();
+    assert_eq!(
+        fetches(&verdict.engine.take_effects()),
+        vec![(block.id(), sources)]
+    );
+    // The body, when it comes, is judged as ever (too late to prevote for: the propose timeout
+    // fired long ago, so the prevote was `nil`).
+    verdict.deliver(block.id(), block.clone());
+    let status = verdict.engine.status();
+    assert_eq!(status.awaiting, 0, "the body is held");
+    assert_eq!(status.proposal_verdict, Some((block.id(), Some(true))));
 }
 
 #[test]

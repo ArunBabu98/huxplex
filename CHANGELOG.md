@@ -216,6 +216,16 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
       either rule, rests a whole interval from the end of the last, so a peer that never answers
       cannot keep a node stopped.
+    - **D39** (`hux-network`, `hux-node`): the macOS soak stalled at its cycle with an adversary
+      that never votes, where every round needs all three honest validators. A trace showed
+      why: a block body was fetched from one source after another, each for the block
+      protocol's 30 s, so a source that was cut off or had restarted held the body back for
+      many rounds while another source held it, and each late body cost a round, judged after
+      the propose timeout. Every re-broadcast added a request to the same silent peer until its
+      connection refused more. `sync::fetch_block` now asks every source at once, each request
+      bounded by the new `Timeouts::fetch_request`, and takes the first body that matches; the
+      engine runs one fetch per block at a time and adds as sources the validators whose vote
+      named the block, who judged it and so held its body.
     - **D38** (`hux-consensus`, `hux-node`): found while diagnosing the macOS soak's stall. A
       voter's vote at a round the node was about to reach could arrive after its vote at a
       higher round; the vote keeper dropped it, as its bound drops a voter's lower future

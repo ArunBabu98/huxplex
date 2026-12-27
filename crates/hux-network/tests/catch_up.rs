@@ -13,6 +13,8 @@
 //! | a short certificate stops the catch-up by name and costs the server | `a_bad_certificate_is_refused_and_the_peer_penalised` |
 //! | a block the ledger refuses, though certified, stops it at that height | `a_block_the_ledger_refuses_is_not_applied` |
 //! | a peer that never answers costs one request timeout, not the protocol's 30 s, and no penalty (D36) | `d36_a_silent_peer_costs_one_request_timeout` |
+//! | a body is fetched from every source at once: a silent source asked first does not hold it back, and silence alone ends the fetch empty after one request timeout, unpenalised (D39) | `d39_a_silent_source_does_not_hold_a_body_back` |
+//! | a wrong body costs its sender, and the right one still comes from another source (D39) | `d39_a_wrong_body_costs_its_sender_and_the_right_one_still_comes` |
 //!
 //! Tests wait on conditions, never on fixed sleeps (G5's lesson).
 
@@ -31,7 +33,7 @@ use hux_network::{
     node::{Node, NodeConfig, NodeEvent, NodeHandle},
     peer::PeerId,
     peers::Offence,
-    sync::{SyncError, catch_up, committed_response},
+    sync::{SyncError, catch_up, committed_response, fetch_block},
 };
 use hux_state::{
     ledger::{GenesisConfig, Ledger, Proposal},
@@ -39,8 +41,8 @@ use hux_state::{
     store::memory::MemoryStore,
 };
 use hux_types::consensus::{
-    BlockHeader, BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec, CommittedBlock,
-    QuorumCertificate, RegistrationTerms, ValidatorRegistration, Vote, VotePhase,
+    Block, BlockHeader, BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec,
+    CommittedBlock, QuorumCertificate, RegistrationTerms, ValidatorRegistration, Vote, VotePhase,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -217,6 +219,42 @@ async fn pair_answering(
     (client, events, id)
 }
 
+/// Starts a node that answers every `GetBlock` with `body` after `delay` (`None`: it never
+/// answers, as a peer that is cut off or Byzantine), and returns its id and address.
+async fn body_server(i: u8, body: Option<Block>, delay: Duration) -> (PeerId, SocketAddr) {
+    let (server, mut events) = start(i, &[]).await;
+    let (id, addr) = (server.peer_id(), server.listen_addr());
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let NodeEvent::BlockRequest { request, id, .. } = event
+                && let (BlockRequest::GetBlock(_), Some(body)) = (request, &body)
+            {
+                tokio::time::sleep(delay).await;
+                let response = BlockResponse::Block(Some(Box::new(body.clone())));
+                let _ = server.respond(id, response).await;
+            }
+        }
+    });
+    (id, addr)
+}
+
+/// Starts a client pointed at `servers` and waits until it is connected to all of them.
+async fn client_of(i: u8, servers: &[(PeerId, SocketAddr)]) -> (NodeHandle, Receiver<NodeEvent>) {
+    let (client, events) = start(i, servers).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let connected = client.connected_peers().await.unwrap();
+        if servers.iter().all(|(id, _)| connected.contains(id)) {
+            return (client, events);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client never connected to every server"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn genesis_tip() -> (Ledger<MemoryStore>, Tip) {
     let ledger = ledger();
     let header = ledger.tip().unwrap().unwrap();
@@ -354,4 +392,53 @@ async fn d36_a_silent_peer_costs_one_request_timeout() {
     );
     // Silence proves nothing: the peer is not reported for a bad answer.
     assert!(!reported(&mut events, server, Offence::BadBlockResponse).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d39_a_silent_source_does_not_hold_a_body_back() {
+    let set = validators();
+    let (blocks, _) = chain(&set);
+    let body = blocks[0].block.clone();
+    let silent = body_server(50, None, Duration::ZERO).await;
+    let holder = body_server(51, Some(body.clone()), Duration::ZERO).await;
+    let (client, mut events) = client_of(52, &[silent, holder]).await;
+    // The silent source is asked first, and a request may wait far longer than the test.
+    let wait = REQUEST_TIMEOUT;
+    let begin = tokio::time::Instant::now();
+    let fetched = fetch_block(&client, body.id(), &[silent.0, holder.0], wait).await;
+    let took = begin.elapsed();
+    assert_eq!(fetched, Some((holder.0, body.clone())));
+    assert!(
+        took < wait / 3,
+        "the body took {took:?}: the silent source held it back"
+    );
+    // With only the silent source, the fetch ends empty after one request timeout, and silence
+    // costs nothing.
+    let wait = Duration::from_secs(1);
+    let begin = tokio::time::Instant::now();
+    assert_eq!(
+        fetch_block(&client, body.id(), &[silent.0], wait).await,
+        None
+    );
+    let took = begin.elapsed();
+    assert!(
+        took >= wait && took < REQUEST_TIMEOUT / 2,
+        "an empty fetch took {took:?}, not its {wait:?}"
+    );
+    assert!(!reported(&mut events, silent.0, Offence::BadBlockResponse).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d39_a_wrong_body_costs_its_sender_and_the_right_one_still_comes() {
+    let set = validators();
+    let (blocks, _) = chain(&set);
+    let (body, other) = (blocks[0].block.clone(), blocks[1].block.clone());
+    // The liar answers every request with another block, before the holder answers, so a fetch
+    // that took the first body would take the wrong one.
+    let liar = body_server(53, Some(other), Duration::ZERO).await;
+    let holder = body_server(54, Some(body.clone()), Duration::from_millis(300)).await;
+    let (client, mut events) = client_of(55, &[liar, holder]).await;
+    let fetched = fetch_block(&client, body.id(), &[liar.0, holder.0], REQUEST_TIMEOUT).await;
+    assert_eq!(fetched, Some((holder.0, body)));
+    assert!(reported(&mut events, liar.0, Offence::BadBlockResponse).await);
 }
