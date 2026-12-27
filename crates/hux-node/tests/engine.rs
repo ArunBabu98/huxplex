@@ -768,6 +768,94 @@ fn a_catch_up_that_brings_nothing_is_asked_again_of_the_next_peer() {
     assert_eq!(asked[2], asked[0], "the turn comes round again");
 }
 
+/// G6-T3 found a node that held a quorum of `Commit` votes for a block at its own height, but
+/// not the proposal, with no one ahead to see: the others waited for it in silence (D37). Such a
+/// quorum, held a re-broadcast and a catch-up interval without a decision, starts a catch-up of a
+/// voter's registered transport peer, never of the peer that relayed the votes; the next one
+/// rests a whole interval from the end of the last; the status says so throughout.
+#[test]
+fn d37_an_undecided_quorum_catches_up_from_the_voters_after_a_wait() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let voters: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let catch_ups = |verdict: &mut Verdict| -> Vec<PeerId> {
+        verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::CatchUp { peer } => Some(peer),
+                _ => None,
+            })
+            .collect()
+    };
+    let at = |mono: Duration| Now {
+        mono,
+        wall_ms: NOW.wall_ms,
+    };
+    // Every vote arrives through one relay that is no validator's transport peer.
+    let relay = PeerId { id: [0xEE; 32] };
+    let block = BlockId([5; 32]);
+    for &v in &voters {
+        let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Commit, block);
+        verdict
+            .engine
+            .on_consensus(NOW, relay, chain.keys[v].peer, &bytes)
+            .unwrap();
+    }
+    let status = verdict.engine.status();
+    assert!(status.undecided_quorum, "the quorum is held, undecided");
+    assert_eq!((status.catch_ups, status.catching_up), (0, false));
+    assert!(catch_ups(&mut verdict).is_empty(), "no catch-up at once");
+
+    // Not before a re-broadcast and a catch-up interval: a proposer still up re-sends first.
+    let wait = common::FAST.rebroadcast + common::FAST.catch_up;
+    verdict
+        .engine
+        .tick(at(wait - Duration::from_millis(1)))
+        .unwrap();
+    assert!(catch_ups(&mut verdict).is_empty(), "asked before the wait");
+    verdict.engine.tick(at(wait)).unwrap();
+    let first = catch_ups(&mut verdict);
+    let registered: BTreeSet<PeerId> = voters.iter().map(|&v| chain.keys[v].peer).collect();
+    assert_eq!(first.len(), 1, "one catch-up");
+    assert!(
+        registered.contains(&first[0]),
+        "a voter's own transport peer"
+    );
+    assert_ne!(first[0], relay, "never the relay");
+    let status = verdict.engine.status();
+    assert_eq!((status.catch_ups, status.catching_up), (1, true));
+
+    // It runs long and brings nothing. The next waits a whole interval from its end.
+    let end = wait + Duration::from_secs(2);
+    verdict.engine.caught_up(at(end)).unwrap();
+    let status = verdict.engine.status();
+    assert_eq!(
+        (status.catching_up, status.catch_ups_empty),
+        (false, 1),
+        "counted as empty"
+    );
+    verdict
+        .engine
+        .tick(at(end + common::FAST.catch_up - Duration::from_millis(1)))
+        .unwrap();
+    assert!(
+        catch_ups(&mut verdict).is_empty(),
+        "asked again before a whole interval after the end"
+    );
+    verdict
+        .engine
+        .tick(at(end + common::FAST.catch_up))
+        .unwrap();
+    let second = catch_ups(&mut verdict);
+    assert_eq!(second.len(), 1);
+    assert!(registered.contains(&second[0]));
+    assert_ne!(second[0], first[0], "the turn moves on");
+}
+
 #[test]
 fn a_double_vote_is_kept_and_published_as_evidence() {
     let mut verdict = Verdict::new();

@@ -66,9 +66,17 @@
 //! cannot decide without one. The others have moved on and wait at the next height, saying
 //! nothing until their own timeout fires (plan D37, found by G6-T3 on a loaded CI runner, where
 //! the lagging node was the next leader). So a quorum of `Commit` votes for one block, held a
-//! `catch_up` interval without a decision, also starts a catch-up, from the peers that delivered
-//! those votes: a quorum carries `2f + 1` signatures, so a Byzantine minority cannot fake one, and
-//! a catch-up applies only blocks with a valid certificate.
+//! `rebroadcast` and a `catch_up` interval without a decision, also starts a catch-up, from the
+//! voters' registered transport peers: a quorum carries `2f + 1` signatures, so a Byzantine
+//! minority cannot fake one, and a catch-up applies only blocks with a valid certificate. The
+//! wait lets a proposer that is still up re-broadcast its proposal first, and asking the voters
+//! themselves, not whoever relayed their votes, keeps a relay that never answers out of the turn.
+//!
+//! A catch-up stops the engine until it ends, up to `catch_up_request` a request, so the next
+//! one, by either rule, waits a `catch_up` interval from the end of the last, not its start:
+//! however long a catch-up takes, the engine then runs a whole interval before it can stop again
+//! (D37). [`Status`] counts the catch-ups started and those that moved nothing, and says whether
+//! one is running and whether an undecided quorum is held, so a stall shows where it is.
 //!
 //! # What verifying costs (S9, D31)
 //!
@@ -230,6 +238,16 @@ pub struct Status {
     pub unsigned: u64,
     /// The last proposal this validator signed while running: `(height, round, block)`.
     pub proposed: Option<(u64, u32, BlockId)>,
+    /// Whether a catch-up is running: the engine processes nothing else meanwhile (D11).
+    pub catching_up: bool,
+    /// Catch-ups started (D26, D29, D37).
+    pub catch_ups: u64,
+    /// Catch-ups that ended without moving the tip: the peer had nothing above it, did not
+    /// answer in time, or was out of reach.
+    pub catch_ups_empty: u64,
+    /// Whether a quorum of `Commit` votes for a block at the current height is held without a
+    /// decision (D37).
+    pub undecided_quorum: bool,
 }
 
 /// Why the engine stopped. Each is a fault of this node, not of a peer: a store or signer
@@ -309,10 +327,9 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     buffered: Vec<(Option<PeerId>, Checked)>,
     /// Validators seen at the next height, and a peer that delivered one of their messages.
     ahead: BTreeMap<ValidatorId, PeerId>,
-    /// `Commit` votes for a block at the current height, by round and block, with the peer
-    /// that delivered each (`None` for this node's own): a quorum means the block is decided
-    /// (D37).
-    commit_votes: BTreeMap<(u32, BlockId), BTreeMap<ValidatorId, Option<PeerId>>>,
+    /// The voters of `Commit` votes for a block at the current height, by round and block, this
+    /// node's own included: a quorum means the block is decided (D37).
+    commit_votes: BTreeMap<(u32, BlockId), BTreeSet<ValidatorId>>,
     /// When a quorum in `commit_votes` first formed without the core deciding (D37).
     decided_at: Option<Duration>,
     /// Scheduled timeouts by deadline, with a sequence number to keep equal deadlines apart.
@@ -320,7 +337,13 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     seq: u64,
     next_rebroadcast: Duration,
     catching_up: bool,
+    /// When the last catch-up ended, or started if it is running; the next waits a `catch_up`
+    /// interval from it (D29, D37).
     last_catch_up: Option<Duration>,
+    /// The tip's height when the running catch-up started, to tell whether it moved anything.
+    catch_up_from: u64,
+    catch_ups: u64,
+    catch_ups_empty: u64,
     /// How many catch-ups the retry has asked for since the tip last moved: which peer is next.
     catch_up_turn: usize,
     effects: Vec<Effect>,
@@ -452,6 +475,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             next_rebroadcast: now.mono + timeouts.rebroadcast,
             catching_up: false,
             last_catch_up: None,
+            catch_up_from: 0,
+            catch_ups: 0,
+            catch_ups_empty: 0,
             catch_up_turn: 0,
             effects: Vec::new(),
             refused: 0,
@@ -554,6 +580,10 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
             proposed: self.proposed,
+            catching_up: self.catching_up,
+            catch_ups: self.catch_ups,
+            catch_ups_empty: self.catch_ups_empty,
+            undecided_quorum: self.decided_at.is_some(),
         }
     }
 
@@ -756,6 +786,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// tip starts at once.
     pub fn caught_up(&mut self, now: Now) -> Result<(), EngineError> {
         self.catching_up = false;
+        // The next catch-up rests a whole interval from here, however long this one took (D37).
+        self.last_catch_up = Some(now.mono);
+        if self.tip.height == self.catch_up_from {
+            self.catch_ups_empty += 1;
+        }
         if let Some(why) = &self.fault {
             return Err(EngineError::Inconsistent(why.clone()));
         }
@@ -898,7 +933,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 Input::Proposal(proposal)
             }
             Checked::Vote(vote) => {
-                self.count_commit(now, relay, vote.vote());
+                self.count_commit(now, vote.vote());
                 Input::Vote(vote)
             }
             Checked::Evidence(_) => unreachable!("evidence is kept above"),
@@ -1324,10 +1359,10 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(())
     }
 
-    /// Counts a `Commit` vote for a block at the current height, delivered by `relay`; notes
-    /// when the first quorum for one block forms (D37). If the core decides on that same vote,
-    /// the height's reset clears the note before any catch-up is due.
-    fn count_commit(&mut self, now: Now, relay: Option<PeerId>, vote: &Vote) {
+    /// Counts a `Commit` vote for a block at the current height; notes when the first quorum
+    /// for one block forms (D37). If the core decides on that same vote, the height's reset
+    /// clears the note before any catch-up is due.
+    fn count_commit(&mut self, now: Now, vote: &Vote) {
         if vote.phase != VotePhase::Commit || vote.block_id == BlockId::NIL {
             return;
         }
@@ -1335,26 +1370,25 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             .commit_votes
             .entry((vote.round, vote.block_id))
             .or_default();
-        voters.entry(vote.voter).or_insert(relay);
+        voters.insert(vote.voter);
         if voters.len() >= self.set.quorum() && self.decided_at.is_none() {
             self.decided_at = Some(now.mono);
         }
     }
 
-    /// The voters of every quorum of `Commit` votes at the current height, with the peer that
-    /// delivered each: who can hand the decided block over (D37).
-    fn decided_voters(&self) -> impl Iterator<Item = (ValidatorId, PeerId)> + '_ {
+    /// The voters of every quorum of `Commit` votes at the current height: who can hand the
+    /// decided block over (D37).
+    fn decided_voters(&self) -> impl Iterator<Item = &ValidatorId> + '_ {
         self.commit_votes
             .values()
             .filter(|voters| voters.len() >= self.set.quorum())
             .flatten()
-            .filter_map(|(voter, relay)| relay.map(|peer| (*voter, peer)))
     }
 
     /// When the next catch-up is due, if none is running: while `f + 1` validators are known to
-    /// be ahead, `catch_up` after the last one (D29); once a quorum of `Commit` votes has been
-    /// held a `catch_up` interval without a decision, then, and `catch_up` after the last one
-    /// (D37).
+    /// be ahead, `catch_up` after the last one ended (D29); once a quorum of `Commit` votes has
+    /// been held a `rebroadcast` and a `catch_up` interval without a decision, then, and
+    /// `catch_up` after the last one ended (D37).
     fn catch_up_retry_at(&self) -> Option<Duration> {
         if self.catching_up {
             return None;
@@ -1366,28 +1400,25 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let behind = (self.ahead.len() > self.set.max_faulty()).then(|| rested(Duration::ZERO));
         let decided = self
             .decided_at
-            .map(|at| rested(at + self.timeouts.catch_up));
+            .map(|at| rested(at + self.timeouts.rebroadcast + self.timeouts.catch_up));
         behind.into_iter().chain(decided).min()
     }
 
     /// The peers a retried catch-up asks, in turn: those that delivered the messages of the
-    /// validators ahead (D29) or the votes of a decided block's quorum (D37), then those
-    /// validators' registered transport peers, never this node's.
+    /// validators ahead, then those validators' registered transport peers (D29), then the
+    /// registered transport peers of a decided block's voters (D37), never this node's.
     fn catch_up_peers(&self) -> Vec<PeerId> {
         let me = self.set.registration(&self.me).map(|r| r.terms().transport);
-        let voters: Vec<(ValidatorId, PeerId)> = self
-            .ahead
-            .iter()
-            .map(|(voter, peer)| (*voter, *peer))
-            .chain(self.decided_voters())
-            .collect();
-        let registered = voters.iter().filter_map(|(id, _)| {
+        let transport = |id: &ValidatorId| {
             self.set.registration(id).map(|r| PeerId {
                 id: r.terms().transport,
             })
-        });
+        };
+        let relays = self.ahead.values().copied();
+        let registered = self.ahead.keys().filter_map(transport);
+        let voters = self.decided_voters().filter_map(transport);
         let mut peers: Vec<PeerId> = Vec::new();
-        for peer in voters.iter().map(|(_, peer)| *peer).chain(registered) {
+        for peer in relays.chain(registered).chain(voters) {
             if Some(peer.id) != me && !peers.contains(&peer) {
                 peers.push(peer);
             }
@@ -1402,6 +1433,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if !self.catching_up && rested {
             self.catching_up = true;
             self.last_catch_up = Some(now.mono);
+            self.catch_up_from = self.tip.height;
+            self.catch_ups += 1;
             self.effects.push(Effect::CatchUp { peer });
         }
     }
