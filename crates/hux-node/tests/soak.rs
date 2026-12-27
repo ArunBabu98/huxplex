@@ -111,9 +111,10 @@ fn assert_acted(
 }
 
 /// What a stalled cycle reports, by honest validator: its tip, round, whether it holds the
-/// tip's certificate, votes it did not sign, what it refused, and how its network sees each
-/// other honest validator (peer state, connection ages, GossipSub's score, subscriptions and
-/// mesh).
+/// tip's certificate, its catch-ups (whether one runs, how many started, how many moved nothing)
+/// and whether it holds an undecided quorum (D37), votes it did not sign, what it refused, and
+/// how its network sees each other honest validator (peer state, connection ages, GossipSub's
+/// score, subscriptions and mesh).
 async fn diagnose(nodes: &[Option<Node>]) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
@@ -126,8 +127,17 @@ async fn diagnose(nodes: &[Option<Node>]) -> Vec<String> {
             }
         }
         lines.push(format!(
-            "{i}: tip {}, round {:?}, certified {}, unsigned {}, refused {:?}, peers {peers:?}",
-            s.tip.height, s.round, s.certified, s.unsigned, s.refused_by
+            "{i}: tip {}, round {:?}, certified {}, catching up {} ({} started, {} empty), \
+             undecided quorum {}, unsigned {}, refused {:?}, peers {peers:?}",
+            s.tip.height,
+            s.round,
+            s.certified,
+            s.catching_up,
+            s.catch_ups,
+            s.catch_ups_empty,
+            s.undecided_quorum,
+            s.unsigned,
+            s.refused_by
         ));
     }
     lines

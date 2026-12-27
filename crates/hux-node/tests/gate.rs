@@ -359,16 +359,24 @@ fn forgeries(chain: &Chain, height: u64) -> [Vote; 6] {
 
 /// The height every forgery should claim: the one validator 0 has just started, so that each
 /// node's window, `current − 1 ..= current + 1`, holds it for the whole `timeout_commit`.
+/// The height after the next tip `node` commits: one no message has been signed at yet. Waits
+/// at most a minute, and a chain that does not move fails with the node's whole status, not a
+/// hang (the CI matrix waited 15 minutes here once, then failed elsewhere with nothing to read).
 async fn fresh_height(node: &Node) -> u64 {
     let now = node.status().borrow().tip.height;
     let mut status = node.status();
-    status
-        .wait_for(|s| s.tip.height > now)
-        .await
-        .unwrap()
-        .tip
-        .height
-        + 1
+    let moved = tokio::time::timeout(
+        Duration::from_secs(60),
+        status.wait_for(|s| s.tip.height > now),
+    )
+    .await;
+    match moved {
+        Ok(Ok(status)) => status.tip.height + 1,
+        _ => panic!(
+            "the chain did not move past {now} in 60 s: {:#?}",
+            node.status().borrow().clone()
+        ),
+    }
 }
 
 async fn bad_signatures(node: &Node) -> u64 {

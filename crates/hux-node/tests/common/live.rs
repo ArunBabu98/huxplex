@@ -73,7 +73,8 @@ pub fn addresses<S: StateStore + Send + 'static, V: VoteSigner + Send + 'static>
         .collect()
 }
 
-/// Waits until `node`'s tip reaches `height`, at most `deadline`.
+/// Waits until `node`'s tip reaches `height`, at most `deadline`; a failure prints the node's
+/// whole status (round, catch-ups, an undecided quorum, refusals), not only its tip.
 pub async fn reach<S: StateStore + Send + 'static, V: VoteSigner + Send + 'static>(
     node: &Validator<S, V>,
     height: u64,
@@ -83,8 +84,9 @@ pub async fn reach<S: StateStore + Send + 'static, V: VoteSigner + Send + 'stati
     let reached = tokio::time::timeout(deadline, status.wait_for(|s| s.tip.height >= height)).await;
     assert!(
         matches!(reached, Ok(Ok(_))),
-        "stuck at {:?}, waiting for height {height}",
-        node.status().borrow().tip
+        "stuck at {:?}, waiting for height {height}: {:#?}",
+        node.status().borrow().tip,
+        node.status().borrow().clone()
     );
 }
 

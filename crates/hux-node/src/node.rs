@@ -432,6 +432,9 @@ where
                         let _ = self.node.penalize(peer, offence);
                     }
                     Effect::CatchUp { peer } => {
+                        // Shown before it runs: the driver serves nothing until it ends, and a
+                        // stall report then says the node is catching up.
+                        self.status.send_replace(self.engine.status());
                         let set = self.engine.set().clone();
                         let tip = self.engine.tip();
                         let wait = self.engine.timeouts().catch_up_request;
