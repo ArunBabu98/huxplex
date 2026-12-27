@@ -21,9 +21,13 @@
 //! | a consensus gossip envelope ([`envelope_bytes`]) | its canonical encoding, as sent | the envelope's own; a vote's; a proposal's and its proof-of-lock's; evidence's two | the envelope's sender key |
 //!
 //! Consensus traffic is counted **received and published apart**, at the height the message
-//! names. A height this node keeps no record for (older than the oldest kept, or further ahead
-//! than the next) is counted at the current height instead, so a peer naming far-off heights
-//! cannot make the node keep records for them.
+//! names. A received message naming a height this node keeps no record for (older than the
+//! oldest kept, or further ahead than the next) is counted at the current height instead, so a
+//! peer naming far-off heights cannot make the node keep records for them. A published one is
+//! this node's own, and names a height no further ahead than the next: it is counted at that
+//! height, kept or not, as an observer counts it; a vote the network accepts only after the node
+//! has moved on (the genesis vote, which has no record, under a loaded scheduler) would otherwise
+//! be counted at a height it does not name (found by G6-T5 on a loaded runner).
 //!
 //! **Verification time** is timed where it is spent, with a count beside it ([`Site`]):
 //!
@@ -328,7 +332,11 @@ impl Meter {
         let oldest = self.records.keys().next().copied().unwrap_or(self.current);
         let kept =
             (oldest..=self.current + 1).contains(&height) || self.records.contains_key(&height);
-        let height = if kept { height } else { self.current };
+        self.record_at(if kept { height } else { self.current })
+    }
+
+    /// The record of `height`, made if need be, whatever height it is.
+    fn record_at(&mut self, height: u64) -> &mut HeightCost {
         self.records.entry(height).or_insert_with(|| HeightCost {
             height,
             ..HeightCost::default()
@@ -362,9 +370,13 @@ impl Meter {
     }
 
     /// A consensus envelope this node published, the network accepting it: `height` and `bytes`
-    /// are [`envelope_bytes`] of it.
+    /// are [`envelope_bytes`] of it. Counted at the height it names if that is no further ahead
+    /// than the next, kept or not (the module documentation); otherwise at the current height.
     pub fn published(&mut self, height: Option<u64>, bytes: Bytes) {
-        self.record(height.unwrap_or(self.current)).published += bytes;
+        let height = height
+            .filter(|named| *named <= self.current + 1)
+            .unwrap_or(self.current);
+        self.record_at(height).published += bytes;
         self.totals.published += bytes;
         self.prune();
     }
@@ -797,6 +809,35 @@ mod tests {
         assert_eq!(records[0].at(Site::Vote).time, Duration::from_millis(4));
         assert_eq!(records[0].published.total, 1);
         assert_eq!(records[1].published.total, 10);
+    }
+
+    #[test]
+    fn an_own_vote_accepted_after_the_node_moved_on_counts_at_its_height() {
+        // The genesis vote, published at height 0 and accepted by the network once the node,
+        // which keeps no record for height 0, is at height 2.
+        let mut meter = Meter::new(1);
+        meter.published(Some(1), Bytes::default());
+        meter.current = 2;
+        let vote = Bytes {
+            total: 6_254,
+            ..Bytes::default()
+        };
+        meter.published(Some(0), vote);
+        let records = meter.records();
+        assert_eq!(
+            records.iter().map(|r| r.height).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            records[0].published.total, 6_254,
+            "counted at the height it names"
+        );
+        assert_eq!(records[1].published.total, 0);
+        // A received message naming the same height is still folded into the current one.
+        let mut received = Meter::new(1);
+        received.published(Some(1), Bytes::default());
+        received.current = 2;
+        assert_eq!(received.record(0).height, 2);
     }
 
     #[test]
