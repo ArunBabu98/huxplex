@@ -373,6 +373,17 @@ not the block protocol's 30 s, and a request that times out costs the peer nothi
 node behind votes on nothing while it syncs, so this bound is what one silent peer can hold it
 for.
 
+A node can also be behind with no one ahead to see (D37). It holds a quorum of `Commit` votes
+for a block at its own height, so the block is decided, but it missed the proposal, and the core
+decides only on a proposal (Algorithm 1, line 49). The others have moved on and wait at the next
+height in silence until their propose timeout fires, which, when the node behind is the next
+leader, is the whole timeout. So a quorum of `Commit` votes for one block, held a catch-up
+interval without a decision, also starts a catch-up, from the peers that delivered those votes
+and then their registered transport peers. A quorum is `2f + 1` signatures, so a Byzantine
+minority cannot fake one, and the catch-up applies only blocks with a valid certificate: this
+changes when a node syncs, never what it accepts. It is CometBFT's rule of fetching a block it
+sees `+2/3` precommits for, done with the catch-up the node already has.
+
 ### 9.5 Persistence and restart
 
 Three stores (D13, D26):
