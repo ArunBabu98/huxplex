@@ -205,6 +205,18 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     GossipSub's view of it (score, subscriptions, mesh). The soak's stall report prints them.
   - The 1-hour soak then passed: 60 cycles, 5,457 heights over 38 epochs, 10,006 pieces of
     evidence, all naming the adversary.
+  - Found by the CI matrix, which runs the five live gate tests at once on three or four
+    cores (reproduced locally beside a CPU load):
+    - **D37** (`hux-node`): G6-T3 stayed at height 0 on every runner. The next leader had missed
+      a proposal while holding a quorum of `Commit` votes for its block; the core decides only
+      on a proposal, and the others waited for the leader in silence. Such a quorum, held one
+      catch-up interval without a decision, now starts a catch-up from the voters. A quorum
+      cannot be faked by a Byzantine minority, and a catch-up applies only certified blocks.
+    - **The meter** (`hux-node`, D31): a validator's own vote, accepted by the network only after
+      the validator had moved on, was counted at its current height when it kept no record for
+      the vote's own (the genesis vote). G6-T5's observer counts it at the height it names, and
+      the two disagreed. A published message is now counted at the height it names, unless
+      that is past the next.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the
