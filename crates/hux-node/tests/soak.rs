@@ -39,7 +39,7 @@ use std::{
 use common::{
     Chain, FAST, TempDir,
     adversary::{Adversary, Strategy},
-    live::{Wire, addresses, assert_agree, disk_parts, start},
+    live::{Wire, addresses, assert_agree, brief, disk_parts, start},
     payment,
 };
 use hux_node::Validator;
@@ -110,70 +110,21 @@ fn assert_acted(
     );
 }
 
-/// A block id's first two bytes in hex, `nil` for nil: enough to tell blocks apart in a report.
-fn short(id: BlockId) -> String {
-    if id == BlockId::NIL {
-        "nil".into()
-    } else {
-        format!("{:02x}{:02x}", id.0[0], id.0[1])
-    }
-}
-
-/// What a stalled cycle reports, by honest validator: its tip, round and step; at that round,
-/// the prevotes and precommits it holds (by voter) and whether it holds the proposal, its
-/// pending timeouts and when each is due, its lock and valid value, its own votes, the
-/// proposal's verdict and bodies it awaits; whether it holds the tip's certificate, its
-/// catch-ups (whether one runs, how many started, how many moved nothing) and whether it holds
-/// an undecided quorum (D37), votes it did not sign, what it refused, and how its network sees
-/// each other honest validator (peer state, connection ages, GossipSub's score, subscriptions
-/// and mesh).
+/// What a stalled cycle reports, by honest validator: [`brief`]'s line on its round, then how
+/// its network sees each other honest validator (peer state, connection ages, GossipSub's score,
+/// subscriptions and mesh).
 async fn diagnose(nodes: &[Option<Node>]) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         let Some(node) = node else { continue };
-        let s = node.status().borrow().clone();
+        let line = brief(&node.status().borrow());
         let mut peers = Vec::new();
         for (j, other) in nodes.iter().enumerate() {
             if let Some(other) = other.as_ref().filter(|_| j != i) {
                 peers.push((j, node.peer_report(other.peer_id()).await.ok()));
             }
         }
-        lines.push(format!(
-            "{i}: tip {}, round {:?}, step {:?}, held (prevotes, precommits, proposal) {:?}, \
-             prevotes {:?}, precommits {:?}, timeouts pending {} (step, round, due in ms) {:?}, \
-             lock {:?}, valid {:?}, own (prevote, precommit) {:?}, \
-             proposal and verdict {:?}, bodies awaited {}, \
-             certified {}, catching up {} ({} started, {} empty), \
-             undecided quorum {}, unsigned {}, refused {:?}, peers {peers:?}",
-            s.tip.height,
-            s.round,
-            s.step,
-            s.held,
-            s.voters
-                .0
-                .iter()
-                .map(|(v, b)| (*v, short(*b)))
-                .collect::<Vec<_>>(),
-            s.voters
-                .1
-                .iter()
-                .map(|(v, b)| (*v, short(*b)))
-                .collect::<Vec<_>>(),
-            s.timeouts_pending,
-            s.timers,
-            s.lock.map(|(r, b)| (r, short(b))),
-            s.valid.map(|(r, b)| (r, short(b))),
-            (s.own.0.map(short), s.own.1.map(short)),
-            s.proposal_verdict.map(|(b, v)| (short(b), v)),
-            s.awaiting,
-            s.certified,
-            s.catching_up,
-            s.catch_ups,
-            s.catch_ups_empty,
-            s.undecided_quorum,
-            s.unsigned,
-            s.refused_by
-        ));
+        lines.push(format!("{i}: {line}, peers {peers:?}"));
     }
     lines
 }

@@ -12,13 +12,13 @@ use std::{
 
 use hux_network::{peer::PeerId, transport::socket::DatagramFilter};
 use hux_node::Timeouts;
-use hux_node::{ConsensusStore, Parts, Validator, ValidatorConfig};
+use hux_node::{ConsensusStore, Parts, Status, Validator, ValidatorConfig};
 use hux_signer::{LocalSigner, VoteSigner};
 use hux_state::{
     ledger::Ledger,
     store::{StateStore, memory::MemoryStore, redb::RedbStore},
 };
-use hux_types::consensus::TxId;
+use hux_types::consensus::{BlockId, TxId};
 
 use super::{Chain, NET, memory_ledger, params};
 
@@ -115,6 +115,67 @@ pub fn highest<S: StateStore + Send + 'static, V: VoteSigner + Send + 'static>(
         .map(|n| n.status().borrow().tip.height)
         .max()
         .unwrap_or(0)
+}
+
+/// A block id's first two bytes in hex, or `nil`: enough to tell a round's blocks apart in a
+/// stall report.
+pub fn short(id: BlockId) -> String {
+    if id == BlockId::NIL {
+        "nil".into()
+    } else {
+        format!("{:02x}{:02x}", id.0[0], id.0[1])
+    }
+}
+
+/// One line on why a validator's round may not end: its tip, round and step; at that round,
+/// the prevotes and precommits it holds (by voter) and whether it holds the proposal, its
+/// pending timeouts and when each is due, its lock and valid value, its own votes, the
+/// proposal's verdict and bodies it awaits; whether it holds the tip's certificate, its
+/// catch-ups (whether one runs, how many started, how many moved nothing) and whether it holds
+/// an undecided quorum (D37), votes it did not sign, and what it refused, by reason.
+pub fn brief(s: &Status) -> String {
+    let votes = |held: &[(usize, BlockId)]| -> Vec<(usize, String)> {
+        held.iter().map(|(v, b)| (*v, short(*b))).collect()
+    };
+    format!(
+        "tip {}, round {:?}, step {:?}, held (prevotes, precommits, proposal) {:?}, \
+         prevotes {:?}, precommits {:?}, timeouts pending {} (step, round, due in ms) {:?}, \
+         lock {:?}, valid {:?}, own (prevote, precommit) {:?}, proposal and verdict {:?}, \
+         bodies awaited {}, certified {}, catching up {} ({} started, {} empty), \
+         undecided quorum {}, unsigned {}, refused {:?}",
+        s.tip.height,
+        s.round,
+        s.step,
+        s.held,
+        votes(&s.voters.0),
+        votes(&s.voters.1),
+        s.timeouts_pending,
+        s.timers,
+        s.lock.map(|(r, b)| (r, short(b))),
+        s.valid.map(|(r, b)| (r, short(b))),
+        (s.own.0.map(short), s.own.1.map(short)),
+        s.proposal_verdict.map(|(b, v)| (short(b), v)),
+        s.awaiting,
+        s.certified,
+        s.catching_up,
+        s.catch_ups,
+        s.catch_ups_empty,
+        s.undecided_quorum,
+        s.unsigned,
+        s.refused_by
+    )
+}
+
+/// [`brief`] for every node of a cluster, one line each, prefixed by its index: what a test
+/// prints when the chain stops, so a failure shows every validator's side of the round.
+pub fn briefs<S: StateStore + Send + 'static, V: VoteSigner + Send + 'static>(
+    nodes: &[&Validator<S, V>],
+) -> String {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("\n  {i}: {}", brief(&n.status().borrow())))
+        .collect()
 }
 
 /// Every transaction in a ledger up to `height`, in order.

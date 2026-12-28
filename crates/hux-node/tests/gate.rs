@@ -21,7 +21,8 @@ use common::{
     Chain, FAST, TempDir,
     adversary::{Adversary, Injector},
     live::{
-        Wire, addresses, assert_agree, disk_parts, highest, lowest_tip, memory_parts, reach, start,
+        Wire, addresses, assert_agree, briefs, disk_parts, highest, lowest_tip, memory_parts,
+        reach, start,
     },
     observer::{KEY, Observer, SIG, Tally},
     payment,
@@ -359,10 +360,13 @@ fn forgeries(chain: &Chain, height: u64) -> [Vote; 6] {
 
 /// The height every forgery should claim: the one validator 0 has just started, so that each
 /// node's window, `current − 1 ..= current + 1`, holds it for the whole `timeout_commit`.
-/// The height after the next tip `node` commits: one no message has been signed at yet. Waits
-/// at most a minute, and a chain that does not move fails with the node's whole status, not a
-/// hang (the CI matrix waited 15 minutes here once, then failed elsewhere with nothing to read).
-async fn fresh_height(node: &Node) -> u64 {
+/// The height after the next tip validator 0 commits: one no message has been signed at yet.
+/// Waits at most a minute, and a chain that does not move fails with every validator's round
+/// ([`briefs`]), not a hang (the CI matrix waited 15 minutes here once, then failed elsewhere
+/// with nothing to read; later it failed here with validator 0's side alone, which could not
+/// say where the others were).
+async fn fresh_height(nodes: &[Node]) -> u64 {
+    let node = &nodes[0];
     let now = node.status().borrow().tip.height;
     let mut status = node.status();
     let moved = tokio::time::timeout(
@@ -373,8 +377,8 @@ async fn fresh_height(node: &Node) -> u64 {
     match moved {
         Ok(Ok(status)) => status.tip.height + 1,
         _ => panic!(
-            "the chain did not move past {now} in 60 s: {:#?}",
-            node.status().borrow().clone()
+            "the chain did not move past {now} in 60 s; by validator:{}",
+            briefs(&nodes.iter().collect::<Vec<_>>())
         ),
     }
 }
@@ -413,7 +417,7 @@ async fn g6_t4_forged_votes_are_refused_and_their_senders_banned() {
         injector.ready(&peers, Duration::from_secs(60)).await;
     }
 
-    let height = fresh_height(&nodes[0]).await;
+    let height = fresh_height(&nodes).await;
     let [
         relabelled,
         moved_round,
@@ -454,7 +458,7 @@ async fn g6_t4_forged_votes_are_refused_and_their_senders_banned() {
     }
 
     // A fourth offence from the first injector crosses the threshold.
-    let height = fresh_height(&nodes[0]).await;
+    let height = fresh_height(&nodes).await;
     let [.., fourth] = forgeries(&chain, height);
     injectors[0].publish(fourth).await;
     for node in &nodes {
