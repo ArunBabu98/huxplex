@@ -1,5 +1,5 @@
 //! The engine — **G6 · S7** ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md)
-//! D9, D11, D13, D14, D26, D39, D40).
+//! D9, D11, D13, D14, D26, D39, D40, D41).
 //!
 //! Where a validator's parts meet, without I/O: one height's [`Core`], the [`Ledger`], the
 //! signer, the [`Mempool`], the D10 [`Pipeline`] and the [`ConsensusStore`]. The engine takes
@@ -1288,6 +1288,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                     self.evidence += 1;
                     let bytes = ConsensusMessage::Evidence(evidence).encode();
                     self.effects.push(Effect::PublishConsensus(bytes));
+                }
+            }
+            // Kept, then let go by the keeper's bound: forgotten, so the voter's re-broadcast is
+            // checked again and counted once its round is reached (D41).
+            Output::Dropped(memories) => {
+                for memory in memories {
+                    self.pipeline.forget(memory);
                 }
             }
         }

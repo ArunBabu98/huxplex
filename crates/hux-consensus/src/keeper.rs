@@ -32,6 +32,15 @@
 //! voter's older future messages. A Byzantine validator therefore holds at most one future
 //! round's worth of messages, however many rounds it signs.
 //!
+//! Both drops lose a message the node's pipeline has already remembered, so its copies would be
+//! refused as duplicates even once its round is reached and it is the one the round needs. A
+//! message dropped as stale is reported by [`Added::Stale`] (plan D38); messages replaced are
+//! recorded as they go and taken by the core with [`Keeper::take_dropped`] (plan D41), which
+//! reports them as [`crate::Output::Dropped`]. Re-broadcasts resend a voter's messages of every
+//! round of the height in round order, so a node a round or two behind can receive a voter's
+//! round `r + 1` and then its round `r + 2`: the first is let go here, and must not stay
+//! remembered.
+//!
 //! # The round skip (line 55)
 //!
 //! Algorithm 1 skips to round `r > round_p` on `f + 1` messages of round `r`. With one future
@@ -46,6 +55,7 @@ use hux_types::consensus::{BlockId, Evidence, QuorumCertificate, ValidatorId, Vo
 
 use crate::{
     evidence::Detector,
+    pipeline::Memory,
     qc::{VerifiedProposal, VerifiedVote},
 };
 
@@ -143,6 +153,8 @@ pub(crate) struct Keeper {
     /// Each voter's highest round above `current` among the messages kept.
     ahead: BTreeMap<ValidatorId, u32>,
     detector: Detector,
+    /// What the pipeline remembers of messages replaced since the core last took them (D41).
+    dropped: Vec<Memory>,
 }
 
 impl Keeper {
@@ -154,7 +166,14 @@ impl Keeper {
             rounds: BTreeMap::new(),
             ahead: BTreeMap::new(),
             detector: Detector::default(),
+            dropped: Vec::new(),
         }
+    }
+
+    /// The messages replaced by their voter's higher future round since the last call, as the
+    /// pipeline remembers them: the core reports them so the node forgets them (D41).
+    pub(crate) fn take_dropped(&mut self) -> Vec<Memory> {
+        std::mem::take(&mut self.dropped)
     }
 
     /// The core moved to `round`: voters at or below it are no longer ahead, and their messages
@@ -259,16 +278,21 @@ impl Keeper {
         }
     }
 
-    /// Drops every message of `voter` at `round`.
+    /// Drops every message of `voter` at `round`, recording each for [`Self::take_dropped`].
     fn forget(&mut self, voter: ValidatorId, round: u32) {
         if let Some(votes) = self.rounds.get_mut(&round) {
             for phase in [&mut votes.prevotes, &mut votes.precommits] {
-                phase.first.remove(&voter);
-                phase.conflicting.remove(&voter);
+                for kept in [&mut phase.first, &mut phase.conflicting] {
+                    if let Some(vote) = kept.remove(&voter) {
+                        self.dropped.push(Memory::of_vote(&vote));
+                    }
+                }
             }
             for slot in [&mut votes.proposal, &mut votes.conflicting_proposal] {
-                if slot.as_ref().is_some_and(|p| p.proposer() == voter) {
-                    *slot = None;
+                if slot.as_ref().is_some_and(|p| p.proposer() == voter)
+                    && let Some(proposal) = slot.take()
+                {
+                    self.dropped.push(Memory::of_proposal(&proposal));
                 }
             }
             if votes.is_empty() {

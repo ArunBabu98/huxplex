@@ -37,7 +37,9 @@
 //! validators held at a round for good, the third a round ahead). [`Pipeline::memory`] names what
 //! the pipeline remembers of a checked message, and [`Pipeline::forget`] drops it, so a later copy
 //! is verified and offered again. That costs a Byzantine voter's replayed message one
-//! verification, as any new message of its costs.
+//! verification, as any new message of its costs. The keeper's other drop is the same loss
+//! later: a voter's future-round messages, kept, are let go when its higher future round arrives;
+//! the core reports them ([`crate::Output::Dropped`], plan D41) and the node forgets them here.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -166,9 +168,27 @@ impl Seen {
 }
 
 /// What the pipeline remembers of a message it let through: give it back to
-/// [`Pipeline::forget`] when the message was not kept downstream (D38).
+/// [`Pipeline::forget`] when the message was not kept downstream (D38), or was kept and later
+/// let go (D41, [`crate::Output::Dropped`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory(Seen);
+
+impl Memory {
+    /// What [`Pipeline::check`] remembered of this prevote or precommit.
+    pub(crate) fn of_vote(vote: &VerifiedVote) -> Self {
+        Memory(Seen::vote(vote.vote()))
+    }
+
+    /// What [`Pipeline::check`] remembered of this proposal.
+    pub(crate) fn of_proposal(proposal: &VerifiedProposal) -> Self {
+        Memory(Seen::Proposal {
+            height: proposal.height(),
+            round: proposal.round(),
+            block: proposal.block_id(),
+            valid_round: proposal.valid_round(),
+        })
+    }
+}
 
 /// D10's pipeline for one validator set. See the module documentation.
 #[derive(Debug)]
@@ -221,20 +241,15 @@ impl Pipeline {
 
     /// What the pipeline remembers of `message`, as [`Self::check`] remembered it.
     pub fn memory(message: &Checked) -> Memory {
-        Memory(match message {
-            Checked::Vote(vote) => Seen::vote(vote.vote()),
-            Checked::Proposal { proposal, .. } => Seen::Proposal {
-                height: proposal.height(),
-                round: proposal.round(),
-                block: proposal.block_id(),
-                valid_round: proposal.valid_round(),
-            },
-            Checked::Evidence(evidence) => Seen::evidence(evidence.evidence()),
-        })
+        match message {
+            Checked::Vote(vote) => Memory::of_vote(vote),
+            Checked::Proposal { proposal, .. } => Memory::of_proposal(proposal),
+            Checked::Evidence(evidence) => Memory(Seen::evidence(evidence.evidence())),
+        }
     }
 
     /// Forgets a message it let through, so a later copy is checked again instead of refused as
-    /// a duplicate: for a message the node did not keep (D38).
+    /// a duplicate: for a message the node did not keep (D38), or kept and then let go (D41).
     pub fn forget(&mut self, memory: Memory) {
         self.seen.remove(&memory.0);
     }

@@ -17,6 +17,7 @@
 //! | `valid(v)` | [`Output::Validate`] out, [`Input::Verdict`] in: the ledger's `check_block` on the parent state |
 //! | `schedule OnTimeout…` | [`Output::Schedule`] out, [`Input::Timeout`] in; durations are the node's |
 //! | `decision_p[h_p] = v` | [`Output::Decide`], with the `Commit` certificate the next block carries |
+//! | (none: the keeper's bound) | [`Output::Dropped`]: messages kept and then let go, for the node to forget in its duplicate memory (D41) |
 //!
 //! # The lock is the votes (ADR-0026 §4, D22)
 //!
@@ -49,6 +50,7 @@ use hux_types::consensus::{BlockId, Evidence, QuorumCertificate, ValidatorId, Vo
 
 use crate::{
     keeper::{Added, Keeper},
+    pipeline::Memory,
     qc::{VerifiedProposal, VerifiedVote, VoteRefusal, verify_vote},
     set::ValidatorSet,
 };
@@ -126,6 +128,11 @@ pub enum Output {
     Decide(Decision),
     /// A validator signed two different messages for one slot (D5).
     Evidence(Evidence),
+    /// Messages the core had kept and has let go: a voter's future-round messages, replaced when
+    /// its higher future round arrived (the keeper's bound). Forget them in the duplicate memory
+    /// ([`crate::Pipeline::forget`]), so a later copy is checked and kept again once the round
+    /// is reached (D41).
+    Dropped(Vec<Memory>),
 }
 
 /// Why an input changed nothing. Each is named, so tests can tell them apart.
@@ -307,6 +314,7 @@ impl Core {
                 self.check_height(proposal.height())?;
                 let block_id = proposal.block_id();
                 let added = self.keeper.add_proposal(proposal);
+                self.dropped(&added, &mut out);
                 // Only a kept proposal needs the ledger's verdict, a leader's conflicting one
                 // included: line 49 may decide it (D30).
                 let kept = matches!(added, Added::New | Added::Conflict { counted: true, .. });
@@ -322,6 +330,7 @@ impl Core {
                 }
                 self.check_height(vote.vote().height)?;
                 let added = self.keeper.add_vote(vote);
+                self.dropped(&added, &mut out);
                 Self::added(added, &mut out)?;
             }
             Input::Value { round, block_id } => {
@@ -609,6 +618,21 @@ impl Core {
             });
         }
         Ok(())
+    }
+
+    /// Reports the messages the keeper let go while taking the last one (D41), so the node
+    /// forgets them. A voter's older future round is replaced only by its message at a round the
+    /// keeper held nothing of it at, so that message is always new and the outputs carrying the
+    /// report reach the caller: an input refused as a duplicate or stale returns no outputs.
+    fn dropped(&mut self, added: &Added, out: &mut Vec<Output>) {
+        let dropped = self.keeper.take_dropped();
+        if !dropped.is_empty() {
+            debug_assert!(
+                matches!(added, Added::New),
+                "messages were replaced by one the keeper did not take as new: {added:?}"
+            );
+            out.push(Output::Dropped(dropped));
+        }
     }
 
     /// What adding a message to the keeper means for the caller: evidence to report, or the

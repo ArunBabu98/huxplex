@@ -216,6 +216,15 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
       either rule, rests a whole interval from the end of the last, so a peer that never answers
       cannot keep a node stopped.
+    - **D41** (`hux-consensus`, `hux-node`): the x86_64 run of G6-T4 stalled at height 2, a
+      validator holding two prevotes and no timeout to wait for. The vote keeper replaces a
+      voter's future-round messages when its higher future round arrives, and re-broadcasts,
+      which resend every round of the height in order, make that common for a node a round or two
+      behind; the pipeline still remembered what was replaced and refused every copy as a
+      duplicate once its round came. The core now reports what the keeper lets go
+      (`Output::Dropped`) and the engine forgets it, as D38 does for what is never kept. G6-T4's
+      height wait now reports every validator's round, through a formatter shared with the
+      soak's stall report (`live::brief`).
     - **D40** (`hux-network`, `hux-node`; option C, chosen by the owner): after D39 the soak
       still stalled under load in the stale replayer's cycle. Every honest validator forwarded
       the adversary's replays, each a valid envelope it had signed around an old message, to

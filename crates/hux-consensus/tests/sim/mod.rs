@@ -989,6 +989,9 @@ impl Sim {
                     return;
                 }
                 Output::Evidence(_) => self.evidence += 1,
+                // The simulator keeps no duplicate memory: every copy it delivers reaches the
+                // core, so there is nothing to forget (D41 concerns the node's pipeline).
+                Output::Dropped(_) => {}
             }
         }
     }

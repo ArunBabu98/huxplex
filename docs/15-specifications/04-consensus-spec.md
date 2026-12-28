@@ -192,6 +192,12 @@ G6-T4 tests them one by one:
   buffer. Remembered, no copy of it could arrive again, and a round that needs it would never
   complete: the soak held two honest validators at a round for good this way, the third a round
   ahead. Forgetting costs a replayed message one verification, as any new message costs.
+- So is a message **kept and then let go** (D41): a voter's messages at a future round, replaced
+  when its higher future round arrives (§5.4). The core reports them (`Output::Dropped`) and the
+  node forgets them. A re-broadcast resends a voter's messages of every round of the height in
+  round order, so a node a round or two behind receives its round `r + 1` and then its round
+  `r + 2`; remembered, the first would be refused for good once the node reaches `r + 1`, where it
+  may be the vote the round needs.
 - A **conflicting** vote (same voter and slot, another block) is not a duplicate: it is verified
   and passed on, so the core reports the pair as evidence and counts the first conflict (§5.4).
 
@@ -261,8 +267,9 @@ finds its block and envelope in the consensus store and re-broadcasts the **same
   messages per voter and slot. Without it, a two-faced validator could give one honest node a
   decision the others could never see.
 - Above the current round, only each voter's highest round is kept, so a Byzantine validator
-  cannot fill memory with future rounds. A vote dropped by this bound is forgotten by the
-  pipeline, so its voter's re-broadcast is counted once the round is reached (D38, §4.1).
+  cannot fill memory with future rounds. A vote dropped by this bound, and the messages of a
+  voter's lower future round replaced by its higher one, are forgotten by the pipeline, so the
+  voter's re-broadcast is counted once the round is reached (D38, D41, §4.1).
 - A voter's two different votes at one slot are reported once as `Evidence::DoubleSign`.
 
 ## 6. Timing

@@ -16,6 +16,7 @@
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
 //! | a consensus message is forwarded when new, a copy only when its signer re-sends it, nothing refused (D40) | `d40_a_copy_is_forwarded_only_when_its_signer_sends_it` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
+//! | a vote the keeper let go for its voter's higher round is counted when it comes again (D41) | `d41_a_vote_replaced_by_a_higher_round_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
 //! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
 //! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
@@ -1026,6 +1027,58 @@ fn d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again() {
     deliver(&mut verdict, a, 1, VotePhase::Commit);
     deliver(&mut verdict, b, 1, VotePhase::Commit);
     deliver(&mut verdict, x, 1, VotePhase::Commit);
+    // Three precommits at round 1 start its precommit timeout; when it fires, round 2.
+    let later = Now {
+        mono: Duration::from_secs(5),
+        wall_ms: NOW.wall_ms,
+    };
+    verdict.engine.tick(later).unwrap();
+    assert!(
+        verdict.engine.status().round >= Some(2),
+        "held at round {:?}: the re-sent precommit was refused as a duplicate",
+        verdict.engine.status().round
+    );
+}
+
+/// The keeper's other drop (D41). X's round-1 precommit arrives first and is kept as X's one
+/// future round; X's round-2 prevote replaces it, as a re-broadcast, which resends a voter's
+/// votes of every round in order, delivers them to a node behind. The node skips to round 1 on
+/// A's message; A and B precommit, and X's precommit comes again. Counted, it completes the
+/// round's `2f + 1` precommits and the node moves on to round 2. Before D41 the pipeline still
+/// remembered it and refused it as a duplicate: the node held two precommits with no timeout to
+/// wait for, the shape of the stall the CI matrix's G6-T4 run reported.
+#[test]
+fn d41_a_vote_replaced_by_a_higher_round_is_counted_when_it_comes_again() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let (a, b, x) = (others[0], others[1], others[2]);
+    let deliver = |verdict: &mut Verdict, v: usize, round: u32, phase: VotePhase| {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 1, round, phase, BlockId::NIL);
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    };
+    // X's round-1 precommit, then its round-2 prevote: the second replaces the first.
+    deliver(&mut verdict, x, 1, VotePhase::Commit);
+    deliver(&mut verdict, x, 2, VotePhase::Prepare);
+    assert_eq!(verdict.engine.status().round, Some(0));
+    // A at round 1: with X ahead, f + 1 validators above round 0, so the node skips to round 1.
+    deliver(&mut verdict, a, 1, VotePhase::Prepare);
+    assert_eq!(verdict.engine.status().round, Some(1), "skipped to round 1");
+    // A and B precommit at round 1, and X's precommit comes again, as its re-broadcast would.
+    deliver(&mut verdict, a, 1, VotePhase::Commit);
+    deliver(&mut verdict, b, 1, VotePhase::Commit);
+    deliver(&mut verdict, x, 1, VotePhase::Commit);
+    assert_eq!(
+        verdict.engine.status().held.1,
+        3,
+        "X's re-sent precommit is held"
+    );
     // Three precommits at round 1 start its precommit timeout; when it fires, round 2.
     let later = Now {
         mono: Duration::from_secs(5),

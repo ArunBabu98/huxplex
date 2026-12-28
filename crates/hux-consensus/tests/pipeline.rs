@@ -29,7 +29,9 @@
 mod common;
 
 use common::*;
-use hux_consensus::{Checked, Pipeline, ProposalRefusal, QcRefusal, Refusal};
+use hux_consensus::{
+    Checked, Core, Input, Memory, Output, Pipeline, ProposalRefusal, QcRefusal, Refusal,
+};
 use hux_crypto::{
     context::Network,
     signature::Keypair,
@@ -344,6 +346,78 @@ fn d38_a_forgotten_message_is_checked_again() {
             "remembered again"
         );
     }
+}
+
+/// A message through the pipeline and into the core, as the node gives it: what the pipeline
+/// let through, and what the core's outputs were.
+fn take(p: &mut Pipeline, core: &mut Core, message: &[u8]) -> (Checked, Vec<Output>) {
+    let checked = p.check(H, message).expect("passes the first time");
+    let input = match checked.clone() {
+        Checked::Vote(vote) => Input::Vote(vote),
+        Checked::Proposal { proposal, .. } => Input::Proposal(proposal),
+        Checked::Evidence(_) => unreachable!("no evidence here"),
+    };
+    (checked, core.handle(input).expect("kept"))
+}
+
+/// What the core reported as let go among `outputs` (D41).
+fn dropped(outputs: Vec<Output>) -> Vec<Memory> {
+    outputs
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Dropped(memories) => Some(memories),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// D41: what the core lets go is what the pipeline remembered. A leader's proposal and prevote
+/// at a future round are kept; its prevote at a higher round replaces them, and the core reports
+/// both as [`Output::Dropped`], each exactly as [`Pipeline::memory`] names the checked message.
+/// Forgotten, copies of both are checked again; without D41 they were refused as duplicates for
+/// good, though their round may need them. A proposal replacing its leader's lower future round
+/// reports it too. The node is round 3's leader, so it is none of the others.
+#[test]
+fn d41_what_the_core_lets_go_is_checked_again() {
+    let me = leader(H, 3);
+    let core = || Core::new(set(), v(me), H, Vec::new()).unwrap().0;
+    let (mut node, mut p) = (core(), pipeline());
+    // X, round 1's leader: its round-1 proposal and prevote, above round 0, kept as X's one
+    // future round.
+    let x = leader(H, 1);
+    let proposal = envelope(x, 1, header(H, x), None);
+    let prevote = bytes(signed(x, H, 1, PREVOTE, header(H, x).id()));
+    let (checked_proposal, out) = take(&mut p, &mut node, &proposal);
+    assert!(dropped(out).is_empty());
+    let (checked_prevote, out) = take(&mut p, &mut node, &prevote);
+    assert!(dropped(out).is_empty());
+    // X's round-2 prevote replaces its round 1: both let go, and reported as remembered.
+    let (_, out) = take(&mut p, &mut node, &bytes(signed(x, H, 2, PREVOTE, NIL)));
+    let gone = dropped(out);
+    assert_eq!(
+        gone,
+        vec![
+            Pipeline::memory(&checked_prevote),
+            Pipeline::memory(&checked_proposal)
+        ]
+    );
+    // Still remembered, they are refused; forgotten, they are checked again.
+    for message in [&proposal, &prevote] {
+        assert_eq!(refused(&mut p, H, message.clone()), Refusal::Duplicate);
+    }
+    for memory in gone {
+        p.forget(memory);
+    }
+    assert_eq!(p.check(H, &proposal).unwrap(), checked_proposal);
+    assert_eq!(p.check(H, &prevote).unwrap(), checked_prevote);
+
+    // Y, round 2's leader: its round-1 prevote, then its round-2 proposal, which replaces it.
+    let (mut node, mut p) = (core(), pipeline());
+    let y = leader(H, 2);
+    let (checked_prevote, _) = take(&mut p, &mut node, &bytes(signed(y, H, 1, PREVOTE, NIL)));
+    let (_, out) = take(&mut p, &mut node, &envelope(y, 2, header(H, y), None));
+    assert_eq!(dropped(out), vec![Pipeline::memory(&checked_prevote)]);
 }
 
 #[test]
