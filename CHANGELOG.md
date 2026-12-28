@@ -255,6 +255,10 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       the vote's own (the genesis vote). G6-T5's observer counts it at the height it names, and
       the two disagreed. A published message is now counted at the height it names, unless
       that is past the next.
+  - CI: the macOS test job is pinned to `macos-15` (arm64). GitHub's `macos-latest` pool
+    (`macos-26-arm64`) refused the job four times for capacity on 2026-12-27, each after a
+    15-minute queue. The matrix still covers `x86_64`, `aarch64` and `arm64` Darwin; the pin is
+    to be lifted once that pool takes jobs again.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the

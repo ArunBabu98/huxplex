@@ -66,7 +66,11 @@ jobs:
         include:
           - { os: ubuntu-latest,  arch: x86_64 }
           - { os: ubuntu-24.04-arm, arch: aarch64 }
-          - { os: macos-latest,   arch: aarch64-darwin }
+          # Pinned to macos-15 (arm64) while GitHub's macos-latest pool (macos-26-arm64) refuses
+          # jobs for capacity: G6's run waited out four 15-minute queues without a runner on
+          # 2026-12-27. Still arm64 Darwin, so the matrix covers the same three targets; return
+          # to macos-latest once that pool takes jobs again.
+          - { os: macos-15,       arch: aarch64-darwin }
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
