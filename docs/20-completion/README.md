@@ -114,7 +114,10 @@ passed. The test legs ran on `x86_64`, `aarch64` and `arm64`, each **719 passed 
 ignored**, and the G6 gate suite ran on each: G6-T1 to G6-T5 by name, both D20 replay pins, and
 the 5-minute adversarial soak. Tasks S1–S11 are done; S0, the spike, was not run, by the owner's
 choice. Tasks, decisions D1–D42, evidence and the exit: the
-[G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md#g6-exit). Foundations:
+[G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md#g6-exit). The closing commit's own
+run ([52466080619](https://github.com/ArunBabu98/huxplex/actions/runs/52466080619)) failed on x86_64. The two faults it found were fixed: D42, test builds
+optimising `hux-crypto`, and the S9 test's race. Run [52489085120](https://github.com/ArunBabu98/huxplex/actions/runs/52489085120) at
+`04a8736` is green on every job, 719 · 0 · 64 on each architecture. Foundations:
 [ADR-0026](../adr/0026-g6-consensus-foundations.md), which amends ADR-0004 and ADR-0014.
 
 - **What exists.**

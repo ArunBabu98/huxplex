@@ -28,7 +28,9 @@
 > chose the core we own without the spike, so S0 is not run. Amended once the same day, during
 > S1 (a registration names its chain; the genesis marker). S1–S7 done by 2026-12-26, S8–S11
 > by 2026-12-27; decisions D1–D42, the last six (D37–D42) found by the CI matrix and by soaks
-> under load ([exit](#g6-exit)).
+> under load ([exit](#g6-exit)). The closing commit's own run, [52466080619](https://github.com/ArunBabu98/huxplex/actions/runs/52466080619) at `b61e014`,
+> failed on x86_64 twice (G6-T4, then S9's lone-validator test). D42 and the S9 test fix followed,
+> and run [52489085120](https://github.com/ArunBabu98/huxplex/actions/runs/52489085120) at `04a8736` is green on every job.
 
 ## Why this gate is load-bearing
 
@@ -216,7 +218,12 @@ green; metrics exported. Green in CI on the three-architecture matrix (standing 
   at `ef1e999`. Every job passed: the three test legs, 719 · 0 · 64 on each with the G3, G4 and
   G6 gate suites OK; rustfmt, clippy, the doc build, the fuzz targets, the reproducible build
   and the static gates; and the Security run. The macOS leg ran on `macos-15`, after seven
-  attempts cancelled by GitHub for runner capacity.
+  attempts cancelled by GitHub for runner capacity. **The closing commit's own run**, [52466080619](https://github.com/ArunBabu98/huxplex/actions/runs/52466080619)
+  at `b61e014` (docs only), failed on x86_64: G6-T4 stalled, then on the re-run S9's
+  lone-validator test raced. Both were fixed, D42 and `1e2de1c`, and run
+  [52489085120](https://github.com/ArunBabu98/huxplex/actions/runs/52489085120) at `04a8736` passed every job: 719 · 0 · 64 on each
+  architecture, the G3, G4 and G6 gate suites OK on each, the Security run too; macOS on its
+  second attempt, the first cancelled for capacity.
 - [x] **Every decision accepted by the owner**: ADR-0026 (2026-12-21) and its amendment; D1–D42,
   accepted or taken under the owner's standing delegation of review choices, each recorded in
   its row.
