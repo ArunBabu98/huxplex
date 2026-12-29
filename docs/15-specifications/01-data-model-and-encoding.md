@@ -12,7 +12,7 @@
 > `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); 🟢 `wasm_gas` as program
 > gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)); 🟢 the G6 types
 > (§3.6: registrations, the chain spec, gossip, evidence, the block protocol) built at G6, each
-> pinned by a golden vector; `ValidatorId` derived (§3).
+> pinned by a golden vector (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)); `ValidatorId` derived (§3).
 
 ## 1. Encoding rules (the determinism contract)
 

@@ -15,7 +15,9 @@
 > [#31](https://github.com/ArunBabu98/huxplex/pull/31)). That covers §1 state, §2 the transition
 > function, §3.1 signature logic, §3.2 program logic, §4 blocks and their parallel validation,
 > §5 genesis, §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
-> 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing (G6), and more than one
+> 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing, assigned to G6, which
+> closed on 2026-12-29 without it (open:
+> [01 — open items](../20-completion/01-outstanding-work.md#open-items) 6), and more than one
 > shard (§9). G4 closed on 2026-12-18, and the gas schedule V1 ([HuxVM spec
 > §6.3](08-huxvm.md)) is frozen.
 >
@@ -460,7 +462,7 @@ property: the frozen `TxBody` has no stamp (D10, D11), so transactions carry non
 - 🟢 **Non-regression.** A node MUST reject a block whose stamp regresses below its parent's:
   its `hlc` is below the parent's, or a shard counter in the parent's `vclock` is missing from it
   or lower in it (§4 check 4).
-- 🟡 **The frontier (G6).** A node MUST reject a stamp that claims to have observed an event it
+- 🟡 **The frontier (assigned to G6, not built there; open).** A node MUST reject a stamp that claims to have observed an event it
   cannot have, a vector-clock entry beyond the known frontier. That needs a view of the network,
   which is consensus's.
 

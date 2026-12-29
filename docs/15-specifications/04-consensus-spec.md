@@ -1,12 +1,13 @@
 # 04 — Consensus Specification (Q-BFT v1: Tendermint)
 
-> **Normative, 🟢 built at G6** (2026-12-26), written from the code. Q-BFT v1 is Tendermint
+> **Normative, 🟢 built at G6** (2026-12-26), written from the code; G6 closed in CI on
+> 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)). Q-BFT v1 is Tendermint
 > ([Buchman, Kwon, Milosevic, arXiv:1807.04938](https://arxiv.org/abs/1807.04938), Algorithm 1)
 > over the phases frozen at G2b, decided by [ADR-0026](../adr/0026-g6-consensus-foundations.md),
 > which amends [ADR-0004](../adr/0004-consensus-selection.md) (the v1 commit rule; the DAG mempool
 > deferred) and [ADR-0014](../adr/0014-validator-key-management.md) (the `QuorumCert` key). The
 > decisions behind each section are the [G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md)'s
-> D1–D33, cited where they apply. Signatures and contexts are the
+> D1–D41, cited where they apply. Signatures and contexts are the
 > [cryptography spec](02-cryptography-spec.md)'s; layouts follow
 > [01-data-model-and-encoding](01-data-model-and-encoding.md); the ledger a block is checked by
 > is [03-hrm-state-transition](03-hrm-state-transition.md); the transport is

@@ -20,10 +20,13 @@ elaborates it into a checklist.
 
 A v1 release is "done" when **all** of these are true and tested:
 
-> **Progress against this list, re-audited 2026-12-18: 11 of 21 boxes**, each green in CI on the
-> three-architecture matrix: the cryptography and encoding section in full, the transport, and
-> the four ledger boxes (G3, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). Consensus, the devnet, economy and operability are
-> unbuilt. (The 2026-09-23 audit counted 3, the three primitives; the 2026-12-15 audit 7.)
+> **Progress against this list, re-audited 2026-12-29: 13 of 21 boxes**, each green in CI on the
+> three-architecture matrix: the cryptography and encoding section in full, the transport, the
+> four ledger boxes (G3, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)), and two consensus boxes, the three-phase
+> commit and the round-robin leader (G6, run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)). Two
+> consensus boxes are half-met; the devnet, economy and operability are unbuilt. (The
+> 2026-09-23 audit counted 3, the three primitives; the 2026-12-15 audit 7; the 2026-12-18
+> audit 11.)
 > Evidence: [`../20-completion/`](../20-completion/).
 >
 > **G4 adds no box, and changes two.** The ledger section allowed program logic to be stubbed,
@@ -34,8 +37,8 @@ A v1 release is "done" when **all** of these are true and tested:
 > criterion 3 need (G4-T5), but exporting metrics is G7's, so that box stays open.
 >
 > **G6 builds consensus** (Tendermint over the frozen phases, [ADR-0026](../adr/0026-g6-consensus-foundations.md),
-> [04 — Consensus](04-consensus-spec.md)), done locally 2026-12-26 and closing in CI. Closed, it
-> ticks two boxes: the three-phase commit and the round-robin leader. It half-meets two more and
+> [04 — Consensus](04-consensus-spec.md)), closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398),
+> PR [#34](https://github.com/ArunBabu98/huxplex/pull/34)). It ticks two boxes: the three-phase commit and the round-robin leader. It half-meets two more and
 > says so below: the signer guard and slashing (the guard and double-sign evidence are built; no
 > stake moves; invalid proposals are recorded locally, not as evidence), and key custody (the signer, its guard
 > and vote-key epochs are built; the signer is in-process). It meters the PQ signature overhead
@@ -43,9 +46,9 @@ A v1 release is "done" when **all** of these are true and tested:
 > metrics box stays open. Four validators finalize blocks on real QUIC in-process; a devnet of
 > separate processes is G7's.
 >
-> The count is of boxes, not effort. The remaining boxes are G6's and G7's, among them
-> consensus, the largest and riskiest gate, so 11 of 21 overstates how far through v1 the work
-> is.
+> The count is of boxes, not effort. The eight left are the devnet, the economy, operability
+> and the two half-met consensus boxes; the devnet's 24-hour soak and the research report alone
+> are large, so 13 of 21 overstates how far through v1 the work is.
 
 ### Cryptography & encoding (mostly 🟢 today)
 - [x] ML-DSA-44 sign/verify with context strings (exists)
@@ -78,18 +81,18 @@ A v1 release is "done" when **all** of these are true and tested:
       is 0 because transactions carry no causal stamp
 
 ### Consensus & networking
-- [ ] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md)):
+- [x] Q-BFT three-phase commit with QCs over the block-phase contexts ([04](04-consensus-spec.md)):
       **built at G6**, Tendermint over the frozen `PrePrepare`, `Prepare` and `Commit` phases, a
-      `Commit` QC per decision carried by the next block (G6-T1, T2, T4); ticked when G6 closes
-      in CI
+      `Commit` QC per decision carried by the next block (G6-T1, T2, T4); G6, CI 2026-12-29
+      (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
 - [ ] Anti-double-sign signer guard + slashing for double-sign and causal regression: **half-met
       at G6**. The guard is built and unconditional across a crash (`hux-signer`, G6-T3), and
       double-sign evidence is detected, verified, gossiped and persisted. No stake moves (v1 has
       no staking), and a causal regression is an invalid proposal, refused by every honest
       validator and recorded locally, which no other node can check without the parent state
       ([04 §10](04-consensus-spec.md))
-- [ ] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
-      `leader(h, r) = validators[(h + r) mod n]`; ticked when G6 closes in CI
+- [x] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
+      `leader(h, r) = validators[(h + r) mod n]`; G6, CI 2026-12-29
 - [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
       ([05](05-network-wire-protocol.md)): G5, CI 2026-10-08
 - [ ] 3–5 nodes produce and finalize blocks on a local devnet: four validators finalize blocks

@@ -7,7 +7,8 @@
   [ADR-0014](0014-validator-key-management.md) (the `QuorumCert` key: its identity, epochs and
   cap). Closes the [G2b plan](../18-implementation-plan/05-g2b-consensus-encoding.md)'s open
   item 2 (how `ValidatorId` is derived). Leaves [ADR-0020](README.md) (erasure-coded block
-  propagation) reserved.
+  propagation) reserved. G6 closed in CI on 2026-12-29 (run
+  [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)).
 - Date: 2026-12-18
 - Deciders: Founding architect, distributed systems, security
 

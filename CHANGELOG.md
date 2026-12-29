@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### G6 — Q-BFT consensus, in progress
+### G6 — Q-BFT consensus, closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
+All five gate tests, both replay pins and the 5-minute adversarial soak green on `x86_64`,
+`aarch64` and `arm64`; closed by the owner 2026-12-29.
 Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementation-plan/08-g6-qbft-consensus.md).
 
 #### Added
@@ -268,6 +270,12 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
     (`macos-26-arm64`) refused the job four times for capacity on 2026-12-27, each after a
     15-minute queue. The matrix still covers `x86_64`, `aarch64` and `arm64` Darwin; the pin is
     to be lifted once that pool takes jobs again.
+- **G6 closed** (2026-12-29, the owner's decision), green on the three-architecture matrix in
+  run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398) at `ef1e999`: 719 passed, 0
+  failed, 64 ignored on each architecture, and the G3, G4 and G6 gate suites OK on each. Spec 06
+  ticks two boxes, the three-phase commit and the round-robin leader: 13 of 21. Recorded as
+  still open: the Quint and TLA+ read, the causal frontier of HRM spec §8 (assigned to G6, not
+  built there), and the two open items G6 was to settle.
 
 ### G4 — HuxVM execution, closed in CI 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305))
 All five gate tests green on `x86_64`, `aarch64` and `arm64`; the gas schedule V1 frozen by the

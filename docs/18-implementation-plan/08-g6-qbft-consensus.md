@@ -20,10 +20,15 @@
 >
 > This file is the *how*: which file, in what order, proven by which test.
 >
-> **Status: 🟡 in progress.** Plan written 2026-12-18. ADR-0026 accepted by the owner
-> 2026-12-21, as proposed; the owner chose the core we own without the spike, so S0 is not run.
-> Amended once the same day, during S1 (a registration names its chain; the genesis marker).
-> **S1 done 2026-12-21**; **S2 done 2026-12-21**; **S3 done 2026-12-26**; **S4 done 2026-12-26**; **S5 done 2026-12-26**; **S6 done 2026-12-26**; **S7 done 2026-12-26**; **S8 done locally 2026-12-26** (CI with S11); **S9 done locally 2026-12-26** (CI with S11); **S10 done locally 2026-12-26** (CI with S11); **S11 done locally 2026-12-27**; the close next: CI on the matrix.
+> **Status: 🟢 closed 2026-12-29**, green on the three-architecture matrix: run
+> [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398), PR #34 at `ef1e999`, on
+> rustc 1.88. Every job passed. The test legs ran on `x86_64`, `aarch64` and `arm64` (macOS on
+> `macos-15`), each **719 passed · 0 failed · 64 ignored**, with the G6 gate suite OK on each.
+> Plan written 2026-12-18. ADR-0026 accepted by the owner 2026-12-21, as proposed; the owner
+> chose the core we own without the spike, so S0 is not run. Amended once the same day, during
+> S1 (a registration names its chain; the genesis marker). S1–S7 done by 2026-12-26, S8–S11
+> by 2026-12-27; decisions D1–D41, the last five (D37–D41) found by the CI matrix and by soaks
+> under load ([exit](#g6-exit)).
 
 ## Why this gate is load-bearing
 
@@ -183,3 +188,58 @@ green; metrics exported. Green in CI on the three-architecture matrix (standing 
    that changes it, and flagged to the owner.
 3. ~~**The soak's length in CI**~~ (D18): taken as written on 2026-12-21, the same way: 5 minutes
    per architecture in CI, with a 1-hour local run before the close.
+
+## G6 exit
+
+**Exit** (action plan): a 4-node cluster survives an adversarial soak; safety and liveness tests
+green; metrics exported. Green in CI on the three-architecture matrix (standing rule #1).
+
+- [x] **G6-T1…T5 green**, by name, through `scripts/g6-gate.sh`, each row's count held to the
+  `fn g6_tN_` definitions; the live rows run twice on each runner.
+- [x] **A 4-node cluster survives an adversarial soak**: in CI, 300 s on each runner, the
+  adversary rotating through two-faced, silent, stale-replaying and `nil`-voting cycles across
+  partitions and crash-restarts: 583–626 heights, and 1,651–2,025 pieces of evidence, every one
+  naming the adversary. Locally, D18's 1-hour run (60 cycles, 5,457 heights over 38 key epochs,
+  10,006 pieces of evidence).
+- [x] **Safety and liveness green**: G6-T1 (no fork under a two-faced validator, simulated at
+  `n` = 4 and 7 under every strategy, and live on QUIC) and G6-T2 (a 2 | 2 partition halts
+  without forking and resumes on heal, live and simulated), with G6-T3 and G6-T4 beside them.
+- [x] **Metrics**: the PQ signature overhead and block time metered per height and rendered as
+  OpenMetrics text (G6-T5), checked against an independent count. The gate run's committed
+  blocks measured the same on all three runners: 130,148 B over 12 heights, 83.7 % of it ML-DSA
+  signatures and 12.1 % public keys; an empty block is 7,552 B, 96.1 % signatures. Serving the
+  metrics is G7's, so the v1-scope metrics box stays open.
+- [x] **Deterministic across architectures**: both D20 replay pins (64 simulated heights; 64
+  heights over real ledgers) hold on `x86_64`, `aarch64` and `arm64`, and so do G3's and G4's.
+- [x] **Green in CI on the three-architecture matrix**: run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)
+  at `ef1e999`. Every job passed: the three test legs, 719 · 0 · 64 on each with the G3, G4 and
+  G6 gate suites OK; rustfmt, clippy, the doc build, the fuzz targets, the reproducible build
+  and the static gates; and the Security run. The macOS leg ran on `macos-15`, after seven
+  attempts cancelled by GitHub for runner capacity.
+- [x] **Every decision accepted by the owner**: ADR-0026 (2026-12-21) and its amendment; D1–D41,
+  accepted or taken under the owner's standing delegation of review choices, each recorded in
+  its row.
+
+**Still open, recorded rather than closed:**
+- Malachite's Quint specification and the Tendermint TLA+ specification have not been read
+  against the core (Risks), because neither could be fetched;
+  [04 §7](../15-specifications/04-consensus-spec.md#7-safety-and-liveness) says so.
+- The causal frontier of [HRM spec §8](../15-specifications/03-hrm-state-transition.md): a
+  block's causal stamp is checked only for non-regression against its parent, so a Byzantine
+  proposer can claim vector-clock counters no one has observed. Nothing in v1 reads them
+  (`causal_complexity` is 0, and time is advisory, D8), so no gate test depends on it; but §8
+  assigned the check to G6, and G6 did not build it. Open for the owner
+  ([01 — open items](../20-completion/01-outstanding-work.md#open-items) 6).
+- The two open items G6 was to settle
+  ([01 — open items](../20-completion/01-outstanding-work.md#open-items) 1 and 3): a
+  `Transaction` key bound by the registration, and the identity key's HD path, due by G7.
+- Follow-ups: the mempool topic is not judged as the consensus topic is (D40); a validator's
+  own re-sends are forwarded each time, without a rate limit (D40, option C); the macOS job's
+  `macos-15` pin returns to `macos-latest` once that pool takes jobs; and one cycle-1 soak stall
+  on `aarch64` (run 52137810325, before D41) passed on re-run and has not recurred, so it is
+  recorded as unexplained, not as fixed.
+
+**G6 is closed. G7 (the devnet, v1's exit gate) is next.** G6 ticks two boxes of the v1
+Definition of Done, the three-phase commit and the round-robin leader, which now stands at 13
+of 21 ([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2). The signer guard and
+slashing, and validator key custody, are half-met and stay unticked.

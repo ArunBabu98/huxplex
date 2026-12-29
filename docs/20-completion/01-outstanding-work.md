@@ -77,6 +77,17 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    `clippy -D warnings`. Fix at that point: a libp2p release whose derive no longer trips it, or a
    scoped `#[allow(unreachable_code)]` on the struct with this reason beside it.
    **Owner: build, at the next toolchain bump.**
+6. **(found 2026-12-29, at G6's close) The causal frontier of HRM spec §8 is not built.** §8
+   requires a node to reject a block whose causal stamp claims an event it cannot have observed,
+   a vector-clock entry beyond the known frontier, and assigned the check to G6, because it needs
+   a view of the network. G6 did not build it, and no G6 document mentions it: the ledger checks
+   only that a stamp does not regress below its parent's (`regresses` in `hux-state`), and an
+   honest proposer advances shard 0's counter by one. So a Byzantine proposer can claim counters
+   no one has observed, or other shards' entries. Nothing in v1 reads them (`causal_complexity`
+   is 0, and time is advisory, consensus spec D8), so no safety or liveness property depends on
+   it, but the research data the stamps feed would carry what a proposer claimed. Options: bound
+   the stamp in v1 (single shard: only shard 0's entry, advanced by exactly one), or move the
+   frontier out of v1 in §8. **Owner: protocol.**
 
 ## Dependency advisories — 2026-12-15
 
@@ -502,17 +513,17 @@ Not Layer-0 work, and not to be started early. Listed so the distance is visible
 | **G2** | Canonical `Codec` (postcard) + canonical decode; `Resource`, `Transaction`, `Block`, `Vote`, `GossipMessage`, `DhtEntry` | **G2a closed** 2026-10-08. **G2b closed** 2026-12-15 (run [49515471559](https://github.com/ArunBabu98/huxplex/actions/runs/49515471559)): [plan](../18-implementation-plan/05-g2b-consensus-encoding.md) |
 | **G3** | HRM single-shard state, CommitmentSet + NullifierSet over a sparse Merkle set, redb ([ADR-0024](../adr/0024-g3-ledger-foundations.md)), `TxWeight` | **G3 closed** 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)): S1–S10 (output disclosure, domains, sparse Merkle set, `tx_root`, the STF, blocks and genesis, redb, pruning and snapshots, the gate suite, the specs); all five gate tests green on the three-architecture matrix; replay to a pinned root; D5–D13 accepted — PR [#30](https://github.com/ArunBabu98/huxplex/pull/30), [plan](../18-implementation-plan/06-g3-hrm-state.md#g3-exit) |
 | **G4** | Deterministic gas-metered execution, and parallel validation (G4a and G4-T4/T5 brought back in by [ADR-0025](../adr/0025-g4-huxvm-foundations.md) §1) | **G4 closed** 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR [#31](https://github.com/ArunBabu98/huxplex/pull/31)): S0–S11, S9a and S10a ([plan](../18-implementation-plan/07-g4-huxvm-execution.md#g4-exit)); an RV64IM interpreter of our own, programs as resources, parallel validation; G4-T1…T5 green on three architectures; the gas schedule V1 frozen ([spec](../15-specifications/08-huxvm.md)) |
-| **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | **G6 built, closing in CI** (done locally 2026-12-26, PR [#34](https://github.com/ArunBabu98/huxplex/pull/34)): S1–S11 ([plan](../18-implementation-plan/08-g6-qbft-consensus.md)); Tendermint over the frozen phases, a core of our own, the write-ahead signer, double-sign evidence, the node on QUIC; G6-T1…T5, the soak and a fuzz target green locally; the DAG mempool deferred and no stake moved ([ADR-0026](../adr/0026-g6-consensus-foundations.md)); spec [04](../15-specifications/04-consensus-spec.md) |
+| **G6** | Q-BFT three-phase commit, DAG mempool, signer guard, slashing | **G6 closed** 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398), PR [#34](https://github.com/ArunBabu98/huxplex/pull/34)): S1–S11 ([plan](../18-implementation-plan/08-g6-qbft-consensus.md#g6-exit)); Tendermint over the frozen phases, a core of our own, the write-ahead signer, double-sign evidence, the node on QUIC; G6-T1…T5 and the adversarial soak green on three architectures; the DAG mempool deferred and no stake moved ([ADR-0026](../adr/0026-g6-consensus-foundations.md)); spec [04](../15-specifications/04-consensus-spec.md) |
 | **G7 ★** | 3–5 node devnet, 24-hour soak, research report — **the v1 exit gate** | no code |
 
-The v1 Definition of Done stands at **11 of 21** boxes as of 2026-12-18 (unchanged since 2026-12-16)
+The v1 Definition of Done stands at **13 of 21** boxes as of 2026-12-29
 ([`06-v1-scope.md`](../15-specifications/06-v1-scope.md) §2; it was 3 at the 2026-09-23 audit and
 7 on 2026-12-15). The four new boxes are the ledger's (G3). G4 adds none: it builds the program
-logic the ledger box allowed to be stubbed. G6 ticks two when it closes in CI (the three-phase
-commit and the round-robin leader), making 13, and half-meets two more, which stay unticked. The boxes still open are consensus, the devnet, the
-economy and operability, the bulk of the effort. Its exit criteria (a 24-hour soak without a
-safety fault, a published research report, a security self-review) are not approachable until G6
-exists.
+logic the ledger box allowed to be stubbed. G6 ticked two at its close (the three-phase commit
+and the round-robin leader), making 13, and half-meets two more, which stay unticked. The boxes
+still open are the devnet, the economy and operability, and the two half-met consensus boxes.
+Its exit criteria (a 24-hour soak without a safety fault, a published research report, a
+security self-review) are G7's to meet, on the consensus G6 built.
 
 > **Standing rule:** if it is not in §2 of the v1 scope contract, it is out of v1 by definition, and
 > moving it in requires an RFC. That rule is the defence against risk #1, *scope collapse*.

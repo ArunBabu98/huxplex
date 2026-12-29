@@ -106,12 +106,15 @@ commit, `b19e3ee`, with V1 frozen, is green on the same matrix: run
 already allowed program logic to be stubbed, and G4 builds it instead. The parallel speedup that
 exit criterion 3 needs is now measured; exporting it is G7's. What remains is G6 and G7.
 
-## G6 — done locally 2026-12-26, closing in CI
+## G6 — closed 2026-12-29
 
-**G6 (Q-BFT consensus) is built and green locally**; it closes when CI's three-architecture
-matrix runs the G6 gate suite green (standing rule #1). Tasks S1–S11 are done; S0, the spike, was
-not run, by the owner's choice. Tasks, decisions D1–D41 and evidence: the
-[G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md). Foundations:
+**G6 (Q-BFT consensus) closed in CI on 2026-12-29**: run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398),
+PR [#34](https://github.com/ArunBabu98/huxplex/pull/34) at `ef1e999`, on rustc 1.88. Every job
+passed. The test legs ran on `x86_64`, `aarch64` and `arm64`, each **719 passed · 0 failed · 64
+ignored**, and the G6 gate suite ran on each: G6-T1 to G6-T5 by name, both D20 replay pins, and
+the 5-minute adversarial soak. Tasks S1–S11 are done; S0, the spike, was not run, by the owner's
+choice. Tasks, decisions D1–D41, evidence and the exit: the
+[G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md#g6-exit). Foundations:
 [ADR-0026](../adr/0026-g6-consensus-foundations.md), which amends ADR-0004 and ADR-0014.
 
 - **What exists.**
@@ -132,7 +135,8 @@ not run, by the owner's choice. Tasks, decisions D1–D41 and evidence: the
     entries in [01](../15-specifications/01-data-model-and-encoding.md),
     [02](../15-specifications/02-cryptography-spec.md) and
     [05](../15-specifications/05-network-wire-protocol.md).
-- **What it proved, locally.**
+- **What it proved**, in CI on each architecture and, for the 1-hour soak and the repeats,
+  locally.
   - G6-T1: no fork with a two-faced validator, in the simulator (`n` = 4 and 7, nine
     strategies, seeded runs) and live on QUIC, with evidence naming it and only it.
   - G6-T2: a 2 | 2 partition halts without forking and resumes on heal.
@@ -140,8 +144,9 @@ not run, by the owner's choice. Tasks, decisions D1–D41 and evidence: the
     never sign twice.
   - G6-T4: every replayed or relabelled vote refused by name and counted.
   - G6-T5: the PQ signature overhead metered per height and checked against an independent
-    count. Signatures were 77 % of consensus traffic and 96 % of an empty block, on one
-    4-validator run.
+    count. Signatures were 77 % of consensus traffic and 96 % of an empty block; the closing
+    run's committed blocks measured the same on all three architectures (130,148 B over 12
+    heights, 83.7 % signatures).
   - The live gate tests each ran 15 times in a row.
   - The soak: an adversary rotating four strategies through partitions and crash-restarts. The
     1-hour run passed on 2026-12-27 (60 cycles, 5,457 heights over 38 key epochs, 10,006
@@ -149,7 +154,9 @@ not run, by the owner's choice. Tasks, decisions D1–D41 and evidence: the
     D35, D36, and two in the test's own adversary and diagnosis.
   - A fuzz target drives the simulator. Mutation runs, one at a time, are recorded per task.
 - **What is not done.**
-  - **CI** on the matrix, which is the close.
+  - **The causal frontier** of [HRM spec §8](../15-specifications/03-hrm-state-transition.md),
+    assigned to G6, was not built: a stamp is checked only for non-regression. Nothing in v1
+    reads it ([01 — open items](01-outstanding-work.md#open-items) 6).
   - **The Quint and TLA+ specifications** have not been read against the core, which the plan's
     risk table intended ([04 §7](../15-specifications/04-consensus-spec.md)).
   - **No stake moves.** Evidence is recorded, and invalid proposals are recorded locally (D34).
@@ -161,9 +168,13 @@ not run, by the owner's choice. Tasks, decisions D1–D41 and evidence: the
   - Serving the metrics is G7's.
   - Two open items G6 was to settle are still open
     ([01 — open items](01-outstanding-work.md#open-items) 1 and 3).
+  - Follow-ups: the mempool topic is not judged (D40); a validator's own re-sends are forwarded
+    without a rate limit; the macOS job's `macos-15` pin is lifted once `macos-latest` takes
+    jobs; one cycle-1 soak stall on `aarch64`, before D41, passed on re-run, has not recurred,
+    and is unexplained.
 
-**Against the v1 Definition of Done:** 11 of 21 boxes until G6 closes, then 13: the three-phase
-commit and the round-robin leader. The signer guard and slashing, and validator key custody, are
+**Against the v1 Definition of Done:** 13 of 21 boxes. G6 ticks two: the three-phase commit and
+the round-robin leader. The signer guard and slashing, and validator key custody, are
 half-met and stay unticked ([06 §2](../15-specifications/06-v1-scope.md)). What remains after G6
 is G7, and the economy and operability boxes.
 
@@ -226,7 +237,7 @@ Implementation contradicted the plan in five places, each recorded where it live
 
 **The wider v1** — the devnet of [`15-specifications/06-v1-scope.md`](../15-specifications/06-v1-scope.md)
 — remains well beyond Layer 0. G2b is closed (2026-12-15); G3 is closed (2026-12-16); G4 is
-closed (2026-12-18); G6 is built and closing in CI (2026-12-26); G7 has no code. Layer 0 is the
+closed (2026-12-18); G6 is closed (2026-12-29); G7 has no code. Layer 0 is the
 *floor* of v1.
 
 ## Contents
