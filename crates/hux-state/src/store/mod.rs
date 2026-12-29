@@ -102,6 +102,11 @@ pub struct StateChanges {
     /// The block these changes are, which becomes the new tip. `None` only for state changes
     /// outside a chain (the S5 transaction tests); the [`crate::ledger::Ledger`] always sets it.
     pub block: Option<Block>,
+    /// The HUX these changes burn: the sum of their transactions' [`crate::stf::CheckedTx`]
+    /// burns (G7 · S3; [`crate::fee`]). A meter, not state: nothing is stored for it, and it
+    /// changes no root. It saturates at `u128::MAX`, which no chain whose HUX supply fits a
+    /// `u128` can reach.
+    pub burned: u128,
 }
 
 /// One of the two sets, where a method serves either.

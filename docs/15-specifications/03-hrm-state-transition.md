@@ -12,7 +12,7 @@
 > and parameters are built-in logics with `LogicProof` kinds 4 and 5; §8's stamp is exactly one
 > `vclock` entry, shard 0, the parent's plus one. Where this text and ADR-0027 differ, ADR-0027
 > governs until G7 rewrites the sections as built. Rewritten so far: §4 check 4 and §8, the stamp
-> (G7 · S2, 2026-12-29).
+> (G7 · S2, 2026-12-29); §2.1 check 9, the fee and the burn (G7 · S3, 2026-12-29).
 >
 > **Status (2026-12-18).** 🟢 **Built for a single shard** at G3 (signature logic) and G4
 > (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
@@ -124,7 +124,7 @@ Indices below are positions in `body.consumed` (input `i`), `body.created` and `
 | 6 | for each input `i`, in order: (a) `consumed[i]` is live, giving resource `rᵢ`; (b) `nullifiers[i] = Nullifier(rᵢ, spender_binding)`; (c) `nullifiers[i]` ∉ NullifierSet; (d) `rᵢ` is not a code resource; (e) `proofs[i]`'s kind is `rᵢ`'s logic's: a signature proof under `SIGNATURE_LOGIC_V1`, a program proof under any other `logic_ref`; then, for a signature proof, (f) `rᵢ.data` is one canonical public key of the suite's scheme and (g) the proof's witness index is `< |witnesses|`; for a program proof, (h) `rᵢ.logic_ref` names a live code resource | (a) `InputNotLive`, (b) `WrongNullifier`, (c) `AlreadySpent`, (d) `CodeNotSpendable`, (e) `ProofKindMismatch`, (f) `MalformedOwner`, (g) `MissingWitness`, (h) `ProgramNotDeployed` | §3; G4 D11 |
 | 7 | *moved to 13 (G4 D11)* | | |
 | 8 | for each output `j`, in order: (a) not ephemeral; (b) its suite is `body.suite`; (c) its encoding fits `MAX_RESOURCE_LEN`; (d) by its logic: under `SIGNATURE_LOGIC_V1`, its `data` is one canonical public key of the suite's scheme; under `CODE_LOGIC_V1`, it is in the canonical code form (§3.2) and its program is valid ([08 §4](08-huxvm.md)); under any other `logic_ref`, that program is live; (e) its commitment is not live; (f) its nullifier is not spent | (a) `OutputEphemeral`, (b) `OutputSuiteMismatch`, (c) `OutputTooLarge`, (d) `OutputMalformedOwner`, `NonCanonicalCode`, `InvalidProgram { reason }`, `OutputProgramUnavailable`, (e) `OutputNotFresh`, (f) `OutputAlreadySpent` | D8; G4 D4, D11 |
-| 9 | for every label `L`: Σ `quantity` of inputs with `L` = Σ `quantity` of outputs with `L`, summed in `u128` | `BalanceOverflow` (a sum overflows), else `Unbalanced` for the smallest unbalanced label | ADR-0024 §4 |
+| 9 | for every label `L`: Σ `quantity` of inputs with `L` = Σ `quantity` of outputs with `L`, summed in `u128`; except `HUX_LABEL`, whose inputs may exceed its outputs. Then `burned` = Σ HUX in − Σ HUX out (0 without HUX) is at least `fee = gas_price × scalar_weight` (§2.3), computed in `u128` | `BalanceOverflow` (a sum overflows), else `Unbalanced` for the smallest unbalanced label (HUX only if it rises); then `FeeOverflow` (the fee overflows), else `Underpaid { fee, burned }` | ADR-0024 §4; ADR-0027 §2, G7 D2 |
 | 10 | each signature input's witness verifies, under `rᵢ`'s owner key, over `Codec(TxBody)` in context `huxplex-{network}:tx:v1` | `BadWitness` | §3.1 |
 | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share (§3.2) | `ProgramRejected { code }`, `ProgramTrapped { trap }`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
 | 12 | the gas the programs consumed equals the declared `wasm_gas` | `GasMismatch` | G4 D8 |
@@ -148,8 +148,17 @@ Notes on the checks:
   store and snapshot decodes a resource under, so a larger resource could be created but never
   read back. Ephemeral resources exist for intents, which [v1 scope](06-v1-scope.md) §3
   excludes.
-- **Check 9** admits no mint or burn in v1. Supply is created only at genesis (§5), so per-label
-  supply is constant on every chain (G3-T3).
+- **Check 9** admits no mint in v1, and one burn: of HUX, by at least the fee (G7 · S3; ADR-0027
+  §2). Supply is created only at genesis (§5), so every label's supply is constant on every
+  chain (G3-T3), except HUX's, which falls by exactly the burns (G7-E1). `HUX_LABEL =
+  H(label, "HUX")` in the domain `huxplex:label:v1`. A transaction pays by imbalance: `TxBody`
+  has no fee field, and **all** of `burned` is destroyed, the excess over the fee included, so a
+  builder that cannot know its final length in advance may round up (`builder::paying`). The
+  burn may pay for nothing else: HUX falling never balances another label rising. At a
+  `gas_price` of 0 (the devnet parameters', and every chain's before G7) the fee is 0 and every
+  label but HUX is held to G3's rule. `gas_price` is a genesis parameter until G7 · S5 moves it
+  into state. A block's burn is the sum of its transactions', reported with its state changes
+  (`StateChanges::burned`) and metered by the node (`hux_burned_total`).
 - **Check 10**: several inputs owned by one key MAY share one witness. Each distinct
   `(witness, key)` pair is verified once.
 - **Checks 11–13** come last because they are the most expensive: a malformed, unbalanced or

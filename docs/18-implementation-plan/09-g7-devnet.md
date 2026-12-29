@@ -22,9 +22,9 @@
 >
 > This file is the *how*: which file, in what order, proven by which test.
 >
-> **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29. S1 (keys) and S2
-> (the stamp) done the same day; S2 amended ADR-0027 §3 and D4 (the causal-regression evidence
-> carries no certificate).
+> **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29. S1 (keys), S2
+> (the stamp) and S3 (HUX, fees, burn) done the same day; S2 amended ADR-0027 §3 and D4 (the
+> causal-regression evidence carries no certificate).
 
 ## Why this gate is load-bearing
 
@@ -121,7 +121,7 @@ Part B, the devnet:
 |---|---|---|
 | **S1** ✅ | **Keys** (D7): the identity key's HD path (crypto spec); the `Transaction` key in the registration; ADR-0026's amendment; golden vectors re-pinned | The registration's golden re-pinned, the G6 bytes kept and refused at decode; identity keys derived reproducibly from a seed, pinned by an independently computed vector; a malformed `Transaction` key, one that is a vote key, or one two validators register, each refused by name. *Done 2026-12-29.* |
 | **S2** ✅ | **The stamp** (D5): the ledger refuses any stamp but shard 0's counter plus one; `Evidence::CausalRegression`, checkable from headers | Every refusal by name; every existing replay pin unchanged; causal-regression evidence verified and refused by name (wrong parent, valid stamp, not a PrePrepare, another proposer, a header the vote does not sign; *amended*: "uncertified parent" became a parent other than the one the header names, as the evidence carries no certificate). *Done 2026-12-29.* The rule is written once, `CausalStamp::check_successor`, and the ledger, the evidence and the proposing engine share it. A node building evidence from a regressing proposal it receives is S4's, with G7-E3. |
-| **S3** | **HUX, fees, burn** (D1, D2): `fee.rs`, check 9 amended, burn metered | **G7-E1** green; G3's and G4's gates and pins unchanged at `gas_price` 0 |
+| **S3** ✅ | **HUX, fees, burn** (D1, D2): `fee.rs`, check 9 amended, burn metered | **G7-E1** green; G3's and G4's gates and pins unchanged at `gas_price` 0. *Done 2026-12-29.* `HUX_LABEL` in a new hash domain, `huxplex:label:v1`, pinned; `gas_price` a genesis field of `LedgerParams` (0 in the devnet's) until S5 reads it from state; check 9 refuses HUX rising (`Unbalanced`), a burn under the fee (`Underpaid`) and a fee past `u128` (`FeeOverflow`); a block's burn is `StateChanges::burned`, returned by `apply_block_on` and metered (`hux_burned_total`); `builder::paying` pays at least the fee by a bounded fixed point. G7-E1 in `hux-state/tests/fee.rs` |
 | **S4** | **Authority, bonds, slashes** (D3, D4, D8): `Authority`, kind 4, the stake logic, the genesis bond check | **G7-E2**, **G7-E3** green; kind 4's golden vector; a slash without evidence, with forged or foreign evidence, or for a burned bond refused by name |
 | **S5** | **Parameters** (D6): the parameters resource, kind 5, the ledger reading its parent's parameters | **G7-E4** green; kind 5's golden vector; a short quorum, a duplicate signer and a non-validator refused by name |
 | **S6** | **The node and the economy**: the mempool and the builder price fees; the engine submits slashes for evidence it holds; the fuzz targets cover kinds 4 and 5 | The live cluster pays fees, slashes a two-faced validator and changes a parameter, in a test |

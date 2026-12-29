@@ -154,6 +154,7 @@ state that used it.
 | `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, and `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4) | G3 |
 | `huxplex:program-hash:v1` | anything a program passes to the HuxVM host's `hash` | a program's own digests; never equal to a ledger value | G4 |
 | `huxplex:chain-spec:v1` | `Codec(ChainSpec)` | the chain-spec id, the `label` of the genesis chain-spec marker; the marker's `logic_ref` is `builtin-logic` over `"chain-spec"` ([01 §3.6](01-data-model-and-encoding.md), [04 §2.3](04-consensus-spec.md)) | G6 |
+| `huxplex:label:v1` | a protocol-named label's name (`"HUX"`) | `HUX_LABEL`, the fee asset's label, `9633bcc1…56275914` ([03 §2.1](03-hrm-state-transition.md) check 9; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §2) | G7 |
 
 The tree shapes the G3 rows hash are defined in [ADR-0024](../adr/0024-g3-ledger-foundations.md)
 §3 (the sparse Merkle set) and the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md),

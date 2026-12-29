@@ -27,7 +27,7 @@
 //! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness` | HRM §2.4, §2.6; G4 D11 |
 //! | 7 | *moved to 13 by G4: a program may use any witness, so use is known only after 11* | | G4 D11 |
 //! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8; G4 D4, D8, D11 |
-//! | 9 | per label, Σ consumed = Σ created | `Unbalanced`, `BalanceOverflow` | HRM §2.7, ADR-0024 §4 |
+//! | 9 | per label, Σ consumed = Σ created, except HUX, which may fall: by at least the fee, and the whole fall is burned | `Unbalanced`, `BalanceOverflow`, `FeeOverflow`, `Underpaid` | HRM §2.7, ADR-0024 §4; ADR-0027 §2, G7 D2 |
 //! | 10 | each signature input's witness verifies under its owner key in `tx:v1` | `BadWitness` | HRM §2.6, §3 |
 //! | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share | `ProgramRejected`, `ProgramTrapped`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
 //! | 12 | the gas the programs consumed = the declared `wasm_gas` | `GasMismatch` | G4 D8 |
@@ -49,7 +49,8 @@
 //! **Gas** (D8, D10). `body.weight.wasm_gas` is the transaction's budget, shared by its program
 //! inputs in input order: each runs on what the earlier ones left. One that runs past it is
 //! `OutOfGas`, and then the transaction is invalid, nothing is charged, and a block including it
-//! is invalid: v1 has no fees to charge, so the defence is the bound, the per-transaction gas
+//! is invalid. A fee (G7 · S3) is burned only by a valid transaction, so an invalid one still
+//! costs its sender nothing on-chain, and the defence remains the bound, the per-transaction gas
 //! limit. Once every program has accepted, the gas consumed must **equal** the declared amount
 //! (`GasMismatch`), because the recorded weight is signed research data (G3 D10). The builder
 //! finds it by a dry run ([`crate::builder::build`]). The gas schedule is [`GAS_SCHEDULE`], a
@@ -91,6 +92,7 @@ use hux_vm::{
 
 use crate::{
     error::StoreError,
+    fee::{fee, hux_label},
     logic::{
         deployed_program, is_canonical_code, is_code, owner_key, signature_logic, spender_binding,
     },
@@ -207,6 +209,10 @@ pub enum InvalidTx {
     },
     #[error("label {}'s quantities overflow u128", hex(label))]
     BalanceOverflow { label: Hash32 },
+    #[error("the fee overflows u128: gas_price times the scalar weight (G7 D2)")]
+    FeeOverflow,
+    #[error("burns {burned} HUX, below its fee of {fee} (G7 D2)")]
+    Underpaid { fee: u128, burned: u128 },
     #[error("input {input}'s witness does not verify under its owner key")]
     BadWitness { input: usize },
     #[error("input {input}'s program rejected it, exiting with code {code}")]
@@ -233,12 +239,15 @@ pub enum StfError {
     Store(#[from] StoreError),
 }
 
-/// What validation established, for application: the consumed resources in input order, and
-/// the transaction's weight.
+/// What validation established, for application: the consumed resources in input order, the
+/// transaction's weight, and the HUX it burns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedTx {
     pub inputs: Vec<Resource>,
     pub weight: TxWeight,
+    /// Σ HUX consumed − Σ HUX created: at least the fee, and all of it destroyed (check 9;
+    /// [`crate::fee`]). 0 for a transaction that holds no HUX.
+    pub burned: u128,
 }
 
 /// The weight a transaction actually has, as far as it can be known without running anything
@@ -429,8 +438,8 @@ pub fn validate_with(
             .map_err(|fault| fault.at(output))?;
     }
 
-    // 9. Balance.
-    check_balance(&consumed, &tx.outputs)?;
+    // 9. Balance, and the fee: HUX may fall, by at least the fee.
+    let burned = check_balance(params, &weight, &consumed, &tx.outputs)?;
 
     // 10. Signatures, each (witness, key) pair once.
     let mut verified: BTreeSet<(usize, Vec<u8>)> = BTreeSet::new();
@@ -491,6 +500,7 @@ pub fn validate_with(
     Ok(CheckedTx {
         inputs: consumed,
         weight,
+        burned,
     })
 }
 
@@ -703,7 +713,21 @@ impl NewResourceError {
 
 /// HRM §2.7, exactly (ADR-0024 §4): per label, consumed and created quantities are equal. A sum
 /// that overflows `u128` is refused rather than wrapped.
-fn check_balance(consumed: &[Resource], created: &[Resource]) -> Result<(), InvalidTx> {
+/// Check 9: every label balances, except HUX, which may fall by at least the fee. Returns the
+/// HUX burned: Σ consumed − Σ created of HUX, 0 when the transaction holds none.
+///
+/// Every label is summed first, and the first unbalanced one in label order is reported, so the
+/// verdict does not depend on input or output order. A label is unbalanced when its two sums
+/// differ, except that HUX consuming more than it creates is a burn, not a fault: HUX *rising*
+/// is a mint, and as unbalanced as any other label's. Only once every label is balanced is the
+/// burn held to the fee (`Underpaid`).
+fn check_balance(
+    params: &LedgerParams,
+    weight: &TxWeight,
+    consumed: &[Resource],
+    created: &[Resource],
+) -> Result<u128, InvalidTx> {
+    let hux = hux_label();
     let mut totals: BTreeMap<Hash32, (u128, u128)> = BTreeMap::new();
     for (resources, created_side) in [(consumed, false), (created, true)] {
         for resource in resources {
@@ -720,14 +744,23 @@ fn check_balance(consumed: &[Resource], created: &[Resource]) -> Result<(), Inva
                 })?;
         }
     }
-    match totals.into_iter().find(|(_, (c, o))| c != o) {
-        Some((label, (consumed, created))) => Err(InvalidTx::Unbalanced {
-            label,
-            consumed,
-            created,
-        }),
-        None => Ok(()),
+    let burns = |label: &Hash32, consumed: u128, created: u128| *label == hux && consumed > created;
+    if let Some((label, (consumed, created))) = totals
+        .iter()
+        .find(|(label, (c, o))| c != o && !burns(label, *c, *o))
+    {
+        return Err(InvalidTx::Unbalanced {
+            label: *label,
+            consumed: *consumed,
+            created: *created,
+        });
     }
+    let burned = totals.get(&hux).map_or(0, |(c, o)| c - o);
+    let due = fee(params, weight).ok_or(InvalidTx::FeeOverflow)?;
+    if burned < due {
+        return Err(InvalidTx::Underpaid { fee: due, burned });
+    }
+    Ok(burned)
 }
 
 /// The index of the first element equal to an earlier one.

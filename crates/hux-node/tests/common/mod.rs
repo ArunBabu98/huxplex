@@ -53,6 +53,8 @@ pub const EPOCH_HEIGHTS: u64 = 1_000;
 pub const EPOCHS: u64 = 2;
 /// The genesis wall clock: the harness's virtual time starts here.
 pub const GENESIS_MS: u64 = 1_800_000_000_000;
+/// A test label, named before G7 gave HUX a label of its own: not the fee asset
+/// (`hux_state::fee::hux_label`), so it is held to exact balance like any other label.
 const HUX: Hash32 = [0xA1; 32];
 /// Coin owners, each given `COINS` genesis coins of 10.
 pub const OWNERS: u8 = 8;

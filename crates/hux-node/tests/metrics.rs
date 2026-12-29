@@ -10,6 +10,7 @@
 //! | every decided block's bytes, signatures and keys, and every check of it, match a recount | `every_decided_block_and_every_check_of_it_is_reported` |
 //! | a block applied on recovery or from a catch-up is reported, with its checks and no wall time | `blocks_applied_without_deciding_them_are_reported_too` |
 //! | a gossip envelope's signatures are counted in each kind of message: a vote, a re-proposal with its proof-of-lock, evidence | `every_signature_in_each_kind_of_envelope_is_counted` |
+//! | each committed block's burn is kept in its record and summed into `hux_burned_total` (G7 · S3); a chain at price 0 whose payments hold no HUX burns nothing | `each_blocks_burn_is_recorded_and_summed`, and `every_decided_block_and_every_check_of_it_is_reported` |
 
 mod common;
 
@@ -22,7 +23,7 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{message::GossipMessage, topic::GossipTopic};
-use hux_node::{ConsensusStore, Engine, HeightCost, Site, metrics::envelope_bytes};
+use hux_node::{ConsensusStore, Engine, HeightCost, Meter, Site, metrics::envelope_bytes};
 use hux_signer::LocalSigner;
 use hux_state::{
     ledger::Ledger,
@@ -81,6 +82,8 @@ fn assert_block_reported<S: StateStore>(engine: &Engine<S, LocalSigner>, record:
         .unwrap_or_else(|| panic!("height {height} has no block reported"));
     let expected = recount(&block);
     assert_eq!(cost.id, block.id(), "height {height}");
+    // These chains run at price 0, and their payments hold a test label, not HUX (G7 · S3).
+    assert_eq!(cost.burned, 0, "height {height}: burned");
     assert_eq!(cost.bytes.total, expected.total, "height {height}: bytes");
     assert_eq!(
         (cost.bytes.signatures, cost.bytes.signature),
@@ -160,8 +163,37 @@ fn every_decided_block_and_every_check_of_it_is_reported() {
             "{text}"
         );
         assert!(text.contains(&format!("hux_heights_total{{how=\"decided\"}} {tip}\n")));
+        assert!(text.contains("hux_burned_total 0\n"), "{text}");
         assert!(text.ends_with("# EOF\n"));
     }
+}
+
+#[test]
+fn each_blocks_burn_is_recorded_and_summed() {
+    // Two real blocks, committed to a fresh meter with the burns a priced ledger would report:
+    // what the engine passes on from `Ledger::apply_block_on` (its own path is covered above).
+    let chain = Arc::new(Chain::new(4, "devnet-s3-burn"));
+    let mut harness = Harness::memory(chain);
+    harness.run_to(2);
+    let engine = harness.engines[0].as_ref().unwrap();
+    let block = |h| engine.ledger().store().block(h).unwrap().unwrap();
+    let mut meter = Meter::new(1);
+    let large = u128::from(u64::MAX) + 9;
+    meter.committed(&block(1), true, 1_234);
+    meter.committed(&block(2), false, large);
+    let burned: Vec<u128> = meter
+        .records()
+        .iter()
+        .filter_map(|r| r.block.as_ref().map(|b| b.burned))
+        .collect();
+    assert_eq!(burned, [1_234, large]);
+    // A sum past u64, rendered whole.
+    let text = meter.render();
+    assert!(
+        text.contains(&format!("hux_burned_total {}\n", 1_234 + large)),
+        "{text}"
+    );
+    assert!(text.contains("# TYPE hux_burned counter\n"));
 }
 
 /// Validators on disk, as in `tests/engine.rs`.

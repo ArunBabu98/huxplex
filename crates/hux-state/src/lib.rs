@@ -1,8 +1,10 @@
-//! Huxplex — the HRM ledger, gates **G3** and **G4**
+//! Huxplex — the HRM ledger, gates **G3** and **G4**, and G7's economy
 //! ([G3 plan](../../../docs/18-implementation-plan/06-g3-hrm-state.md),
 //! [G4 plan](../../../docs/18-implementation-plan/07-g4-huxvm-execution.md),
+//! [G7 plan](../../../docs/18-implementation-plan/09-g7-devnet.md),
 //! [ADR-0024](../../../docs/adr/0024-g3-ledger-foundations.md),
 //! [ADR-0025](../../../docs/adr/0025-g4-huxvm-foundations.md),
+//! [ADR-0027](../../../docs/adr/0027-g7-economy-and-devnet-foundations.md),
 //! [HRM spec](../../../docs/15-specifications/03-hrm-state-transition.md)).
 //!
 //! The global state is the pair `(CommitmentSet, NullifierSet)` (HRM spec §1). Each set is
@@ -28,6 +30,8 @@
 //! | G4 · S9 · the example programs through the ledger; G4-T1's pinned cases and replay (tests only) | `tests/examples.rs`, `tests/vectors/examples_golden_v1.txt` |
 //! | G4 · S9a · a block's set changes applied to each sparse Merkle set as one batch | [`smt::SparseMerkleSet::apply_batch`], [`state`] |
 //! | G4 · S10 · G4-T4's world shared; parallel validation fuzzed against sequential (tests and tooling only) | `tests/common/blocks.rs`, `fuzz/src/parallel.rs` |
+//! | G7 · S2 · the causal stamp follows its parent exactly | [`ledger`] (check 4) |
+//! | G7 · S3 · HUX, the fee and the burn: check 9 lets HUX fall by at least the fee; a block's burn | [`fee`], [`stf`] (check 9), [`store::StateChanges::burned`], [`builder::paying`] |
 //!
 //! # Layering
 //!
@@ -38,6 +42,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod fee;
 pub mod ledger;
 pub mod logic;
 pub mod parallel;

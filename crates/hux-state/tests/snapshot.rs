@@ -341,6 +341,8 @@ fn a_snapshot_is_restored_only_if_it_is_exactly_the_trusted_state() {
         commitment_nodes: Default::default(),
         nullifier_nodes: Default::default(),
         block: None,
+        // G7 · S3 added the field; a bare change set burns nothing.
+        burned: 0,
     };
     assert!(matches!(
         occupied.restore(bare, tip.clone()),

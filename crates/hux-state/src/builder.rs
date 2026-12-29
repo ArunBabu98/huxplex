@@ -26,6 +26,17 @@
 //! [`build`] stops after [`MAX_DRY_RUNS`] rounds and says so ([`BuildError::GasDiverged`]): the
 //! program's author owns that problem (D8).
 //!
+//! # Paying the fee (G7 · S3, D2)
+//!
+//! Under a non-zero `gas_price`, a transaction must burn at least `gas_price × weight`, and its
+//! weight counts its own bytes, which depend on how much it burns: a smaller change output is a
+//! shorter varint. [`paying`] breaks this cycle the same way: it builds with a burn of 0, then
+//! with the fee that transaction would owe, and stops at the first transaction that burns at
+//! least its own fee. A burn above the fee is valid (and all of it is destroyed), so the burn
+//! only ever rises, and with the usual shape (a larger burn never lengthens the transaction) the
+//! second build already pays. [`paying`] stops after [`MAX_FEE_ROUNDS`] builds and says so
+//! ([`BuildError::FeeDiverged`]).
+//!
 //! A dry run gives each program the transaction limit to run on. The ledger gives it what the
 //! declaration leaves, which is exactly what it consumed in the dry run. A run's charges do not
 //! depend on its budget, only whether it can pay them, so it ends the same way, with the same gas.
@@ -46,6 +57,7 @@ use hux_types::{
 use hux_vm::{Refusal, validate_program};
 
 use crate::{
+    fee::fee,
     logic::{program_id, spender_binding},
     params::LedgerParams,
     stf::{StfError, run_programs},
@@ -53,6 +65,9 @@ use crate::{
 
 /// How many dry runs [`build`] makes before it gives up on a declaration that does not settle.
 pub const MAX_DRY_RUNS: usize = 16;
+
+/// How many builds [`paying`] makes before it gives up on a burn that does not cover its fee.
+pub const MAX_FEE_ROUNDS: usize = 16;
 
 /// Why a transaction could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +90,10 @@ pub enum BuildError {
     DryRun(StfError),
     #[error("the programs' gas did not settle in {MAX_DRY_RUNS} dry runs (G4 D8)")]
     GasDiverged,
+    #[error("the fee overflows u128 (G7 D2)")]
+    FeeOverflow,
+    #[error("the burn did not cover the fee in {MAX_FEE_ROUNDS} builds (G7 D2)")]
+    FeeDiverged,
 }
 
 /// How one input of a transaction [`build`] makes is unlocked.
@@ -255,4 +274,31 @@ pub fn build(
         body.weight.wasm_gas = run.gas;
     }
     Err(BuildError::GasDiverged)
+}
+
+/// A transaction that burns at least its own fee under `params` (see the
+/// [module documentation](self#paying-the-fee-g7--s3-d2)).
+///
+/// `build(burn)` must return the transaction the caller wants, burning `burn` HUX: typically by
+/// taking `burn` off a HUX change output. It is called with 0 first, then with the fee the last
+/// transaction owed, and so on, the burn never falling; the first transaction whose burn covers
+/// its fee is returned. `build` decides what a burn it cannot afford means, and returns its own
+/// error, which is passed on.
+///
+/// Only the burn's arithmetic is checked here. Whether the transaction is valid, its burn
+/// included, is still the ledger's call (check 9).
+pub fn paying(
+    params: &LedgerParams,
+    mut build: impl FnMut(u128) -> Result<Transaction, BuildError>,
+) -> Result<Transaction, BuildError> {
+    let mut burn = 0;
+    for _ in 0..MAX_FEE_ROUNDS {
+        let tx = build(burn)?;
+        let due = fee(params, &tx.body.weight).ok_or(BuildError::FeeOverflow)?;
+        if burn >= due {
+            return Ok(tx);
+        }
+        burn = due;
+    }
+    Err(BuildError::FeeDiverged)
 }

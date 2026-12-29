@@ -51,6 +51,19 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     no `Commit` certificate for the parent. The signed header binds its parent by hash, whether
     the parent was committed does not change the offence, and the certificate would be up to
     630 KB. The plan's D4 and S2 are amended to match.
+- **S3 · HUX, fees, burn** (D1, D2):
+  - `HUX_LABEL = H(label, "HUX")` in a new hash domain, `huxplex:label:v1` (appended to the
+    registry), pinned as `9633bcc1…56275914` (`hux_state::fee`).
+  - `fee = gas_price × scalar_weight`, fee-model's scalar over the declared `TxWeight`;
+    `LedgerParams::gas_price`, 0 in the devnet parameters, until S5 moves it into state.
+  - `CheckedTx::burned`, `StateChanges::burned`: a transaction's burn (Σ HUX in − Σ HUX out) and
+    a block's (their sum). `Ledger::apply_block_on` returns the block's burn; the node keeps it
+    in each height's record (`BlockCost::burned`) and renders `hux_burned_total`.
+  - `builder::paying`: builds a transaction that burns at least its own fee, by a fixed point
+    bounded at `MAX_FEE_ROUNDS` (`BuildError::FeeDiverged`, `FeeOverflow`).
+  - **G7-E1** (`hux-state/tests/fee.rs`): at four prices, random blocks of fee-paying transfers
+    with forgeries refused beside them; every label but HUX keeps its supply, HUX falls by
+    exactly the burns, and a block's burn is the sum of its transactions'.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -66,6 +79,12 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   refused too. Two G3 tests now expect the named fault. Honest chains already stamped this way,
   so no replay pin moved. The engine proposes through `CausalStamp::successor_vclock`, and an
   exhausted counter is an engine error, not a panic.
+- **Check 9 lets HUX fall** (G7 · S3; ADR-0027 §2). Every label still balances exactly, except
+  HUX, which may fall by at least the fee, all of it burned. New refusals `Underpaid { fee,
+  burned }` and `FeeOverflow`; HUX rising stays `Unbalanced`. At `gas_price` 0 nothing changes
+  for a chain without HUX: every G3, G4 and G6 test and replay pin is unchanged. The STF test's
+  exhaustive variant table counts 37. The fixtures' test label named `HUX` (`[0xA1; 32]`) is
+  not the fee asset, and is documented so.
 - **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
   encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
   its slot, `(height, round, tag, offender)`.

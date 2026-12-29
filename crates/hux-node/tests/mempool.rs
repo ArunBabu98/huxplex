@@ -37,6 +37,8 @@ use hux_types::{
 };
 
 const NET: Network = Network::Testnet;
+/// A test label, named before G7 gave HUX a label of its own: not the fee asset
+/// (`hux_state::fee::hux_label`), so it is held to exact balance like any other label.
 const HUX: Hash32 = [0xA1; 32];
 
 fn suite() -> AlgoSuite {

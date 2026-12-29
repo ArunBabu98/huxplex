@@ -50,6 +50,10 @@ use hux_vm::host::{self, field, object};
 /// The network every fixture signs for.
 pub const NET: Network = Network::Testnet;
 /// Two labels, so balance is checked per label and not in aggregate.
+///
+/// `HUX` is a test label, named before G7 gave HUX a label of its own: it is **not** the fee
+/// asset, [`hux_state::fee::hux_label`], so check 9 holds it to exact balance like any other
+/// label, and every pinned root keeps its meaning. G7's fee tests use the real label.
 pub const HUX: Hash32 = [0xA1; 32];
 pub const GOLD: Hash32 = [0xB2; 32];
 

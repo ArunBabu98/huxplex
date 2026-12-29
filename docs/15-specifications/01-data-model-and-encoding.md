@@ -209,6 +209,12 @@ is `H("huxplex:builtin-logic:v1", "chain-spec")`, whose `label` is the id, with 
 data and nonce 0. Its commitment enters the genesis `state_root`, so two specs give two genesis
 `BlockId`s ([04 §2.3](04-consensus-spec.md)). No transaction can create or consume it.
 
+**The HUX label** (G7 · S3; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §2).
+`HUX_LABEL = BLAKE3-derive_key("huxplex:label:v1", "HUX")` =
+`9633bcc19e719496ef493c9214e29cfd208c1e4358faf5296f09e3bb56275914`, pinned in
+`crates/hux-state/tests/fee.rs`. A resource's `label` field is unchanged; HUX is only the one
+label check 9 lets fall, by a burn of at least the fee ([03 §2.1](03-hrm-state-transition.md)).
+
 ## 4. Common scalar types
 
 | Name | Type | Notes |

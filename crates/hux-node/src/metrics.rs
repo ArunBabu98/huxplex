@@ -43,6 +43,11 @@
 //! decision — measure the same stretch of time. The witness time is CPU time summed over
 //! `hux-state`'s workers, so on a block checked in parallel it can exceed the wall time.
 //!
+//! **The burn** (G7 · S3; plan D2, D12): each committed block's burned HUX, as the ledger
+//! reports it when it applies the block ([`hux_state::store::StateChanges::burned`]), is kept in
+//! its record and summed into `hux_burned_total`. It is the research instrument the fee exists
+//! for; a block's burn is the sum of its transactions', each at least its fee.
+//!
 //! The clock read here is `std::time::Instant`, not the engine's [`crate::Now`]: measuring never
 //! changes what is decided.
 
@@ -241,6 +246,8 @@ pub struct BlockCost {
     pub witness: Verifications,
     /// The verifications of its parent certificate, one per judgement.
     pub certificate: Verifications,
+    /// The HUX it burned (G7 · S3).
+    pub burned: u128,
 }
 
 /// What one height cost this node.
@@ -297,6 +304,8 @@ struct Totals {
     decided: u64,
     applied: u64,
     wall: Duration,
+    /// HUX burned by the committed blocks; saturates, which no real supply reaches.
+    burned: u128,
 }
 
 /// A node's cost records. See the module documentation.
@@ -408,10 +417,10 @@ impl Meter {
         self.verified(Site::Witness, made);
     }
 
-    /// `block` is the tip now. `decided` says whether this node decided it, at the end of its
-    /// height's wall time, or applied it otherwise (a catch-up, a recovery). The node moves to
-    /// the next height.
-    pub fn committed(&mut self, block: &Block, decided: bool) {
+    /// `block` is the tip now, having burned `burned` HUX. `decided` says whether this node
+    /// decided it, at the end of its height's wall time, or applied it otherwise (a catch-up, a
+    /// recovery). The node moves to the next height.
+    pub fn committed(&mut self, block: &Block, decided: bool, burned: u128) {
         let height = block.header.height;
         let id = block.id();
         let checks = self.checks.remove(&id).unwrap_or_default();
@@ -425,9 +434,11 @@ impl Meter {
             judged: checks.judged,
             witness: checks.witness,
             certificate: checks.certificate,
+            burned,
         });
         record.wall = wall;
         self.totals.block += bytes;
+        self.totals.burned = self.totals.burned.saturating_add(burned);
         match wall {
             Some(wall) => {
                 self.totals.decided += 1;
@@ -483,6 +494,14 @@ impl Meter {
                 "Wall time of the heights this node decided, from moving to each to its decision.",
             )
             .sample(&[], Value::Seconds(t.wall));
+        registry
+            .family(
+                "hux_burned",
+                Kind::Counter,
+                None,
+                "HUX burned by the committed blocks: each transaction's burn, at least its fee (G7).",
+            )
+            .sample(&[], Value::Quantity(t.burned));
         let series: [(&str, Bytes); 3] = [
             ("block", t.block),
             ("received", t.received),
@@ -564,6 +583,8 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
     Int(u64),
+    /// A quantity of a label, which can exceed `u64`.
+    Quantity(u128),
     /// A duration, written in seconds.
     Seconds(Duration),
 }
@@ -572,6 +593,7 @@ impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Value::Int(n) => write!(f, "{n}"),
+            Value::Quantity(n) => write!(f, "{n}"),
             // Nanosecond precision, never in exponent notation.
             Value::Seconds(d) => write!(f, "{}.{:09}", d.as_secs(), d.subsec_nanos()),
         }

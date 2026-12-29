@@ -483,12 +483,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 let workers = ledger.workers();
                 let (applied, validation) = ledger.apply_block_on(&decided.block, workers);
                 meter.checked(decided.block.id(), &validation);
-                applied.map_err(|e| {
+                let burned = applied.map_err(|e| {
                     EngineError::Inconsistent(format!(
                         "the decided block {height} does not apply: {e}"
                     ))
                 })?;
-                meter.committed(&decided.block, false);
+                meter.committed(&decided.block, false, burned);
                 tip = decided.block.header.clone();
             }
             if decided.block.id() == tip.id() {
@@ -999,8 +999,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             .ledger
             .apply_block_on(&decided.block, self.ledger.workers());
         self.meter.checked(decided.block.id(), &validation);
-        applied?;
-        self.meter.committed(&decided.block, by_core);
+        let burned = applied?;
+        self.meter.committed(&decided.block, by_core, burned);
         self.mempool.committed(&self.ledger, &decided.block)?;
         self.tip = decided.block.header;
         self.tip_commit = Some(decided.commit);

@@ -103,7 +103,10 @@ A v1 release is "done" when **all** of these are true and tested:
 
 ### Economy (minimal, on-chain but simple)
 - [ ] Basic staking with HUX; slashing wired to the conditions above
-- [ ] Burn-based fee accounting (the $PLEX/HUX burn research instrument)
+- [ ] Burn-based fee accounting (the $PLEX/HUX burn research instrument): **built at G7 · S3**
+      (2026-12-29), closing with G7. A fee of `gas_price ×` fee-model's scalar weight, paid by a
+      HUX imbalance and burned whole; every other label conserved; each block's burn metered
+      (`hux_burned_total`). G7-E1 holds it ([03 §2.1](03-hrm-state-transition.md) check 9)
 - [ ] Soulbound merit (SNTNC) accrual MAY exist **only** as an off-critical-path, opt-in record
       ([ADR-0007](../adr/0007-sentience-framing.md)) — it MUST NOT affect consensus
 

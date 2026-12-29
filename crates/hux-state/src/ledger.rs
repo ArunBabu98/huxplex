@@ -336,18 +336,24 @@ impl<S: StateStore> Ledger<S> {
 
     /// Checks `block` and, if valid, commits it as the new tip, atomically.
     pub fn apply_block(&mut self, block: &Block) -> Result<(), BlockError> {
-        self.apply_block_on(block, self.workers()).0
+        self.apply_block_on(block, self.workers()).0.map(drop)
     }
 
     /// [`Self::apply_block`] on exactly `workers` threads, with how the check went: how a node
-    /// measures the signature work of applying a block (G6 · S9, plan D31).
+    /// measures the signature work of applying a block (G6 · S9, plan D31). Once applied, it
+    /// returns the HUX the block burned ([`StateChanges::burned`]; G7 · S3), which the node
+    /// meters.
     pub fn apply_block_on(
         &mut self,
         block: &Block,
         workers: usize,
-    ) -> (Result<(), BlockError>, Validation) {
+    ) -> (Result<u128, BlockError>, Validation) {
         let (checked, validation) = self.check_block_on(block, workers);
-        let result = checked.and_then(|changes| Ok(self.store.commit(changes)?));
+        let result = checked.and_then(|changes| {
+            let burned = changes.burned;
+            self.store.commit(changes)?;
+            Ok(burned)
+        });
         (result, validation)
     }
 

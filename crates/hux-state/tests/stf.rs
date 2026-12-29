@@ -5,7 +5,7 @@
 //!
 //! | Test | Property |
 //! |---|---|
-//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them |
+//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them; the fee's (G7 · S3) under a price |
 //! | application | a valid transfer moves exactly its inputs and outputs, and the root tracks the sets |
 //! | weight | the builder's sealed weight is the computed weight, at every varint width |
 //! | genesis | allocation obeys D8 like any output, and is all-or-nothing |
@@ -26,7 +26,7 @@ use hux_crypto::{
 use hux_state::{
     builder,
     logic::{code_logic, spender_binding},
-    params::LedgerParams,
+    params::{LedgerParams, WeightCoefficients, WeightLimits, WeightTotals},
     smt::reference_root,
     state::PendingState,
     stf::{Dimension, InvalidTx, StateView, StfError, validate},
@@ -86,6 +86,8 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::OutputAlreadySpent { .. } => "OutputAlreadySpent",
         InvalidTx::Unbalanced { .. } => "Unbalanced",
         InvalidTx::BalanceOverflow { .. } => "BalanceOverflow",
+        InvalidTx::FeeOverflow => "FeeOverflow",
+        InvalidTx::Underpaid { .. } => "Underpaid",
         InvalidTx::BadWitness { .. } => "BadWitness",
         InvalidTx::ProgramRejected { .. } => "ProgramRejected",
         InvalidTx::ProgramTrapped { .. } => "ProgramTrapped",
@@ -454,6 +456,36 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         ),
         InvalidTx::BalanceOverflow { label: HUX },
     );
+    // 9, the fee (G7 · S3, D2). `HUX` here is a test label, not the fee asset, so under a price
+    // the control transaction burns nothing and owes the price times its scalar weight. G7-E1
+    // (`tests/fee.rs`) covers burning the fee asset itself.
+    let priced = LedgerParams { gas_price: 3, ..p };
+    let control = build(&[a.clone()], &[alice], split(), none);
+    let due = 3 * p
+        .coefficients
+        .scalar(&WeightTotals::from(control.body.weight));
+    expect(
+        refused(&priced, &pending, &control),
+        InvalidTx::Underpaid {
+            fee: due,
+            burned: 0,
+        },
+    );
+    // A fee past u128: only parameters far outside any sane limit reach it, and they must not
+    // wrap it into a small one.
+    let absurd = LedgerParams {
+        gas_price: u64::MAX,
+        coefficients: WeightCoefficients {
+            bytes: u64::MAX,
+            ..p.coefficients
+        },
+        tx_limits: WeightLimits {
+            scalar: u128::MAX,
+            ..p.tx_limits
+        },
+        ..p
+    };
+    expect(refused(&absurd, &pending, &control), InvalidTx::FeeOverflow);
 
     // 10. Signatures.
     expect(
@@ -544,7 +576,8 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         );
     }
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 35, "variants produced: {produced:?}");
+    // 37 since G7 · S3 added `FeeOverflow` and `Underpaid` (35 at G4 · S7).
+    assert_eq!(produced.len(), 37, "variants produced: {produced:?}");
 }
 
 #[test]

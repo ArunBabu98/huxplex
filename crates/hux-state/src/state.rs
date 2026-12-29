@@ -67,6 +67,8 @@ pub struct PendingState<'s, S: StateStore + ?Sized> {
     commitment_batch: Batch,
     /// NullifierSet changes recorded since the tree last caught up.
     nullifier_batch: Batch,
+    /// The HUX the applied transactions burned (G7 · S3), for [`StateChanges::burned`].
+    burned: u128,
 }
 
 impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
@@ -84,6 +86,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
             nullifiers: SparseMerkleSet::at(base.nullifiers),
             commitment_batch: Batch::new(),
             nullifier_batch: Batch::new(),
+            burned: 0,
         })
     }
 
@@ -122,6 +125,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         memo: Option<&TxMemo>,
     ) -> Result<CheckedTx, StfError> {
         let checked = validate_with(params, self, tx, memo)?;
+        self.burned = self.burned.saturating_add(checked.burned);
         for (commitment, nullifier) in tx.body.consumed.iter().zip(&tx.body.nullifiers) {
             self.consume(commitment, nullifier)?;
         }
@@ -193,6 +197,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
             nullifier_nodes,
             resources,
             spent: self.spent,
+            burned: self.burned,
         })
     }
 
