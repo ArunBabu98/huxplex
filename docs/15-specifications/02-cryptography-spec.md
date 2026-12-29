@@ -151,7 +151,7 @@ state that used it.
 | `huxplex:txroot:node:v1` | `left (32) ‖ right (32)` | a `tx_root` node; an odd last node is promoted, not duplicated | G3 |
 | `huxplex:state-root:v1` | `commitment_root (32) ‖ nullifier_root (32)` | `BlockHeader.state_root` | G3 |
 | `huxplex:spender-binding:v1` | the network name (`"mainnet"`, `"testnet"`) | the v1 transparent `spender_binding` | G3 |
-| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, and `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4) | G3 |
+| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4; `"stake"` since G7) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4), and `STAKE_LOGIC_V1` for bonds ([03 §3.3](03-hrm-state-transition.md), ADR-0027 §3) | G3 |
 | `huxplex:program-hash:v1` | anything a program passes to the HuxVM host's `hash` | a program's own digests; never equal to a ledger value | G4 |
 | `huxplex:chain-spec:v1` | `Codec(ChainSpec)` | the chain-spec id, the `label` of the genesis chain-spec marker; the marker's `logic_ref` is `builtin-logic` over `"chain-spec"` ([01 §3.6](01-data-model-and-encoding.md), [04 §2.3](04-consensus-spec.md)) | G6 |
 | `huxplex:label:v1` | a protocol-named label's name (`"HUX"`) | `HUX_LABEL`, the fee asset's label, `9633bcc1…56275914` ([03 §2.1](03-hrm-state-transition.md) check 9; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §2) | G7 |

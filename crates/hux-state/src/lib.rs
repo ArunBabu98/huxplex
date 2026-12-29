@@ -32,6 +32,7 @@
 //! | G4 · S10 · G4-T4's world shared; parallel validation fuzzed against sequential (tests and tooling only) | `tests/common/blocks.rs`, `fuzz/src/parallel.rs` |
 //! | G7 · S2 · the causal stamp follows its parent exactly | [`ledger`] (check 4) |
 //! | G7 · S3 · HUX, the fee and the burn: check 9 lets HUX fall by at least the fee; a block's burn | [`fee`], [`stf`] (check 9), [`store::StateChanges::burned`], [`builder::paying`] |
+//! | G7 · S4 · the authority, bonds and slashes: evidence as a proof, the stake logic, the genesis bond rules | [`authority`], [`logic::bond`], [`stf`] (checks 3, 6, 8, 10), [`ledger`] (genesis), [`builder::slash`] |
 //!
 //! # Layering
 //!
@@ -40,6 +41,7 @@
 //! `Hasher` in a registered domain, and encodings from `hux-types`' one `Codec`. This crate names
 //! neither `blake3` nor `postcard` (`scripts/check-primitive-encapsulation.sh`).
 
+pub mod authority;
 pub mod builder;
 pub mod error;
 pub mod fee;

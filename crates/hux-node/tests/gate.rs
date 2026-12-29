@@ -7,6 +7,7 @@
 //! | G6-T2 | a 2 \| 2 partition | no tip moves while it lasts; after it heals the chain goes on and agrees | `g6_t2_a_partition_stalls_the_chain_and_healing_resumes_it` |
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
+//! | G7-E2 (G7 · S4) | G6-T1's two-faced validator, on a chain bonded at genesis | its evidence becomes a slash, committed once: its whole bond burns on every honest ledger, no honest bond does, and the chain goes on | `g7_e2_a_two_faced_validator_loses_its_bond` |
 //! | G6-T5 | none: four validators with transactions, and an observing peer (S9, D31) | each validator's per-height block figures sum to a recount over its own ledger; what it published is what the observer recounts of it; every verification site is timed. Each validator's table and OpenMetrics text are printed | `g6_t5_the_cost_of_post_quantum_signatures_is_measured_and_recounted` |
 //!
 //! Tests wait on conditions, never on fixed sleeps, except where the property itself is about
@@ -18,7 +19,7 @@ mod common;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use common::{
-    Chain, FAST, TempDir,
+    BOND, Chain, FAST, TempDir,
     adversary::{Adversary, Injector},
     live::{
         Wire, addresses, assert_agree, briefs, disk_parts, highest, lowest_tip, memory_parts,
@@ -185,6 +186,83 @@ async fn g6_t1_a_two_faced_validator_cannot_split_the_chain() {
     );
     adversary.stop().await;
     stop_and_agree(nodes, target).await;
+}
+
+// ─── G7-E2 (G7 · S4) ─────────────────────────────────────────────────────────────────────────
+
+/// The HUX `node`'s committed blocks burned, from its OpenMetrics text (`hux_burned_total`).
+async fn burned(node: &Node) -> u128 {
+    let text = node.metrics().await.unwrap().text;
+    text.lines()
+        .find_map(|line| line.strip_prefix("hux_burned_total "))
+        .map(|value| value.trim().parse().unwrap())
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g7_e2_a_two_faced_validator_loses_its_bond() {
+    // G6-T1's adversary on a chain bonded at genesis: its double votes become evidence, the
+    // evidence a slash, and the slash burns its bond, the whole of it, on every honest ledger.
+    // The devnet's gas price is 0, so the bond is all a block here burns.
+    const ADVERSARY: usize = 3;
+    let chain = Arc::new(Chain::bonded(4, "devnet-g7-e2"));
+    let dirs: Vec<TempDir> = (0..4).map(|i| TempDir::new(&format!("e2-{i}"))).collect();
+    let wire = Wire::new();
+    let nodes = honest(&chain, &[0, 1, 2], &dirs, |_| FAST, &wire).await;
+    let halves = [addresses(&[&nodes[0]]), addresses(&[&nodes[1], &nodes[2]])];
+    let adversary = Adversary::start(
+        chain.clone(),
+        ADVERSARY,
+        halves,
+        wire.clone(),
+        nodes[0].peer_id(),
+    )
+    .await;
+
+    for node in &nodes {
+        eventually(Duration::from_secs(120), "the bond burned", || async {
+            burned(node).await == BOND
+        })
+        .await;
+    }
+    // The chain goes on past the slash; nothing more burns.
+    let target = highest(&nodes.iter().collect::<Vec<_>>()) + 2;
+    for node in &nodes {
+        reach(node, target, Duration::from_secs(60)).await;
+        assert_eq!(burned(node).await, BOND, "burned once");
+        let offenders: BTreeSet<_> = node
+            .evidence()
+            .await
+            .unwrap()
+            .iter()
+            .map(Evidence::offender)
+            .collect();
+        assert_eq!(offenders, BTreeSet::from([adversary.id]));
+    }
+    let built: usize = nodes.iter().map(|n| n.status().borrow().slashes).sum();
+    assert!(built >= 1, "an honest node built the slash");
+    adversary.stop().await;
+
+    // On every ledger: the adversary's bond gone by one committed slash, the others' bonds live.
+    let bond = |i: usize| chain.bond(i).unwrap().commitment();
+    let mut ledgers = Vec::new();
+    for node in nodes {
+        ledgers.push(node.stop().await.expect("no node faulted").ledger);
+    }
+    let refs: Vec<_> = ledgers.iter().collect();
+    let tip = lowest_tip(&refs);
+    assert_agree(&refs, tip);
+    for ledger in &ledgers {
+        assert!(ledger.store().resource(&bond(ADVERSARY)).unwrap().is_none());
+        for honest in 0..3 {
+            assert!(ledger.store().resource(&bond(honest)).unwrap().is_some());
+        }
+        let slashes: Vec<_> = (1..=tip)
+            .flat_map(|h| ledger.store().block(h).unwrap().unwrap().body)
+            .filter(|tx| tx.body.consumed == [bond(ADVERSARY)])
+            .collect();
+        assert_eq!(slashes.len(), 1, "one slash committed");
+    }
 }
 
 // ─── G6-T2 ───────────────────────────────────────────────────────────────────────────────────

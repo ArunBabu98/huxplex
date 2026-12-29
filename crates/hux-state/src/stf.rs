@@ -21,14 +21,14 @@
 //! |---|---|---|---|
 //! | 1 | the suite resolves to a signature scheme | [`InvalidTx::UnsupportedSuite`] | HRM §2.2 |
 //! | 2 | at least one input | [`InvalidTx::NoInputs`] | D7 |
-//! | 3 | one nullifier and one proof per input | `NullifierCount`, `ProofCount` | HRM §2.3 |
+//! | 3 | one nullifier and one proof per input; a slash (an evidence proof) has exactly one input, no outputs and no witnesses | `NullifierCount`, `ProofCount`, `SlashShape` | HRM §2.3; G7 D4 |
 //! | 4 | no repeated input, nullifier or output | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | HRM §2.5, D8 |
 //! | 5 | declared weight = computed weight, within limits: `wasm_gas` as declared if the transaction has a program input, else 0 | `WeightMismatch`, `OverLimit` | HRM §2.8, D10; G4 D8 |
-//! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness` | HRM §2.4, §2.6; G4 D11 |
+//! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present), stake (an evidence proof whose offender the bond names) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness`, `SlashNotOffender` | HRM §2.4, §2.6; G4 D11; G7 D3, D4 |
 //! | 7 | *moved to 13 by G4: a program may use any witness, so use is known only after 11* | | G4 D11 |
-//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent` | D8; G4 D4, D8, D11 |
+//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; stake: never, bonds are genesis's; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent`, `OutputBond` | D8; G4 D4, D8, D11; G7 D3 |
 //! | 9 | per label, Σ consumed = Σ created, except HUX, which may fall: by at least the fee, and the whole fall is burned | `Unbalanced`, `BalanceOverflow`, `FeeOverflow`, `Underpaid` | HRM §2.7, ADR-0024 §4; ADR-0027 §2, G7 D2 |
-//! | 10 | each signature input's witness verifies under its owner key in `tx:v1` | `BadWitness` | HRM §2.6, §3 |
+//! | 10 | each signature input's witness verifies under its owner key in `tx:v1`; each slash's evidence convicts its offender under the [`Authority`] | `BadWitness`, `BadEvidence` | HRM §2.6, §3; G7 D8 |
 //! | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share | `ProgramRejected`, `ProgramTrapped`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
 //! | 12 | the gas the programs consumed = the declared `wasm_gas` | `GasMismatch` | G4 D8 |
 //! | 13 | every witness is used: by a signature proof, or verified by a program | `UnusedWitness` | D10 (every byte is accounted for); G4 D12 |
@@ -82,8 +82,8 @@ use hux_crypto::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        Hash32, LogicProof, MAX_RESOURCE_LEN, Nullifier, Resource, ResourceCommitment, Transaction,
-        TxWeight,
+        Evidence, Hash32, LogicProof, MAX_RESOURCE_LEN, Nullifier, Resource, ResourceCommitment,
+        Transaction, TxWeight,
     },
 };
 use hux_vm::{
@@ -91,10 +91,12 @@ use hux_vm::{
 };
 
 use crate::{
+    authority::{Authority, NoAuthority},
     error::StoreError,
     fee::{fee, hux_label},
     logic::{
-        deployed_program, is_canonical_code, is_code, owner_key, signature_logic, spender_binding,
+        bond_validator, deployed_program, is_bond, is_canonical_code, is_code, owner_key,
+        signature_logic, spender_binding,
     },
     parallel::TxMemo,
     params::{LedgerParams, WeightLimits, WeightTotals},
@@ -143,6 +145,11 @@ pub enum InvalidTx {
     NullifierCount { inputs: usize, nullifiers: usize },
     #[error("{proofs} proofs for {inputs} inputs")]
     ProofCount { inputs: usize, proofs: usize },
+    #[error(
+        "a slash consumes exactly one resource, its bond, and creates nothing and carries no \
+         witness, so the whole bond burns (G7 D4)"
+    )]
+    SlashShape,
     #[error("input {input} repeats an earlier input")]
     DuplicateInput { input: usize },
     #[error("nullifier {input} repeats an earlier one: a double spend within the transaction")]
@@ -175,6 +182,8 @@ pub enum InvalidTx {
     MalformedOwner { input: usize },
     #[error("input {input}'s proof points at a witness the transaction does not carry")]
     MissingWitness { input: usize },
+    #[error("input {input} is not a bond of the validator its evidence convicts (G7 D3, D4)")]
+    SlashNotOffender { input: usize },
     #[error("output {output} is ephemeral; intents are outside v1 (D8)")]
     OutputEphemeral { output: usize },
     #[error("output {output}'s suite is not the transaction's")]
@@ -190,6 +199,12 @@ pub enum InvalidTx {
     OutputProgramUnavailable { output: usize },
     #[error("output {output} names no valid owner key of the transaction's scheme (D8)")]
     OutputMalformedOwner { output: usize },
+    #[error("output {output} is a bond: bonds are created only at genesis (G7 D3)")]
+    OutputBond { output: usize },
+    #[error(
+        "allocation {output} is not a well-formed bond: HUX, one canonical ValidatorId (G7 D3)"
+    )]
+    OutputMalformedBond { output: usize },
     #[error("output {output} is a code resource not in the canonical form (G4 D4)")]
     NonCanonicalCode { output: usize },
     #[error("output {output} deploys an invalid program: {reason} ({})", reason.rule())]
@@ -215,6 +230,11 @@ pub enum InvalidTx {
     Underpaid { fee: u128, burned: u128 },
     #[error("input {input}'s witness does not verify under its owner key")]
     BadWitness { input: usize },
+    #[error(
+        "input {input}'s evidence does not convict its offender under the chain's validator set \
+         (G7 D8)"
+    )]
+    BadEvidence { input: usize },
     #[error("input {input}'s program rejected it, exiting with code {code}")]
     ProgramRejected { input: usize, code: u64 },
     #[error("input {input}'s program trapped: {trap} ({})", trap.name())]
@@ -311,12 +331,25 @@ pub fn check_limits(
 }
 
 /// Decides whether `tx` is valid against `view` (HRM §2), in the order this module documents.
+///
+/// Under [`NoAuthority`], so a slash is refused (`BadEvidence`): see [`validate_under`].
 pub fn validate(
     params: &LedgerParams,
     view: &dyn StateView,
     tx: &Transaction,
 ) -> Result<CheckedTx, StfError> {
-    validate_with(params, view, tx, None)
+    validate_with(params, &NoAuthority, view, tx, None)
+}
+
+/// [`validate`] under the chain's `authority`, which checks a slash's evidence (G7 · S4, D8):
+/// what a node's mempool calls.
+pub fn validate_under(
+    params: &LedgerParams,
+    authority: &dyn Authority,
+    view: &dyn StateView,
+    tx: &Transaction,
+) -> Result<CheckedTx, StfError> {
+    validate_with(params, authority, view, tx, None)
 }
 
 /// [`validate`], consulting `memo` for the two expensive checks: each (witness, key) pair's
@@ -328,8 +361,12 @@ pub fn validate(
 /// only at the point the sequential STF would compute the same thing, after every earlier check
 /// has passed, so it never changes which error is reported. A result the memo lacks is computed
 /// here instead, *inline*, and counted ([`TxMemo::inline`]).
+///
+/// A slash's evidence is verified under `authority` (check 10) and never memoised: slashes are
+/// rare, one per bond for a chain's life, and the parallel phase need not know the validator set.
 pub fn validate_with(
     params: &LedgerParams,
+    authority: &dyn Authority,
     view: &dyn StateView,
     tx: &Transaction,
     memo: Option<&TxMemo>,
@@ -362,6 +399,15 @@ pub fn validate_with(
         }
         .into());
     }
+    // A slash stands alone: its bond, nothing created, nothing signed. So all of the bond burns,
+    // none of it can be paid to anyone, and a slash cannot be bundled with other spends (G7 D4).
+    let slashes = body
+        .proofs
+        .iter()
+        .any(|proof| matches!(proof, LogicProof::Evidence(_)));
+    if slashes && (inputs != 1 || !body.created.is_empty() || !tx.witnesses.is_empty()) {
+        return Err(InvalidTx::SlashShape.into());
+    }
 
     // 4. No repeats.
     if let Some(input) = first_repeat(&body.consumed) {
@@ -393,6 +439,7 @@ pub fn validate_with(
     // (input, witness, owner key) for each signature input, in input order.
     let mut signers: Vec<(usize, usize, PublicKey)> = Vec::with_capacity(inputs);
     let mut programs: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+    let mut slashed: Vec<(usize, &Evidence)> = Vec::new();
     for (input, (commitment, nullifier)) in body.consumed.iter().zip(&body.nullifiers).enumerate() {
         let resource = view
             .live_resource(commitment)?
@@ -407,18 +454,27 @@ pub fn validate_with(
             return Err(InvalidTx::CodeNotSpendable { input }.into());
         }
         let under_signature = resource.logic_ref == signature_logic();
-        match body.proofs[input] {
+        let under_stake = is_bond(&resource);
+        match &body.proofs[input] {
             LogicProof::Signature { witness } if under_signature => {
                 let owner = owner_key(&resource)
                     .filter(|key| key.scheme == scheme)
                     .ok_or(InvalidTx::MalformedOwner { input })?;
-                let witness = usize::from(witness);
+                let witness = usize::from(*witness);
                 if witness >= tx.witnesses.len() {
                     return Err(InvalidTx::MissingWitness { input }.into());
                 }
                 signers.push((input, witness, owner));
             }
-            LogicProof::Program { .. } if !under_signature => {
+            // A bond is consumed only by evidence against the validator it names, checked here
+            // by the offender the evidence claims; its signatures are check 10's.
+            LogicProof::Evidence(evidence) if under_stake => {
+                if bond_validator(&resource) != Some(evidence.offender()) {
+                    return Err(InvalidTx::SlashNotOffender { input }.into());
+                }
+                slashed.push((input, evidence.as_ref()));
+            }
+            LogicProof::Program { .. } if !under_signature && !under_stake => {
                 if let Entry::Vacant(entry) = programs.entry(resource.logic_ref) {
                     let program = deployed_program(view, &resource.logic_ref)?
                         .ok_or(InvalidTx::ProgramNotDeployed { input })?;
@@ -434,7 +490,7 @@ pub fn validate_with(
 
     // 8. Outputs.
     for (output, resource) in tx.outputs.iter().enumerate() {
-        check_new_resource(params, view, body.suite, scheme, resource)
+        check_new_resource(params, view, body.suite, scheme, resource, false)
             .map_err(|fault| fault.at(output))?;
     }
 
@@ -463,6 +519,11 @@ pub fn validate_with(
             return Err(InvalidTx::BadWitness { input }.into());
         }
         verified.insert((witness, owner.bytes));
+    }
+    for (input, evidence) in slashed {
+        if authority.verify_evidence(evidence).is_err() {
+            return Err(InvalidTx::BadEvidence { input }.into());
+        }
     }
 
     // 11. Programs, in input order, sharing the declared gas.
@@ -605,6 +666,8 @@ pub(crate) enum NewResourceFault {
     TooLarge,
     ProgramUnavailable,
     MalformedOwner,
+    Bond,
+    MalformedBond,
     NonCanonicalCode,
     InvalidProgram(Refusal),
     NotFresh,
@@ -620,6 +683,8 @@ impl NewResourceFault {
             NewResourceFault::TooLarge => InvalidTx::OutputTooLarge { output },
             NewResourceFault::ProgramUnavailable => InvalidTx::OutputProgramUnavailable { output },
             NewResourceFault::MalformedOwner => InvalidTx::OutputMalformedOwner { output },
+            NewResourceFault::Bond => InvalidTx::OutputBond { output },
+            NewResourceFault::MalformedBond => InvalidTx::OutputMalformedBond { output },
             NewResourceFault::NonCanonicalCode => InvalidTx::NonCanonicalCode { output },
             NewResourceFault::InvalidProgram(reason) => {
                 InvalidTx::InvalidProgram { output, reason }
@@ -639,6 +704,8 @@ impl NewResourceFault {
 /// - signature logic, with an owner key of `scheme`;
 /// - code (G4 D4), canonical and holding a valid program; the cheap form check comes before the
 ///   program's linear validation;
+/// - stake (G7 D3): only at `genesis`, and then a well-formed bond
+///   ([`crate::logic::bond_validator`]); outside genesis, never (`OutputBond`);
 /// - any other `logic_ref`, which names a program: it must be **live now**, a code resource in
 ///   `view` (G4 D8, D11). Every live resource then stays spendable, because a code resource is
 ///   never consumed. `view` is the state before this transaction, so a program deployed by the
@@ -650,6 +717,7 @@ pub(crate) fn check_new_resource(
     suite: AlgoSuite,
     scheme: SignatureSchemeId,
     resource: &Resource,
+    genesis: bool,
 ) -> Result<(), NewResourceError> {
     use NewResourceFault as F;
     if resource.ephemeral {
@@ -670,6 +738,13 @@ pub(crate) fn check_new_resource(
             return Err(F::NonCanonicalCode.into());
         }
         validate_program(&resource.data).map_err(F::InvalidProgram)?;
+    } else if is_bond(resource) {
+        if !genesis {
+            return Err(F::Bond.into());
+        }
+        if bond_validator(resource).is_none() {
+            return Err(F::MalformedBond.into());
+        }
     } else if deployed_program(view, &resource.logic_ref)?.is_none() {
         return Err(F::ProgramUnavailable.into());
     }
@@ -711,9 +786,8 @@ impl NewResourceError {
     }
 }
 
-/// HRM §2.7, exactly (ADR-0024 §4): per label, consumed and created quantities are equal. A sum
-/// that overflows `u128` is refused rather than wrapped.
-/// Check 9: every label balances, except HUX, which may fall by at least the fee. Returns the
+/// Check 9 (HRM §2.7; ADR-0024 §4, ADR-0027 §2), every sum in `u128`, refused rather than
+/// wrapped on overflow: every label balances, except HUX, which may fall by at least the fee. Returns the
 /// HUX burned: Σ consumed − Σ created of HUX, 0 when the transaction holds none.
 ///
 /// Every label is summed first, and the first unbalanced one in label order is reported, so the

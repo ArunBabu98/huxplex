@@ -21,7 +21,8 @@
 > checkable from two headers; evidence is carried in a slashing transaction that burns bonds.
 > Where this text and ADR-0027 differ, ADR-0027 governs until G7 rewrites the sections as built.
 > Rewritten so far: the causal stamp (§6) and causal-regression evidence (§3.2, §4.3, §10), at
-> G7 · S2, with ADR-0027's amendment of 2026-12-29 (the evidence carries no certificate).
+> G7 · S2, with ADR-0027's amendment of 2026-12-29 (the evidence carries no certificate); the
+> slash (§10, §13), at G7 · S4.
 
 | Part | Where |
 |---|---|
@@ -511,14 +512,36 @@ totals, rendered as OpenMetrics text (`Validator::metrics`).
 
 | Condition | Evidence | v1 status |
 |---|---|---|
-| **Double-sign** | two valid votes by one validator for the same `(height, round, phase)` with different `block_id`s, `nil` included | ✅ `Evidence::DoubleSign`: detected by the core, verified with the set alone (§4.3), gossiped, persisted in the consensus store, exported (`Validator::evidence`). **No stake moves** (ADR-0026 §5) |
-| **Causal regression** (G7) | a signed `PrePrepare` for a header whose causal stamp does not follow its parent's (§6) | ✅ `Evidence::CausalRegression` (G7 · S2): the `PrePrepare`, the header and the parent header, checked from the two headers and the set alone (§4.3), with no parent state and no certificate. Built and verified; a node building it from a regressing proposal it receives, and the slash that burns the bond, are G7 · S4's |
-| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression included, until S4 makes it evidence) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
+| **Double-sign** | two valid votes by one validator for the same `(height, round, phase)` with different `block_id`s, `nil` included | ✅ `Evidence::DoubleSign`: detected by the core, verified with the set alone (§4.3), gossiped, persisted in the consensus store, exported (`Validator::evidence`). On a bonded chain, **slashed** (G7 · S4, below) |
+| **Causal regression** (G7) | a signed `PrePrepare` for a header whose causal stamp does not follow its parent's (§6) | ✅ `Evidence::CausalRegression` (G7 · S2): the `PrePrepare`, the header and the parent header, checked from the two headers and the set alone (§4.3), with no parent state and no certificate. A node builds it when the ledger refuses a proposal it received for its stamp (G7 · S4): from the leader's `PrePrepare`, the header and its own tip's header. Then kept, gossiped and **slashed** as a double-sign is |
+| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression is also evidence, above, since G7 · S4) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
 | ~~Conflicting commit~~ | ~~`Commit` votes for two blocks at one height~~ | **Withdrawn** (ADR-0026 §5): an honest validator may precommit different blocks in different rounds after a newer proof-of-lock releases its lock. Its intent, *amnesia*, needs justification-carrying evidence: research |
 
 The signer's guard (§8) prevents double-signing before the fact; evidence is the record after
-it. Applying a penalty needs stake and a place for evidence in a block, which v1's frozen
-layouts do not have: the staking work's ADR.
+it, and from G7 the penalty.
+
+**The slash** (G7 · S4; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §3). A
+chain may bond each validator at genesis: one bond of HUX under the stake logic
+([03 §3.3, §5](03-hrm-state-transition.md)). Evidence reaches a block in a transaction, whose
+proof is the evidence (`LogicProof` kind 4, [01 §3.2](01-data-model-and-encoding.md)), so no
+frozen layout changed. The ledger verifies it through an `Authority` built from the chain's
+validator set (`hux-node`'s `SetAuthority`), so a slash is valid exactly when this section's
+verification (§4.3) holds. Each node, on evidence it keeps for the first time (its own or
+received), builds the slash of the offender's bond while that bond is live, admits it to its
+mempool and publishes it, before the evidence itself; evidence kept before a restart is
+re-slashed on opening. The slash is then a transaction like any: gossiped, included by the next
+honest leader, committed once. The whole bond is burned; votes are not stake-weighted in v1 and
+the set does not change, so a slashed validator still votes: the penalty is its stake, not its
+seat (ADR-0027 §3).
+
+**One chain per vote key: an operator's rule, and now a costly one.** Votes name no chain (§2.1):
+a registration's binding of its vote keys to one chain is what keeps a vote from replaying. A
+validator that registers the *same* vote keys on two chains of one network (one master seed and
+one chain index, `vote_seed(master, c, epoch)`, used twice) signs votes that verify on both, so
+its honest vote on one, at a slot where it voted for another block on the other, is a valid
+double-sign here. Since G7 · S4 that evidence burns its bond. Each chain MUST take its own chain
+index (`c`); a protocol fix (a chain-bound vote context) would change the frozen vote layout and
+is the owner's decision, raised at G7 · S4.
 
 ## 11. Determinism
 
@@ -547,7 +570,10 @@ same constants on `x86_64`, `aarch64` Linux and `arm64` macOS.
 
 ## 13. What v1 does not build
 
-- **Stake and penalties.** Evidence is recorded; nothing is slashed (§10).
+- **Stake-weighted votes, rewards, unbonding and ejection.** A bond is burned by evidence (§10),
+  and that is all stake does in v1: votes count one per validator, nothing is paid, nothing
+  unbonds (that would need a time lock), and a slashed validator keeps its seat until a new
+  chain spec.
 - **Amnesia evidence**, which needs justification-carrying messages: research.
 - **A dynamic validator set**: v1's set changes only with a new chain spec.
 - **Signature aggregation** for QCs: a QC is `quorum` separate ML-DSA signatures (R-A1).

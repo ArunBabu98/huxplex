@@ -25,11 +25,11 @@ use hux_crypto::{
 };
 use hux_state::{
     builder,
-    logic::{code_logic, spender_binding},
+    logic::{bond, code_logic, spender_binding},
     params::{LedgerParams, WeightCoefficients, WeightLimits, WeightTotals},
     smt::reference_root,
     state::PendingState,
-    stf::{Dimension, InvalidTx, StateView, StfError, validate},
+    stf::{Dimension, InvalidTx, StateView, StfError, validate, validate_under},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::consensus::{LogicProof, Nullifier, Resource, ResourceCommitment, TxBody};
@@ -62,6 +62,7 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::NoInputs => "NoInputs",
         InvalidTx::NullifierCount { .. } => "NullifierCount",
         InvalidTx::ProofCount { .. } => "ProofCount",
+        InvalidTx::SlashShape => "SlashShape",
         InvalidTx::DuplicateInput { .. } => "DuplicateInput",
         InvalidTx::DuplicateNullifier { .. } => "DuplicateNullifier",
         InvalidTx::DuplicateOutput { .. } => "DuplicateOutput",
@@ -75,11 +76,14 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::ProgramNotDeployed { .. } => "ProgramNotDeployed",
         InvalidTx::MalformedOwner { .. } => "MalformedOwner",
         InvalidTx::MissingWitness { .. } => "MissingWitness",
+        InvalidTx::SlashNotOffender { .. } => "SlashNotOffender",
         InvalidTx::OutputEphemeral { .. } => "OutputEphemeral",
         InvalidTx::OutputSuiteMismatch { .. } => "OutputSuiteMismatch",
         InvalidTx::OutputTooLarge { .. } => "OutputTooLarge",
         InvalidTx::OutputProgramUnavailable { .. } => "OutputProgramUnavailable",
         InvalidTx::OutputMalformedOwner { .. } => "OutputMalformedOwner",
+        InvalidTx::OutputBond { .. } => "OutputBond",
+        InvalidTx::OutputMalformedBond { .. } => "OutputMalformedBond",
         InvalidTx::NonCanonicalCode { .. } => "NonCanonicalCode",
         InvalidTx::InvalidProgram { .. } => "InvalidProgram",
         InvalidTx::OutputNotFresh { .. } => "OutputNotFresh",
@@ -89,6 +93,7 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::FeeOverflow => "FeeOverflow",
         InvalidTx::Underpaid { .. } => "Underpaid",
         InvalidTx::BadWitness { .. } => "BadWitness",
+        InvalidTx::BadEvidence { .. } => "BadEvidence",
         InvalidTx::ProgramRejected { .. } => "ProgramRejected",
         InvalidTx::ProgramTrapped { .. } => "ProgramTrapped",
         InvalidTx::OutOfGas { .. } => "OutOfGas",
@@ -565,6 +570,61 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         },
     );
 
+    // G7 · S4: slashes and bonds, on the staked chain under its test authority. The control is a
+    // valid slash: validator 0's bond, burned on validator 0's double-sign.
+    let alice_coin = owned(alice, HUX, 100, 1);
+    let staked = stake::staked_ledger(vec![alice_coin.clone()]);
+    let sp = stake::staked_params();
+    let view = PendingState::open(staked.store()).unwrap();
+    let under = |tx: &hux_types::consensus::Transaction| -> InvalidTx {
+        match validate_under(&sp, staked.authority(), &view, tx) {
+            Err(StfError::Invalid(e)) => e,
+            other => panic!("not a verdict of invalidity: {other:?}"),
+        }
+    };
+    let slash = |bond: &Resource, evidence| builder::slash(NET, bond, evidence).unwrap();
+    validate_under(
+        &sp,
+        staked.authority(),
+        &view,
+        &slash(&stake::bond_of(0), stake::double_sign(0, 3)),
+    )
+    .unwrap();
+    // 3. A slash carrying a witness: it must stand alone, so nothing can be paid from the bond.
+    let mut signed = slash(&stake::bond_of(0), stake::double_sign(0, 3));
+    signed.witnesses.push(signed_witness(alice));
+    expect(under(&signed), InvalidTx::SlashShape);
+    // 6. Validator 0's evidence against validator 1's bond.
+    expect(
+        under(&slash(&stake::bond_of(1), stake::double_sign(0, 3))),
+        InvalidTx::SlashNotOffender { input: 0 },
+    );
+    // 8. A transfer creating a bond: bonds are genesis's.
+    expect(
+        under(&transfer(
+            std::slice::from_ref(&alice_coin),
+            &[alice],
+            vec![bond(suite(), stake::validator(0), 100, 77)],
+        )),
+        InvalidTx::OutputBond { output: 0 },
+    );
+    // 8, at genesis: a bond that is not HUX is not a bond.
+    let malformed = Resource {
+        label: GOLD,
+        ..stake::bond_of(0)
+    };
+    let empty = MemoryStore::new();
+    let mut fresh = PendingState::open(&empty).unwrap();
+    match fresh.allocate(&sp, &[malformed]) {
+        Err(StfError::Invalid(e)) => expect(e, InvalidTx::OutputMalformedBond { output: 0 }),
+        other => panic!("a malformed bond allocated: {other:?}"),
+    }
+    // 10. Validator 0's "double-sign" signed with validator 1's key: well formed, unconvicting.
+    expect(
+        under(&slash(&stake::bond_of(0), stake::double_sign_by(1, 0, 3))),
+        InvalidTx::BadEvidence { input: 0 },
+    );
+
     // Every variant but one has been produced. UnsupportedSuite cannot be reached while suite v1
     // is the only version and resolves for every role; it is reachable the day a second version
     // registers a row this build does not implement.
@@ -576,8 +636,10 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         );
     }
     produced.insert("UnsupportedSuite");
-    // 37 since G7 · S3 added `FeeOverflow` and `Underpaid` (35 at G4 · S7).
-    assert_eq!(produced.len(), 37, "variants produced: {produced:?}");
+
+    // 42 since G7 · S4 added the five above (37 at G7 · S3, which added `FeeOverflow` and
+    // `Underpaid`; 35 at G4 · S7).
+    assert_eq!(produced.len(), 42, "variants produced: {produced:?}");
 }
 
 #[test]
@@ -669,4 +731,10 @@ fn the_state_root_is_the_reference_root_of_the_two_sets() {
         reference_root(&commitments)
     );
     assert!(w.store.spent_nullifiers().is_empty());
+}
+
+/// A real ML-DSA signature by `keypair` over arbitrary bytes: a witness of the right shape that
+/// nothing asked for.
+fn signed_witness(keypair: &Keypair) -> hux_crypto::signature::Signature {
+    keypair.sign(b"not a body", None).unwrap()
 }

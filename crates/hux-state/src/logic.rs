@@ -56,8 +56,29 @@
 //! is `OutputProgramUnavailable`, and an input spending it is `ProgramNotDeployed`. Only
 //! [`Ledger::genesis`](crate::ledger::Ledger::genesis) creates one.
 //!
+//! # Bonds (G7 · S4)
+//!
+//! A validator's stake is a **bond**: HUX under a third builtin logic ([ADR-0027] §3, plan D3).
+//!
+//! ```text
+//! Bond(validator, quantity, nonce) = Resource { suite, logic_ref: STAKE_LOGIC_V1, label: HUX_LABEL,
+//!                                               quantity, data: Codec(ValidatorId), nonce,
+//!                                               ephemeral: false }
+//! STAKE_LOGIC_V1 = H(builtin-logic, "stake")
+//! ```
+//!
+//! Bonds are created only at genesis: a transaction output under stake logic is `OutputBond`.
+//! Genesis holds each validator to exactly one bond of at least `min_bond`, and refuses a bond
+//! naming anyone else ([`crate::ledger`]). Its owner cannot spend it: v1's validator set is
+//! static, so there is nothing to unbond into, and an unbonding period would be a time lock. The
+//! one way a bond is consumed is a **slash**: a transaction whose only input is the bond, whose
+//! proof is evidence that the bond's validator misbehaved (`LogicProof::Evidence`), and which
+//! creates nothing, so the whole bond burns, its fee included ([`crate::stf`], checks 3, 6, 10).
+//! A bond's nullifier makes its second slash `AlreadySpent`: a validator is slashed once.
+//!
 //! [ADR-0025 §4]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
 //! [ADR-0026]: ../../../../docs/adr/0026-g6-consensus-foundations.md
+//! [ADR-0027]: ../../../../docs/adr/0027-g7-economy-and-devnet-foundations.md
 
 use std::sync::OnceLock;
 
@@ -67,11 +88,11 @@ use hux_crypto::{
 };
 use hux_types::{
     codec::{from_canonical, to_canonical},
-    consensus::{Amount, Hash32, MAX_RESOURCE_LEN, Resource, ResourceCommitment},
+    consensus::{Amount, Hash32, MAX_RESOURCE_LEN, Resource, ResourceCommitment, ValidatorId},
     wire::WirePublicKey,
 };
 
-use crate::{error::StoreError, stf::StateView};
+use crate::{error::StoreError, fee::hux_label, stf::StateView};
 
 /// `H(builtin-logic, "signature")`: the `logic_ref` of every signature-logic resource.
 pub fn signature_logic() -> Hash32 {
@@ -97,6 +118,41 @@ pub fn code_logic() -> Hash32 {
 pub fn chain_spec_logic() -> Hash32 {
     static REF: OnceLock<Hash32> = OnceLock::new();
     *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"chain-spec"))
+}
+
+/// `STAKE_LOGIC_V1 = H(builtin-logic, "stake")`: the `logic_ref` of every bond (see the
+/// [module documentation](self#bonds-g7--s4)).
+pub fn stake_logic() -> Hash32 {
+    static REF: OnceLock<Hash32> = OnceLock::new();
+    *REF.get_or_init(|| state_hasher().hash(HashDomain::BUILTIN_LOGIC, b"stake"))
+}
+
+/// The bond of `quantity` HUX that `validator` holds, in `suite`: the one form genesis accepts
+/// besides its `nonce`, which keeps two bonds of one quantity apart.
+pub fn bond(suite: AlgoSuite, validator: ValidatorId, quantity: Amount, nonce: u64) -> Resource {
+    Resource {
+        suite,
+        logic_ref: stake_logic(),
+        label: hux_label(),
+        quantity,
+        data: to_canonical(&validator),
+        nonce,
+        ephemeral: false,
+    }
+}
+
+/// Whether `resource` is under [`stake_logic`].
+pub fn is_bond(resource: &Resource) -> bool {
+    resource.logic_ref == stake_logic()
+}
+
+/// The validator a bond names, or `None` if `resource` is not a well-formed bond: under stake
+/// logic, holding HUX, not ephemeral, with `data` exactly one canonical `ValidatorId`.
+pub fn bond_validator(resource: &Resource) -> Option<ValidatorId> {
+    if !is_bond(resource) || resource.label != hux_label() || resource.ephemeral {
+        return None;
+    }
+    from_canonical::<ValidatorId>(&resource.data, MAX_RESOURCE_LEN).ok()
 }
 
 /// The chain-spec marker for the spec whose id is `spec_id`, in `suite` (a `Transaction`-role

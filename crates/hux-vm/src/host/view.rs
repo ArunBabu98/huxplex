@@ -224,7 +224,10 @@ fn program_args(tx: &Transaction, index: usize, inputs: usize) -> Result<&[u8], 
     };
     match proof {
         LogicProof::Program { bytes } => Ok(bytes),
-        LogicProof::Signature { .. } => Err(ViewError::NotAProgramProof { index }),
+        // A slash (G7 · S4) never runs a program: it stands alone, its one input a bond.
+        LogicProof::Signature { .. } | LogicProof::Evidence(_) => {
+            Err(ViewError::NotAProgramProof { index })
+        }
     }
 }
 

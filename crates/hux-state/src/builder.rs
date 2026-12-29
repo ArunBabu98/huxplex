@@ -52,7 +52,9 @@ use std::collections::BTreeMap;
 
 use hux_types::{
     codec::Codec,
-    consensus::{Hash32, LogicProof, OutputsMismatch, Resource, Transaction, TxBody, TxWeight},
+    consensus::{
+        Evidence, Hash32, LogicProof, OutputsMismatch, Resource, Transaction, TxBody, TxWeight,
+    },
 };
 use hux_vm::{Refusal, validate_program};
 
@@ -301,4 +303,31 @@ pub fn paying(
         burn = due;
     }
     Err(BuildError::FeeDiverged)
+}
+
+/// The slash that burns `bond` on `evidence` (G7 · S4; ADR-0027 §3): the bond its only input, the
+/// evidence its proof, nothing created and nothing signed, its weight sealed. Anyone may build and
+/// submit it, and it is the same transaction whoever does, so the network's copies are one.
+///
+/// Whether it is *valid* (the bond live and the evidence's offender's, the evidence convicting
+/// under the chain's validator set, the bond covering its fee) is the ledger's call.
+pub fn slash(
+    network: Network,
+    bond: &Resource,
+    evidence: Evidence,
+) -> Result<Transaction, BuildError> {
+    let mut body = TxBody {
+        suite: bond.suite,
+        consumed: vec![bond.commitment()],
+        nullifiers: vec![bond.nullifier(&spender_binding(network))],
+        created: Vec::new(),
+        proofs: vec![LogicProof::Evidence(Box::new(evidence))],
+        weight: TxWeight::default(),
+    };
+    seal_weight(&mut body, &[], 0)?;
+    Ok(Transaction {
+        body,
+        witnesses: Vec::new(),
+        outputs: Vec::new(),
+    })
 }

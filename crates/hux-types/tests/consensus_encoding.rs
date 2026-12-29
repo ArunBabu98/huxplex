@@ -11,6 +11,7 @@
 //! | votes | a vote verifies only under its own phase and network; a QC over the same votes has one encoding |
 //! | freeze | committed golden encodings decode, verify and re-encode byte for byte |
 //! | reservation | `LogicProof` kind 3 is reserved for proof-verified logic and refused in every shape (G4 · S1, ADR-0025 §5) |
+//! | kind 4 | `LogicProof` kind 4 carries one canonical `Evidence`, witness 0, and nothing else; a slash's mutations; its golden and TxId pinned (G7 · S4, ADR-0027 §3) |
 
 use std::collections::BTreeMap;
 
@@ -23,8 +24,8 @@ use hux_crypto::{
 use hux_types::{
     codec::{Codec, CodecError},
     consensus::{
-        Block, BlockHeader, BlockId, CausalStamp, LogicProof, MAX_RESOURCE_LEN, Nullifier,
-        QuorumCertificate, Resource, ResourceCommitment, Transaction, TxBody, TxWeight,
+        Block, BlockHeader, BlockId, CausalStamp, Evidence, LogicProof, MAX_RESOURCE_LEN,
+        Nullifier, QuorumCertificate, Resource, ResourceCommitment, Transaction, TxBody, TxWeight,
         ValidatorId, Vote, VotePhase,
     },
 };
@@ -811,6 +812,170 @@ fn g2_t4_mutations_of_valid_encodings() {
         }
         check(label, &b);
     }
+}
+
+// ─── Kind 4: evidence as a proof (G7 · S4) ───────────────────────────────────────────────────
+
+/// The G6 double-sign golden (`evidence_v1.hex`): the evidence every slash here carries.
+fn golden_evidence() -> Evidence {
+    Evidence::decode(&golden("evidence")).unwrap()
+}
+
+/// A slash as `hux-state`'s `builder::slash` makes it: one consumed bond, its nullifier, the
+/// evidence as its only proof, nothing created, no witnesses, no outputs; the weight sealed to
+/// the transaction's own length by the same fixed point. The bond here is [`resource`]-shaped:
+/// its logic hash is the state's business, not the wire's.
+fn slash() -> Transaction {
+    let bond = resource(1);
+    let mut tx = Transaction {
+        body: TxBody {
+            suite: tx_suite(),
+            consumed: vec![bond.commitment()],
+            nullifiers: vec![bond.nullifier(&[0x33; 32])],
+            created: vec![],
+            proofs: vec![LogicProof::Evidence(Box::new(golden_evidence()))],
+            weight: TxWeight {
+                bytes: 0,
+                inputs: 1,
+                outputs: 0,
+                wasm_gas: 0,
+                causal_complexity: 0,
+            },
+        },
+        witnesses: vec![],
+        outputs: vec![],
+    };
+    // A varint grows by a byte per 7 bits: a few rounds settle it.
+    for _ in 0..8 {
+        let len = u32::try_from(tx.encode().len()).unwrap();
+        if len == tx.body.weight.bytes {
+            return tx;
+        }
+        tx.body.weight.bytes = len;
+    }
+    unreachable!("the weight did not settle")
+}
+
+/// A kind-4 proof on the wire: `kind ‖ witness ‖ program`, the program `program` given raw.
+fn evidence_proof(witness: u8, program: &[u8]) -> Vec<u8> {
+    let mut proof = vec![LogicProof::KIND_EVIDENCE, witness];
+    proof.extend(hux_types::codec::to_canonical(&program.to_vec()));
+    proof
+}
+
+#[test]
+fn logic_proof_kind_4_carries_evidence_and_nothing_else() {
+    // ADR-0027 §3: kind 4 reuses the frozen proof wire, witness 0 and the evidence's canonical
+    // encoding as its program. Decoding admits that and only that.
+    let evidence = golden_evidence().encode();
+    let decoded = Transaction::decode(&with_proof(evidence_proof(0, &evidence)))
+        .expect("control: a kind-4 proof carrying the G6 double-sign");
+    assert_eq!(
+        decoded.body.proofs,
+        vec![LogicProof::Evidence(Box::new(golden_evidence()))]
+    );
+    // A witness index means nothing to evidence: refused, not ignored, so one proof has one
+    // encoding.
+    assert!(Transaction::decode(&with_proof(evidence_proof(1, &evidence))).is_err());
+    // No program; garbage; the evidence with a trailing byte (not canonical); a vote, which is
+    // signed bytes but not evidence; the evidence truncated.
+    let mut trailing = evidence.clone();
+    trailing.push(0);
+    for (case, program) in [
+        ("empty", vec![]),
+        ("garbage", vec![0xAA; 40]),
+        ("trailing byte", trailing),
+        ("a vote", vote(5, VotePhase::Prepare).encode()),
+        ("truncated", evidence[..evidence.len() - 1].to_vec()),
+    ] {
+        assert!(
+            Transaction::decode(&with_proof(evidence_proof(0, &program))).is_err(),
+            "{case}: decoded as evidence"
+        );
+    }
+    // The evidence is inside the body, so inside the TxId (deliberately: ADR-0027 §3); its
+    // signatures do not make a slash's id malleable, because evidence has one encoding.
+    let tx = slash();
+    let body = hux_types::codec::to_canonical(&tx.body);
+    assert!(body.windows(evidence.len()).any(|w| w == evidence));
+    let mut other = tx.clone();
+    other.body.proofs = vec![LogicProof::Evidence(Box::new(
+        Evidence::decode(&golden("evidence_causal_regression")).unwrap(),
+    ))];
+    assert_ne!(other.id(), tx.id(), "the evidence moves the TxId");
+}
+
+#[test]
+fn g2_t4_mutations_of_a_slash() {
+    // G2-T4's mutation sweep over the kind-4 encoding: no panic, nothing that decodes to a value
+    // that re-encodes differently.
+    let base = slash().encode();
+    let mut rng = Rng(0x5EED_0000_0000_0004);
+    for _ in 0..20_000 {
+        let mut b = base.clone();
+        match rng.below(4) {
+            0 => {
+                let at = rng.below(b.len());
+                b[at] ^= 1 << rng.below(8);
+            }
+            1 => b.truncate(rng.below(b.len())),
+            2 => {
+                let at = rng.below(b.len() + 1);
+                b.insert(at, rng.next() as u8);
+            }
+            _ => {
+                let at = rng.below(b.len());
+                b.remove(at);
+            }
+        }
+        check("transaction", &b);
+    }
+}
+
+fn slash_golden_path(extension: &str) -> String {
+    format!(
+        "{}/tests/consensus/transaction_slash_v1.{extension}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+#[test]
+fn g7_slash_golden() {
+    // New at G7 · S4. A failure means a slash changed shape on the wire, or its TxId did: every
+    // node must agree on the new one before any is exchanged — never a refactor.
+    let bytes = golden("transaction_slash");
+    assert_eq!(bytes, slash().encode(), "rebuilt from evidence_v1.hex");
+    let tx = Transaction::decode(&bytes).unwrap();
+    assert_eq!(tx.encode(), bytes);
+    assert_eq!(
+        tx.body.proofs,
+        vec![LogicProof::Evidence(Box::new(golden_evidence()))]
+    );
+    assert!(tx.witnesses.is_empty() && tx.outputs.is_empty() && tx.body.created.is_empty());
+    assert_eq!(tx.body.weight.bytes as usize, bytes.len());
+    assert_eq!(
+        hex::encode(tx.id().0),
+        std::fs::read_to_string(slash_golden_path("txid"))
+            .expect("missing transaction_slash_v1.txid")
+            .trim()
+    );
+}
+
+/// Writes the slash golden files. Run once with `HUX_WRITE_GOLDEN=1`; otherwise inert.
+#[test]
+fn write_slash_golden_when_asked() {
+    if std::env::var("HUX_WRITE_GOLDEN").as_deref() != Ok("1") {
+        return;
+    }
+    let tx = slash();
+    let hex = hex::encode(tx.encode());
+    let wrapped: Vec<&str> = hex
+        .as_bytes()
+        .chunks(96)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    std::fs::write(slash_golden_path("hex"), wrapped.join("\n") + "\n").unwrap();
+    std::fs::write(slash_golden_path("txid"), hex::encode(tx.id().0) + "\n").unwrap();
 }
 
 // ─── The freeze ──────────────────────────────────────────────────────────────────────────────

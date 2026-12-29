@@ -50,6 +50,25 @@
 //! ([`crate::logic::chain_spec_marker`]) to the allocated state, so a node with another
 //! validator set reaches another genesis. Without one, nothing is added, and every genesis
 //! made before G6 is unchanged.
+//!
+//! # Bonds and the authority (G7 · S4)
+//!
+//! A ledger may hold the chain's [`Authority`] ([`Ledger::set_authority`]; G7 plan D8), which
+//! names the validators and checks a slash's evidence; without one it holds [`NoAuthority`].
+//! Genesis then holds the allocated bonds ([`crate::logic`]) to the validator set:
+//!
+//! | Rule | Error |
+//! |---|---|
+//! | the authority's chain spec, if it has one, is the one genesis commits | `AuthorityMismatch` |
+//! | a bond names a validator | `BondForNonValidator { allocation }` |
+//! | no validator holds two bonds | `SecondBond { allocation }` |
+//! | a bond holds at least `min_bond` | `BondBelowMinimum { allocation }` |
+//! | a bond can pay the fee of the largest transaction, `gas_price × tx_limits.scalar`, so a slash of it can always pay its own fee | `BondBelowFee { allocation }` |
+//! | when `min_bond` > 0, every validator holds a bond | `Unbonded(validator)` |
+//!
+//! One bond per validator is what makes a validator slashed once: a slash consumes the bond, and
+//! its nullifier refuses the next. At `min_bond` 0 a validator may hold none, as every chain made
+//! before G7 does.
 
 use hux_crypto::suite::{AlgoSuite, SigRole};
 use hux_types::consensus::{
@@ -57,9 +76,12 @@ use hux_types::consensus::{
     ShardId, StampFault, Transaction, ValidatorId,
 };
 
+use std::{collections::BTreeSet, sync::Arc};
+
 use crate::{
+    authority::{Authority, NoAuthority},
     error::StoreError,
-    logic::chain_spec_marker,
+    logic::{bond_validator, chain_spec_marker, is_bond},
     parallel::{self, TxMemo, Validation},
     params::{LedgerParams, WeightTotals},
     snapshot::Snapshot,
@@ -109,6 +131,28 @@ pub enum InvalidBlock {
     /// `Output*` variant or `DuplicateOutput`.
     #[error("a genesis allocation is invalid: {0}")]
     Allocation(InvalidTx),
+    /// The ledger's authority was built from another chain spec than the one genesis commits
+    /// (G7 · S4, D8).
+    #[error("the authority's chain spec is not the one genesis commits")]
+    AuthorityMismatch,
+    #[error("genesis allocation {allocation} bonds someone who is not a validator (G7 D3)")]
+    BondForNonValidator { allocation: usize },
+    #[error("genesis allocation {allocation} is a validator's second bond (G7 D3)")]
+    SecondBond { allocation: usize },
+    #[error("genesis allocation {allocation} bonds less than min_bond (G7 D3)")]
+    BondBelowMinimum { allocation: usize },
+    #[error(
+        "genesis allocation {allocation} bonds less than the largest fee, so a slash of it could \
+         not pay its own (G7 D2, D4)"
+    )]
+    BondBelowFee { allocation: usize },
+    #[error("validator {} holds no bond, and min_bond is above 0 (G7 D3)", hex(&.0.0))]
+    Unbonded(ValidatorId),
+}
+
+/// Lowercase hex, for messages.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A block could not be applied: it is invalid, or the store failed. Kept apart for the same
@@ -151,6 +195,9 @@ pub struct Proposal {
 pub struct Ledger<S: StateStore> {
     store: S,
     params: LedgerParams,
+    /// The validator set's answers: who the validators are, and whether evidence convicts
+    /// (G7 · S4, D8). [`NoAuthority`] until [`Self::set_authority`].
+    authority: Arc<dyn Authority>,
     /// The most threads parallel validation may use: a node setting, not consensus.
     max_workers: Option<usize>,
 }
@@ -163,8 +210,21 @@ impl<S: StateStore> Ledger<S> {
         Ledger {
             store,
             params,
+            authority: Arc::new(NoAuthority),
             max_workers: None,
         }
+    }
+
+    /// Sets the chain's authority (G7 · S4, D8), built by the caller from the chain spec genesis
+    /// commits. Consensus: every node of a chain must hold the same one, or they judge a slash,
+    /// and a genesis with bonds, differently.
+    pub fn set_authority(&mut self, authority: Arc<dyn Authority>) {
+        self.authority = authority;
+    }
+
+    /// The chain's authority.
+    pub fn authority(&self) -> &dyn Authority {
+        &*self.authority
     }
 
     /// Caps the threads parallel validation uses at `max` (at least 1), or lifts the cap with
@@ -244,6 +304,7 @@ impl<S: StateStore> Ledger<S> {
                 StfError::Invalid(error) => BlockError::Invalid(InvalidBlock::Allocation(error)),
                 StfError::Store(error) => BlockError::Store(error),
             })?;
+        self.check_bonds(config)?;
         if let Some(spec_id) = config.chain_spec {
             // A resource's descriptor is a Transaction-role one; the header's version is the
             // chain's, so the marker's is the same.
@@ -268,6 +329,53 @@ impl<S: StateStore> Ledger<S> {
         let mut changes = pending.into_changes()?;
         changes.block = Some(block.clone());
         Ok((block, changes))
+    }
+
+    /// The genesis rules for bonds (see the [module documentation](self#bonds-and-the-authority-g7--s4)).
+    /// Each allocation is already well formed (D8, and a bond's own form); these hold the bonds
+    /// to the validator set and the parameters.
+    fn check_bonds(&self, config: &GenesisConfig) -> Result<(), InvalidBlock> {
+        if let Some(spec) = self.authority.chain_spec()
+            && config.chain_spec != Some(spec)
+        {
+            return Err(InvalidBlock::AuthorityMismatch);
+        }
+        let validators: BTreeSet<&ValidatorId> = self.authority.validators().iter().collect();
+        let largest_fee = self
+            .params
+            .tx_limits
+            .scalar
+            .saturating_mul(u128::from(self.params.gas_price));
+        let mut bonded = BTreeSet::new();
+        for (allocation, resource) in config.allocations.iter().enumerate() {
+            if !is_bond(resource) {
+                continue;
+            }
+            // `allocate` refused a malformed bond, so it names a validator id.
+            let Some(validator) = bond_validator(resource) else {
+                return Err(InvalidBlock::Allocation(InvalidTx::OutputMalformedBond {
+                    output: allocation,
+                }));
+            };
+            if !validators.contains(&validator) {
+                return Err(InvalidBlock::BondForNonValidator { allocation });
+            }
+            if !bonded.insert(validator) {
+                return Err(InvalidBlock::SecondBond { allocation });
+            }
+            if resource.quantity < self.params.min_bond {
+                return Err(InvalidBlock::BondBelowMinimum { allocation });
+            }
+            if resource.quantity < largest_fee {
+                return Err(InvalidBlock::BondBelowFee { allocation });
+            }
+        }
+        if self.params.min_bond > 0
+            && let Some(unbonded) = validators.into_iter().find(|v| !bonded.contains(*v))
+        {
+            return Err(InvalidBlock::Unbonded(*unbonded));
+        }
+        Ok(())
     }
 
     /// Commits the genesis `config` defines. Returns its header; its `id()` names the chain.
@@ -410,7 +518,7 @@ impl<S: StateStore> Ledger<S> {
         let Some(workers) = workers else {
             for (index, tx) in txs.iter().enumerate() {
                 pending
-                    .apply(&self.params, tx)
+                    .apply_under(&self.params, &*self.authority, tx, None)
                     .map_err(|error| in_block(index, error))?;
             }
             return Ok(());
@@ -427,7 +535,7 @@ impl<S: StateStore> Ledger<S> {
                     &fallback
                 }
             };
-            let result = pending.apply_with(&self.params, tx, Some(memo));
+            let result = pending.apply_under(&self.params, &*self.authority, tx, Some(memo));
             validation.inline += memo.inline();
             validation.signatures += memo.verified();
             validation.verify_time += memo.verify_time();

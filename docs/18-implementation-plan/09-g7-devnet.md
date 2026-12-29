@@ -23,8 +23,9 @@
 > This file is the *how*: which file, in what order, proven by which test.
 >
 > **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29. S1 (keys), S2
-> (the stamp) and S3 (HUX, fees, burn) done the same day; S2 amended ADR-0027 §3 and D4 (the
-> causal-regression evidence carries no certificate).
+> (the stamp), S3 (HUX, fees, burn) and S4 (authority, bonds, slashes) done the same day; S2
+> amended ADR-0027 §3 and D4 (the causal-regression evidence carries no certificate); S4 refined
+> D3, D4 and D8 as built (one bond per validator; the authority need not name bonds).
 
 ## Why this gate is load-bearing
 
@@ -71,7 +72,10 @@ crates/hux-types/src/consensus/evidence.rs    # Evidence::CausalRegression (D4) 
 crates/hux-state/src/ledger.rs                # the tightened stamp (D5); check 9 with the burn (D2) (S2, S3)
 crates/hux-state/src/fee.rs                   # NEW — weight scalar, fee, burn (D2)                 (S3)
 crates/hux-types/src/consensus/transaction.rs # LogicProof kinds 4 Evidence, 5 Quorum (D4, D6)      (S4, S5)
-crates/hux-state/src/{authority,stake}.rs     # NEW — the injected authority (D8); bonds, slashes   (S4)
+crates/hux-state/src/authority.rs             # NEW — the injected authority (D8)                   (S4)
+crates/hux-state/src/{logic,stf,ledger}.rs    # the stake logic, bonds and slashes (D3, D4); as built,
+                                              # beside the other built-in logics, not a stake.rs  (S4)
+crates/hux-node/src/authority.rs              # NEW — SetAuthority, the validator set's (D8)        (S4)
 crates/hux-state/src/params.rs                # parameters read from state (D6)                     (S5)
 crates/hux-signer/src/{server,client}.rs      # NEW — the signer as a process, a Unix socket (D7)   (S7)
 crates/hux-node/src/{main,config,http}.rs     # NEW — the binary, its config, /metrics (D9, D11)    (S8, S9)
@@ -122,7 +126,7 @@ Part B, the devnet:
 | **S1** ✅ | **Keys** (D7): the identity key's HD path (crypto spec); the `Transaction` key in the registration; ADR-0026's amendment; golden vectors re-pinned | The registration's golden re-pinned, the G6 bytes kept and refused at decode; identity keys derived reproducibly from a seed, pinned by an independently computed vector; a malformed `Transaction` key, one that is a vote key, or one two validators register, each refused by name. *Done 2026-12-29.* |
 | **S2** ✅ | **The stamp** (D5): the ledger refuses any stamp but shard 0's counter plus one; `Evidence::CausalRegression`, checkable from headers | Every refusal by name; every existing replay pin unchanged; causal-regression evidence verified and refused by name (wrong parent, valid stamp, not a PrePrepare, another proposer, a header the vote does not sign; *amended*: "uncertified parent" became a parent other than the one the header names, as the evidence carries no certificate). *Done 2026-12-29.* The rule is written once, `CausalStamp::check_successor`, and the ledger, the evidence and the proposing engine share it. A node building evidence from a regressing proposal it receives is S4's, with G7-E3. |
 | **S3** ✅ | **HUX, fees, burn** (D1, D2): `fee.rs`, check 9 amended, burn metered | **G7-E1** green; G3's and G4's gates and pins unchanged at `gas_price` 0. *Done 2026-12-29.* `HUX_LABEL` in a new hash domain, `huxplex:label:v1`, pinned; `gas_price` a genesis field of `LedgerParams` (0 in the devnet's) until S5 reads it from state; check 9 refuses HUX rising (`Unbalanced`), a burn under the fee (`Underpaid`) and a fee past `u128` (`FeeOverflow`); a block's burn is `StateChanges::burned`, returned by `apply_block_on` and metered (`hux_burned_total`); `builder::paying` pays at least the fee by a bounded fixed point. G7-E1 in `hux-state/tests/fee.rs` |
-| **S4** | **Authority, bonds, slashes** (D3, D4, D8): `Authority`, kind 4, the stake logic, the genesis bond check | **G7-E2**, **G7-E3** green; kind 4's golden vector; a slash without evidence, with forged or foreign evidence, or for a burned bond refused by name |
+| **S4** ✅ | **Authority, bonds, slashes** (D3, D4, D8): `Authority`, kind 4, the stake logic, the genesis bond check | **G7-E2**, **G7-E3** green; kind 4's golden vector; a slash without evidence, with forged or foreign evidence, or for a burned bond refused by name. *Done 2026-12-29.* Kind 4 keeps the frozen proof layout (witness 0, the evidence as the program), pinned by `transaction_slash_v1.hex`. **Refined as built**, each flagged to the owner: one bond per validator, so a slash is exactly one input, its evidence, nothing created and no witness, and burns the whole bond, fee included (D3, D4 said "bonds"); the authority names the chain spec and the validators and verifies evidence, while bonds are read from state (D8 said it would name them); genesis also refuses a bond too small to pay its own slash's fee (`BondBelowFee`); `min_bond` is a `LedgerParams` field, 0 in the devnet's, until S5. The engine slashes each new piece of evidence while the bond is live, and convicts a proposal the ledger refuses for its stamp. G7-E2 in `hux-state/tests/stake.rs`, `hux-node/tests/engine.rs` and live in `tests/gate.rs`; G7-E3 in the first two |
 | **S5** | **Parameters** (D6): the parameters resource, kind 5, the ledger reading its parent's parameters | **G7-E4** green; kind 5's golden vector; a short quorum, a duplicate signer and a non-validator refused by name |
 | **S6** | **The node and the economy**: the mempool and the builder price fees; the engine submits slashes for evidence it holds; the fuzz targets cover kinds 4 and 5 | The live cluster pays fees, slashes a two-faced validator and changes a parameter, in a test |
 | **S7** | **The signer as a process** (D7) | G6-T3's guard tests against the process: a node SIGKILLed mid-request, the signer SIGKILLed mid-write; never two signatures for one slot |

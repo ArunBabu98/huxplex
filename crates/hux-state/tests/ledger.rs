@@ -208,6 +208,12 @@ fn name(error: &InvalidBlock) -> &'static str {
         InvalidBlock::AlreadyInitialized => "AlreadyInitialized",
         InvalidBlock::NoGenesis => "NoGenesis",
         InvalidBlock::Allocation(_) => "Allocation",
+        InvalidBlock::AuthorityMismatch => "AuthorityMismatch",
+        InvalidBlock::BondForNonValidator { .. } => "BondForNonValidator",
+        InvalidBlock::SecondBond { .. } => "SecondBond",
+        InvalidBlock::BondBelowMinimum { .. } => "BondBelowMinimum",
+        InvalidBlock::BondBelowFee { .. } => "BondBelowFee",
+        InvalidBlock::Unbonded(_) => "Unbonded",
     }
 }
 
@@ -372,9 +378,19 @@ fn every_invalid_block_variant_is_produced_by_its_own_fault() {
 
     // Produced by the genesis tests above.
     produced.extend(["AlreadyInitialized", "NoGenesis", "Allocation"]);
+    // Produced by the genesis bond rules in `tests/stake.rs` (G7 · S4), each by its own fault.
+    produced.extend([
+        "AuthorityMismatch",
+        "BondForNonValidator",
+        "SecondBond",
+        "BondBelowMinimum",
+        "BondBelowFee",
+        "Unbonded",
+    ]);
     // Unreachable while suite v1 is the only version, as for transactions.
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 14, "variants produced: {produced:?}");
+    // 20 since G7 · S4 (14 before).
+    assert_eq!(produced.len(), 20, "variants produced: {produced:?}");
 
     // And the control still applies: the refusals did not poison anything.
     ledger.apply_block(&good).unwrap();

@@ -17,6 +17,9 @@ pub mod examples;
 /// G4-T4's chain and block generator (G4 · S8), shared with the `parallel_block` fuzz target.
 pub mod blocks;
 
+/// G7 · S4's staked chain: a validator set, bonds, and evidence against its validators.
+pub mod stake;
+
 use std::{
     collections::BTreeMap,
     fs,

@@ -64,6 +64,32 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - **G7-E1** (`hux-state/tests/fee.rs`): at four prices, random blocks of fee-paying transfers
     with forgeries refused beside them; every label but HUX keeps its supply, HUX falls by
     exactly the burns, and a block's burn is the sum of its transactions'.
+- **S4 · authority, bonds, slashes** (D3, D4, D8):
+  - `LogicProof::Evidence` (kind 4) on the frozen proof layout: witness 0, the program the
+    evidence's canonical encoding; any other shape refused by the decoder. Pinned by
+    `transaction_slash_v1.hex` and its `.txid` (a slash carrying `evidence_v1.hex`'s
+    double-sign) and seeded into the `decode_transaction` fuzz target.
+  - `hux_state::authority`: the `Authority` a ledger checks evidence under (the chain spec it is
+    for, the validators, `verify_evidence`), `NoAuthority` by default; `Ledger::set_authority`.
+    `hux_node::authority::SetAuthority` is the validator set's, which the engine gives its
+    ledger.
+  - The stake logic: `STAKE_LOGIC_V1 = H(builtin-logic, "stake")`, `logic::bond`, `is_bond`,
+    `bond_validator`. A bond is HUX naming a validator; one per validator, at genesis only.
+  - The STF takes slashes: `SlashShape` (check 3), `SlashNotOffender` (check 6), `OutputBond` and,
+    at genesis, `OutputMalformedBond` (check 8), `BadEvidence` (check 10, never memoised);
+    `validate_under`, `PendingState::apply_under`.
+  - Genesis holds bonds to the authority: `AuthorityMismatch`, `BondForNonValidator`,
+    `SecondBond`, `BondBelowMinimum`, `BondBelowFee`, `Unbonded`. `LedgerParams::min_bond`, 0 in
+    the devnet parameters until S5.
+  - `builder::slash`. The engine slashes each new piece of evidence, its own or received, while
+    the offender's bond is live (`Status::slashes`), and re-slashes kept evidence on opening. A
+    proposal the ledger refuses for its stamp becomes `Evidence::CausalRegression` against its
+    proposer, kept, gossiped and slashed.
+  - **G7-E2**: in the ledger (`hux-state/tests/stake.rs`), deterministically in the engine
+    harness, and live from G6's two-faced validator on a bonded chain (`hux-node/tests/gate.rs`):
+    the bond burns once, whole; a second slash, forged evidence and an honest bond are refused.
+    **G7-E3**: a regression's slash, from headers no ledger here held, in the ledger and in the
+    engine.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -85,6 +111,12 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   for a chain without HUX: every G3, G4 and G6 test and replay pin is unchanged. The STF test's
   exhaustive variant table counts 37. The fixtures' test label named `HUX` (`[0xA1; 32]`) is
   not the fee asset, and is documented so.
+- **The ledger checks under an authority** (G7 · S4). `validate` is `validate_under` with
+  `NoAuthority`, which convicts no one and admits no bond, so every chain made before G7 is
+  unchanged: no replay pin or golden moved. The mempool validates under its ledger's authority.
+  The STF test's exhaustive table counts 42 `InvalidTx` variants, the ledger's 20 `InvalidBlock`
+  variants. The node test fixture's adversary and verdict ledgers open through
+  `Chain::genesis_ledger`, under the set, as an engine's does.
 - **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
   encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
   its slot, `(height, round, tag, offender)`.

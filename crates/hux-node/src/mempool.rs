@@ -14,7 +14,7 @@
 //! | a transaction already pooled, by `TxId` | [`Refusal::Duplicate`] |
 //! | the caps: [`Caps::transactions`] and [`Caps::bytes`] of encodings | [`Refusal::Full`] |
 //! | a nullifier or created commitment a pooled transaction already claims | [`Refusal::Conflict`] |
-//! | the STF's `validate` against the tip's state | [`Refusal::Invalid`] |
+//! | the STF's `validate` against the tip's state, under the ledger's authority, which checks a slash's evidence (G7 · S4) | [`Refusal::Invalid`] |
 //!
 //! **First seen wins.** Two transactions each valid against the tip, but spending one input or
 //! creating one resource, cannot both be in a block, so the second is refused before any
@@ -43,7 +43,7 @@ use hux_state::{
     ledger::Ledger,
     params::{LedgerParams, WeightTotals},
     state::PendingState,
-    stf::{StfError, check_limits, computed_weight, validate},
+    stf::{StfError, check_limits, computed_weight, validate_under},
     store::StateStore,
 };
 use hux_types::{
@@ -215,7 +215,8 @@ impl Mempool {
         }
         let pending =
             PendingState::open(ledger.store()).map_err(|e| Refusal::Invalid(StfError::Store(e)))?;
-        validate(&self.params, &pending, &entry.tx).map_err(Refusal::Invalid)?;
+        validate_under(&self.params, ledger.authority(), &pending, &entry.tx)
+            .map_err(Refusal::Invalid)?;
         // A transaction the STF accepts has a computable weight: the STF checked it.
         let weight = computed_weight(&entry.tx).map_err(|e| Refusal::Invalid(e.into()))?;
         let entry = Entry { weight, ..entry };
@@ -267,9 +268,14 @@ impl Mempool {
             .order
             .iter()
             .filter_map(|id| {
-                validate(&self.params, &pending, &self.entries[id].tx)
-                    .err()
-                    .map(|e| (*id, e))
+                validate_under(
+                    &self.params,
+                    ledger.authority(),
+                    &pending,
+                    &self.entries[id].tx,
+                )
+                .err()
+                .map(|e| (*id, e))
             })
             .collect();
         for (id, why) in stale {

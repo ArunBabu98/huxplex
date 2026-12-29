@@ -21,7 +21,8 @@
 //!               (all varints)
 //! LogicProof  = kind: u8 ‖ witness: varint u16 ‖ program: len ‖ bytes
 //!               kind 1 = Signature (program empty), kind 2 = Program (witness 0); 0 never;
-//!               kind 3 reserved for proof-verified logic and refused (ADR-0025 §5)
+//!               kind 3 reserved for proof-verified logic and refused (ADR-0025 §5);
+//!               kind 4 = Evidence (witness 0, program = Codec(Evidence)), G7 · S4
 //! Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
 //!             ‖ outputs: len ‖ Resource…                       (G3 · S1, ADR-0024 §1)
 //! ```
@@ -38,6 +39,21 @@
 //! collision resistance, each commitment has exactly one opening, so the body already fixes
 //! `outputs` uniquely. Unlike witnesses, outputs are **not prunable**: they are the data the next
 //! state is computed from.
+//!
+//! # Evidence as a proof (G7 · S4, [ADR-0027](../../../../docs/adr/0027-g7-economy-and-devnet-foundations.md) §3)
+//!
+//! A slash consumes a validator's bond, and what satisfies the bond's logic is evidence of that
+//! validator's misbehaviour: [`LogicProof::Evidence`], kind 4. It reuses the frozen layout, its
+//! `program` field carrying the evidence's canonical encoding and its `witness` 0, so no byte of
+//! any existing encoding moves. It is decoded to the typed [`Evidence`], so evidence that would
+//! not decode on its own (an unknown kind, a non-canonical encoding, one over
+//! [`super::MAX_EVIDENCE_LEN`], a shape its checks refuse) makes the transaction undecodable.
+//!
+//! The evidence's signatures are therefore inside the body, and so inside [`TxId`], which the
+//! witness rule above keeps a transaction's *own* signatures out of. That is deliberate: they are
+//! not the transaction's authorisation, which a slash does not need (anyone may submit one), but
+//! the proof itself, which must stay with the transaction for as long as its bond's burn is
+//! checked. Pruning witnesses leaves them in place.
 
 use hux_crypto::{
     context::{self, Network, Purpose},
@@ -50,7 +66,7 @@ use hux_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_TRANSACTION_LEN, Nullifier, Resource, ResourceCommitment, TxId};
+use super::{Evidence, MAX_TRANSACTION_LEN, Nullifier, Resource, ResourceCommitment, TxId};
 use crate::{
     codec::{Codec, CodecError, from_canonical, to_canonical},
     wire,
@@ -75,6 +91,9 @@ pub enum LogicProof {
     Signature { witness: u16 },
     /// Program logic: a HuxVM witness (G4).
     Program { bytes: Vec<u8> },
+    /// Stake logic (G7 · S4): evidence that the bond's validator misbehaved, which burns the bond
+    /// (ADR-0027 §3). Boxed: evidence is far larger than either other proof.
+    Evidence(Box<Evidence>),
 }
 
 impl LogicProof {
@@ -89,6 +108,8 @@ impl LogicProof {
     ///
     /// [ADR-0025 §5]: ../../../../docs/adr/0025-g4-huxvm-foundations.md
     pub const KIND_RESERVED_PROOF_VERIFIED: u8 = 3;
+    /// The wire kind of [`LogicProof::Evidence`] (G7 · S4, ADR-0027 §3).
+    pub const KIND_EVIDENCE: u8 = 4;
 }
 
 /// The explicit-tag form: kind codes are part of the layout, so reordering the enum cannot
@@ -113,6 +134,11 @@ impl From<LogicProof> for LogicProofWire {
                 witness: 0,
                 program: bytes,
             },
+            LogicProof::Evidence(evidence) => LogicProofWire {
+                kind: LogicProof::KIND_EVIDENCE,
+                witness: 0,
+                program: evidence.encode(),
+            },
         }
     }
 }
@@ -125,9 +151,15 @@ impl TryFrom<LogicProofWire> for LogicProof {
         match (w.kind, w.witness, w.program.is_empty()) {
             (LogicProof::KIND_SIGNATURE, witness, true) => Ok(LogicProof::Signature { witness }),
             (LogicProof::KIND_PROGRAM, 0, _) => Ok(LogicProof::Program { bytes: w.program }),
-            (LogicProof::KIND_SIGNATURE | LogicProof::KIND_PROGRAM, ..) => {
-                Err("logic proof carries a field its kind does not use".into())
-            }
+            // Evidence decodes only as `Evidence::decode` would decode it alone: canonical,
+            // within its bound, every shape check passed. So its bytes here are canonical too.
+            (LogicProof::KIND_EVIDENCE, 0, _) => Evidence::decode(&w.program)
+                .map(|evidence| LogicProof::Evidence(Box::new(evidence)))
+                .map_err(|e| format!("logic proof kind 4 carries no valid evidence: {e}")),
+            (
+                LogicProof::KIND_SIGNATURE | LogicProof::KIND_PROGRAM | LogicProof::KIND_EVIDENCE,
+                ..,
+            ) => Err("logic proof carries a field its kind does not use".into()),
             // Refused whatever its fields hold: no encoding of kind 3 means anything yet.
             (LogicProof::KIND_RESERVED_PROOF_VERIFIED, ..) => {
                 Err("logic proof kind 3 is reserved for proof-verified logic (ADR-0025 §5)".into())
@@ -332,11 +364,37 @@ mod tests {
         }
     }
 
+    /// Kind 4 takes witness 0 only, refused for it before its program is read: one proof, one
+    /// encoding, whatever `Transaction::decode`'s re-encode check would also catch (G7 · S4).
+    #[test]
+    fn kind_4_with_a_witness_is_refused_for_the_field_not_the_evidence() {
+        for witness in [1, 7, u16::MAX] {
+            let wire = LogicProofWire {
+                kind: LogicProof::KIND_EVIDENCE,
+                witness,
+                program: vec![0xAA; 8],
+            };
+            let error = LogicProof::try_from(wire).expect_err("kind 4 with a witness decoded");
+            assert!(
+                error.contains("a field its kind does not use"),
+                "refused for the wrong reason: {error}"
+            );
+        }
+        let garbage = LogicProofWire {
+            kind: LogicProof::KIND_EVIDENCE,
+            witness: 0,
+            program: vec![0xAA; 8],
+        };
+        let error = LogicProof::try_from(garbage).expect_err("garbage evidence decoded");
+        assert!(error.contains("no valid evidence"), "{error}");
+    }
+
     /// The named kinds are the frozen layout's numbers.
     #[test]
     fn the_kind_codes_are_the_frozen_ones() {
         assert_eq!(LogicProof::KIND_SIGNATURE, 1);
         assert_eq!(LogicProof::KIND_PROGRAM, 2);
         assert_eq!(LogicProof::KIND_RESERVED_PROOF_VERIFIED, 3);
+        assert_eq!(LogicProof::KIND_EVIDENCE, 4);
     }
 }

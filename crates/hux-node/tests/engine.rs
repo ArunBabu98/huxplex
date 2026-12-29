@@ -23,6 +23,19 @@
 //! | a refused message costs its gossip author, by what was wrong; a repeat costs nothing | `refusals_cost_the_author_not_the_relay` |
 //! | a valid block gets a prevote for it, and its parent certificate is adopted | `a_valid_block_gets_a_prevote_for_it` |
 //! | D20's replay: 64 heights over real ledgers, pinned by `state_root` and tip `BlockId` | `d20_a_64_height_chain_over_real_ledgers_is_pinned` |
+//!
+//! **G7 · S4** — slashing ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D3, D4;
+//! ADR-0027 §3), on chains bonded at genesis (`Chain::bonded`):
+//!
+//! | What | Test |
+//! |---|---|
+//! | the engine's authority is its validator set: the chain it names, its members, evidence verified under their keys | `the_set_authority_names_the_chain_and_verifies_evidence_under_the_set` |
+//! | **G7-E2**, deterministically: a double vote becomes a slash at once; it is gossiped, committed once, burns the offender's bond on every ledger and no honest one; later evidence against it is kept but slashes nothing | `g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once` |
+//! | on an unbonded chain evidence is kept and published as before, and nothing slashed | `evidence_on_an_unbonded_chain_slashes_nothing` |
+//! | **G7-E3**: a block the ledger refuses for its causal stamp becomes evidence against its proposer, from the `PrePrepare`, its header and the tip's header, and a slash of its bond | `g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed` |
+//! | evidence received by gossip is slashed by a node that saw neither vote, once | `received_evidence_is_slashed_by_a_node_that_never_saw_the_offence` |
+//! | evidence kept before a restart is slashed again on opening | `evidence_kept_before_a_restart_is_slashed_on_opening` |
+//! | a block refused for anything else convicts no one | `a_block_refused_for_another_reason_convicts_no_one` |
 
 mod common;
 
@@ -32,8 +45,9 @@ use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
 use hux_consensus::verify_qc;
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
-use hux_node::{ConsensusStore, Effect, Engine, Now};
+use hux_node::{ConsensusStore, Effect, Engine, Now, authority::SetAuthority};
 use hux_state::{
+    authority::Authority,
     ledger::{Ledger, Proposal},
     store::{StateStore, redb::RedbStore},
 };
@@ -41,7 +55,8 @@ use hux_types::{
     codec::Codec,
     consensus::{
         Block, BlockId, BlockRequest, BlockResponse, ChainSpec, CommittedBlock, ConsensusMessage,
-        Evidence, ProposalEnvelope, QuorumCertificate, TxId, Vote, VotePhase,
+        DoubleSign, Evidence, LogicProof, ProposalEnvelope, QuorumCertificate, Transaction, TxId,
+        Vote, VotePhase,
     },
 };
 
@@ -293,7 +308,12 @@ const NOW: Now = Now {
 
 impl Verdict {
     fn new() -> Verdict {
-        let chain = Arc::new(Chain::new(4, "devnet-s7-verdict"));
+        Self::on(Chain::new(4, "devnet-s7-verdict"))
+    }
+
+    /// [`Verdict::new`] on `chain`: a bonded one, for a conviction that slashes (G7 · S4).
+    fn on(chain: Chain) -> Verdict {
+        let chain = Arc::new(chain);
         let leader = chain
             .keys
             .iter()
@@ -310,8 +330,7 @@ impl Verdict {
         )
         .unwrap();
         engine.take_effects();
-        let mut ledger = memory_ledger();
-        ledger.init_genesis(&chain.genesis).unwrap();
+        let ledger = chain.genesis_ledger();
         Verdict {
             chain,
             engine,
@@ -1121,6 +1140,343 @@ fn a_double_vote_is_kept_and_published_as_evidence() {
     assert_eq!(published[0].offender(), chain.keys[v].id);
     assert_eq!(verdict.engine.evidence().unwrap(), published, "and kept");
     assert_eq!(verdict.engine.status().evidence, 1);
+}
+
+// ─── Slashing (G7 · S4) ──────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_set_authority_names_the_chain_and_verifies_evidence_under_the_set() {
+    let chain = Chain::new(4, "devnet-g7-authority");
+    let authority = SetAuthority::new(chain.set.clone());
+    assert_eq!(authority.chain_spec(), Some(chain.set.spec_id()));
+    assert_eq!(
+        authority.validators(),
+        chain.keys.iter().map(|k| k.id).collect::<Vec<_>>()
+    );
+    // Two prevotes at one slot for two blocks, naming validator 1, signed with `signer`'s key.
+    let double = |signer: usize| {
+        let vote = |block: u8| {
+            Vote::sign(
+                &chain.keys[signer].vote_key(0),
+                qc_suite(),
+                NET,
+                9,
+                0,
+                VotePhase::Prepare,
+                BlockId([block; 32]),
+                chain.keys[1].id,
+            )
+            .unwrap()
+        };
+        Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap())
+    };
+    assert_eq!(authority.verify_evidence(&double(1)), Ok(()));
+    assert!(
+        authority.verify_evidence(&double(2)).is_err(),
+        "signed with another validator's key"
+    );
+}
+
+/// Whether `engine`'s ledger still holds validator `v`'s bond.
+fn holds_bond<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+    chain: &Chain,
+    v: usize,
+) -> bool {
+    let bond = chain.bond(v).expect("a bonded chain");
+    engine
+        .ledger()
+        .store()
+        .resource(&bond.commitment())
+        .unwrap()
+        .is_some()
+}
+
+/// The slashes in `engine`'s chain: each committed transaction whose proof is evidence.
+fn slashes_committed<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+) -> Vec<Transaction> {
+    (1..=engine.tip().height)
+        .flat_map(|h| engine.ledger().store().block(h).unwrap().unwrap().body)
+        .filter(|tx| matches!(tx.body.proofs[..], [LogicProof::Evidence(_)]))
+        .collect()
+}
+
+#[test]
+fn g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once() {
+    let chain = Arc::new(Chain::bonded(4, "devnet-g7-e2"));
+    let mut harness = Harness::memory(chain.clone());
+    harness.run_to(2);
+    // Validator 3 prevotes two blocks at the height validator 0 is in a round of: evidence there.
+    // (Between heights, messages for the next one are held, one per slot, and the second refused
+    // as a duplicate of the first: `messages_for_the_next_height_wait_for_it`.)
+    const V: usize = 3;
+    harness.run_until(100_000, |h| h.engine(0).status().round.is_some());
+    let height = harness.engine(0).tip().height + 1;
+    for block in [BlockId([5; 32]), BlockId([6; 32])] {
+        let bytes = vote_bytes(&chain, V, height, 0, VotePhase::Prepare, block);
+        harness.inject(0, V, &bytes);
+    }
+    assert_eq!(
+        harness.engine(0).status().slashes,
+        1,
+        "a slash built at once"
+    );
+    // The slash is gossiped and committed: the bond is gone on every ledger.
+    harness.run_until(2_000_000, |h| {
+        h.engines
+            .iter()
+            .flatten()
+            .all(|e| !holds_bond(e, &chain, V))
+    });
+    let tip = harness
+        .engines
+        .iter()
+        .flatten()
+        .map(|e| e.tip().height)
+        .min()
+        .unwrap();
+    assert!(agree(&harness, tip));
+    for engine in harness.engines.iter().flatten() {
+        let committed = slashes_committed(engine);
+        assert_eq!(committed.len(), 1, "one slash committed");
+        assert_eq!(
+            committed[0].body.consumed,
+            vec![chain.bond(V).unwrap().commitment()]
+        );
+        for honest in 0..3 {
+            assert!(holds_bond(engine, &chain, honest), "an honest bond burned");
+        }
+    }
+    // Every node came to keep the evidence; only validator 0 built a slash: the others found it
+    // pooled already, since a slash is published before its evidence.
+    harness.run_until(100_000, |h| {
+        h.engines.iter().flatten().all(|e| e.status().evidence == 1)
+    });
+    let built: usize = harness
+        .engines
+        .iter()
+        .flatten()
+        .map(|e| e.status().slashes)
+        .sum();
+    assert_eq!(built, 1);
+
+    // New evidence against the burned bond is kept, and makes no second slash.
+    harness.run_until(100_000, |h| h.engine(0).status().round.is_some());
+    let height = harness.engine(0).tip().height + 1;
+    for block in [BlockId([7; 32]), BlockId([8; 32])] {
+        let bytes = vote_bytes(&chain, V, height, 0, VotePhase::Prepare, block);
+        harness.inject(0, V, &bytes);
+    }
+    assert_eq!(harness.engine(0).status().evidence, 2);
+    assert_eq!(harness.engine(0).status().slashes, 1);
+    harness.run_to(tip + 2);
+    assert!(agree(&harness, tip + 2));
+}
+
+#[test]
+fn evidence_on_an_unbonded_chain_slashes_nothing() {
+    // Every chain made before G7 is unbonded: evidence is kept and published as it was, and
+    // nothing more.
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let v = verdict.leader;
+    for block in [BlockId([5; 32]), BlockId([6; 32])] {
+        let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, block);
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    assert_eq!(verdict.engine.status().evidence, 1);
+    assert_eq!(verdict.engine.status().slashes, 0);
+    assert!(
+        !verdict
+            .engine
+            .take_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::PublishTransaction(_)))
+    );
+}
+
+#[test]
+fn g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed() {
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-e3"));
+    let chain = verdict.chain.clone();
+    let leader = &chain.keys[verdict.leader];
+    // Block 1 with genesis's stamp repeated: its counter does not follow its parent's.
+    let mut block = verdict.block(verdict.genesis_certificate(3));
+    block.header.causal_stamp = verdict.ledger.tip().unwrap().unwrap().causal_stamp;
+    verdict.propose(&block);
+    verdict
+        .engine
+        .on_block(NOW, Some(leader.peer), block.id(), Some(block.clone()))
+        .unwrap();
+    let effects = verdict.engine.take_effects();
+    assert_eq!(Verdict::prevote(&effects), Some(BlockId::NIL));
+
+    // Evidence against the leader, from the PrePrepare, the header and the tip's header alone.
+    let kept = verdict.engine.evidence().unwrap();
+    assert_eq!(kept.len(), 1);
+    let Evidence::CausalRegression(regression) = &kept[0] else {
+        panic!("not a causal regression: {:?}", kept[0]);
+    };
+    assert_eq!(regression.offender(), leader.id);
+    assert_eq!(regression.header(), &block.header);
+    assert!(
+        effects.iter().any(|e| matches!(e,
+        Effect::PublishConsensus(bytes)
+            if ConsensusMessage::decode(bytes) == Ok(ConsensusMessage::Evidence(kept[0].clone()))))
+    );
+    // And a slash of the leader's bond, admitted and published.
+    let slash = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(bytes).unwrap()),
+            _ => None,
+        })
+        .expect("a slash published");
+    assert_eq!(
+        slash.body.consumed,
+        vec![chain.bond(verdict.leader).unwrap().commitment()]
+    );
+    assert_eq!(
+        slash.body.proofs,
+        vec![LogicProof::Evidence(Box::new(kept[0].clone()))]
+    );
+    assert_eq!(verdict.engine.status().slashes, 1);
+    assert_eq!(verdict.engine.status().mempool, 1);
+    // It is still an invalid proposal, recorded with why (D34).
+    let records = verdict.engine.invalid_proposals().unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].reason.starts_with("the ledger"),
+        "{}",
+        records[0].reason
+    );
+}
+
+#[test]
+fn received_evidence_is_slashed_by_a_node_that_never_saw_the_offence() {
+    // Evidence gossiped to a node that saw neither vote: it keeps it and slashes, once, as the
+    // node that found it would. (In the cluster this path is redundant with the finder's, so
+    // only here does it decide anything.)
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-received"));
+    let chain = verdict.chain.clone();
+    let v = verdict.leader;
+    let vote = |block: u8| {
+        let k = &chain.keys[v];
+        Vote::sign(
+            &k.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            0,
+            VotePhase::Prepare,
+            BlockId([block; 32]),
+            k.id,
+        )
+        .unwrap()
+    };
+    // At the engine's height: evidence far outside its window is not taken, as any message.
+    let evidence = Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap());
+    let bytes = ConsensusMessage::Evidence(evidence.clone()).encode();
+    // Relayed by another validator, not the offender.
+    let relay = chain.keys[(v + 2) % 4].peer;
+    for _ in 0..2 {
+        verdict
+            .engine
+            .on_consensus(NOW, relay, relay, &bytes)
+            .unwrap();
+    }
+    assert_eq!(verdict.engine.evidence().unwrap(), vec![evidence.clone()]);
+    assert_eq!(
+        verdict.engine.status().slashes,
+        1,
+        "once, though it came twice"
+    );
+    let slashes: Vec<Transaction> = verdict
+        .engine
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(&bytes).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(
+        slashes[0].body.consumed,
+        vec![chain.bond(v).unwrap().commitment()]
+    );
+    assert_eq!(
+        slashes[0].body.proofs,
+        vec![LogicProof::Evidence(Box::new(evidence))]
+    );
+}
+
+#[test]
+fn evidence_kept_before_a_restart_is_slashed_on_opening() {
+    // A node that kept evidence and stopped before its slash was committed slashes again when
+    // it opens: the slash is rebuilt from the consensus store, not lost with the mempool.
+    let chain = Arc::new(Chain::bonded(4, "devnet-g7-reopen"));
+    let v = 2;
+    let me = (v + 1) % 4;
+    let k = &chain.keys[v];
+    let vote = |block: u8| {
+        Vote::sign(
+            &k.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            0,
+            VotePhase::Prepare,
+            BlockId([block; 32]),
+            k.id,
+        )
+        .unwrap()
+    };
+    let evidence = Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap());
+    let mut store = chain.memory_store();
+    assert!(store.save_evidence(&evidence).unwrap());
+    let dir = TempDir::new("reopen");
+    let mut engine = Engine::open(
+        chain.config(me, common::FAST),
+        memory_ledger(),
+        chain.signer(me, dir.path()),
+        store,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(engine.status().evidence, 1);
+    assert_eq!(engine.status().slashes, 1);
+    assert_eq!(engine.status().mempool, 1);
+    let slash = engine
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(&bytes).unwrap()),
+            _ => None,
+        })
+        .expect("the slash published on opening");
+    assert_eq!(
+        slash.body.consumed,
+        vec![chain.bond(v).unwrap().commitment()]
+    );
+}
+
+#[test]
+fn a_block_refused_for_another_reason_convicts_no_one() {
+    // A wrong state root is an invalid proposal, not evidence: nothing to slash for.
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-no-conviction"));
+    let mut block = verdict.block(verdict.genesis_certificate(3));
+    block.header.state_root = [0xEE; 32];
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId::NIL));
+    assert_eq!(verdict.engine.invalid_proposals().unwrap().len(), 1);
+    assert_eq!(verdict.engine.status().evidence, 0);
+    assert_eq!(verdict.engine.status().slashes, 0);
 }
 
 // ─── D20's replay ────────────────────────────────────────────────────────────────────────────

@@ -13,7 +13,9 @@
 //! | S7 · the engine: the parts joined without I/O, one height at a time (D26) | [`engine`] |
 //! | S7 · the network driver: an engine over `hux-network`'s node (D7, D11, D26) | [`node`] |
 //! | S9 · what post-quantum signatures cost: per-height records and OpenMetrics text (D17, D31) | [`metrics`] |
+//! | G7 · S4 · the chain's authority over its validator set; slashing evidence; a regressing proposal made evidence | [`authority`], [`engine`] |
 
+pub mod authority;
 pub mod engine;
 pub mod mempool;
 pub mod metrics;

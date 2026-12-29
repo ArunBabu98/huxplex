@@ -92,7 +92,10 @@ A v1 release is "done" when **all** of these are true and tested:
       validator and recorded locally, which no other node can check without the parent state
       ([04 §10](04-consensus-spec.md)). **G7 · S2 (2026-12-29):** the stamp is exact, so a causal
       regression is now evidence, `Evidence::CausalRegression`, checkable from two headers and
-      the validator set; the slash that burns stake is G7 · S4's
+      the validator set. **G7 · S4 (2026-12-29):** both kinds of evidence are slashed: a node
+      turns evidence it keeps into a transaction that burns the offender's genesis bond, once
+      (G7-E2 live from G6's two-faced validator, G7-E3 from headers alone). Built; the box closes
+      with G7 in CI
 - [x] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
       `leader(h, r) = validators[(h + r) mod n]`; G6, CI 2026-12-29
 - [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
@@ -102,7 +105,11 @@ A v1 release is "done" when **all** of these are true and tested:
       a devnet of separate processes is G7's
 
 ### Economy (minimal, on-chain but simple)
-- [ ] Basic staking with HUX; slashing wired to the conditions above
+- [ ] Basic staking with HUX; slashing wired to the conditions above: **built at G7 · S4**
+      (2026-12-29), closing with G7. Each validator bonded at genesis with HUX under the stake
+      logic, one bond each, unspendable by its owner; evidence of either condition burns it
+      whole, in a transaction carrying the evidence (`LogicProof` kind 4). Votes are not
+      stake-weighted and nothing unbonds in v1 ([03 §3.3, §5](03-hrm-state-transition.md))
 - [ ] Burn-based fee accounting (the $PLEX/HUX burn research instrument): **built at G7 · S3**
       (2026-12-29), closing with G7. A fee of `gas_price ×` fee-model's scalar weight, paid by a
       HUX imbalance and burned whole; every other label conserved; each block's burn metered

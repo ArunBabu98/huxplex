@@ -45,6 +45,24 @@
 //! never gossiped: whether a block is valid depends on the ledger, so no other node could check it
 //! with the validator set alone, as it can a double sign.
 //!
+//! # Slashing (G7 · S4)
+//!
+//! The ledger checks a slash under the chain's authority, which the engine builds from the set
+//! ([`crate::authority::SetAuthority`]) and gives its ledger, so its mempool and its blocks judge
+//! slashes alike. Each validator's bond is read from the genesis allocations once.
+//!
+//! - **A regressing proposal is evidence.** When the ledger refuses a proposed block because its
+//!   causal stamp does not follow the tip's (`InvalidBlock::CausalRegression`), the leader's
+//!   `PrePrepare`, the block's header and the tip's header are causal-regression evidence, which
+//!   any node can check with the set alone (ADR-0027 §3). It is kept and gossiped like a
+//!   double-sign. The block is still recorded as an invalid proposal.
+//! - **New evidence is slashed.** Evidence this node keeps for the first time, detected here or
+//!   received, becomes the slash of the offender's bond ([`hux_state::builder::slash`]), admitted
+//!   to the mempool and published, if that bond is still live. The slash is the same transaction
+//!   whichever node builds it, so the network's copies are one; a second piece of evidence
+//!   against the same validator claims the same nullifier and is refused. On opening, the kept
+//!   evidence is slashed again, in case a crash lost the mempool before its slash was included.
+//!
 //! # Fetching a body (D26, D39)
 //!
 //! An envelope carries the header; the body is fetched ([`Effect::Fetch`]) from every source
@@ -125,20 +143,24 @@ use hux_network::{node::Propagation, peer::PeerId, peers::Offence, sync::committ
 use hux_signer::{SignerError, Slot, VoteSigner};
 use hux_state::{
     StoreError,
-    ledger::{BlockError, GenesisConfig, Ledger, Proposal},
+    authority::Authority,
+    builder,
+    ledger::{BlockError, GenesisConfig, InvalidBlock, Ledger, Proposal},
+    logic::bond_validator,
     params::LedgerParams,
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CausalStamp, CommittedBlock,
-        ConsensusMessage, Evidence, ProposalEnvelope, QuorumCertificate, TxId, ValidatorId, Vote,
-        VotePhase,
+        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CausalRegression, CausalStamp,
+        CommittedBlock, ConsensusMessage, Evidence, ProposalEnvelope, QuorumCertificate, Resource,
+        TxId, ValidatorId, Vote, VotePhase,
     },
 };
 
 use crate::{
+    authority::SetAuthority,
     mempool::{Caps, Mempool, Refusal as MempoolRefusal},
     metrics::{Meter, Site, Verifications},
     store::{ConsensusStore, ConsensusStoreError, InvalidProposal},
@@ -265,6 +287,8 @@ pub struct Status {
     pub evidence: usize,
     /// Invalid proposals recorded (D34).
     pub invalid_proposals: usize,
+    /// Slashes this node built and admitted to its mempool since it opened (G7 · S4).
+    pub slashes: usize,
     /// Consensus messages the pipeline refused, duplicates and window misses included.
     pub refused: u64,
     /// The same refusals by kind ([`refusal_kind`]'s names): what G6-T4 counts.
@@ -416,6 +440,9 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     proposed: Option<(u64, u32, BlockId)>,
     evidence: usize,
     invalid_proposals: usize,
+    /// Each validator's bond, from the genesis allocations: what a slash consumes (G7 · S4).
+    bonds: BTreeMap<ValidatorId, Resource>,
+    slashes: usize,
     /// Set when the engine failed inside a call that cannot return the error (a catch-up's
     /// apply); the driver checks it and stops.
     fault: Option<String>,
@@ -462,7 +489,17 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if genesis.chain_spec != Some(set.spec_id()) {
             return Err(EngineError::WrongChainSpec);
         }
-        let (expected, _) = Ledger::open(MemoryStore::new(), params).genesis(&genesis)?;
+        // The chain's authority: the ledger judges slashes, and a genesis with bonds, under it.
+        let authority: Arc<dyn Authority> = Arc::new(SetAuthority::new(set.clone()));
+        ledger.set_authority(authority.clone());
+        let mut reference = Ledger::open(MemoryStore::new(), params);
+        reference.set_authority(authority);
+        let (expected, _) = reference.genesis(&genesis)?;
+        let bonds = genesis
+            .allocations
+            .iter()
+            .filter_map(|resource| bond_validator(resource).map(|v| (v, resource.clone())))
+            .collect();
         match ledger.store().block(0)? {
             None if ledger.tip()?.is_none() => {
                 ledger.init_genesis(&genesis)?;
@@ -551,10 +588,16 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             unsigned: 0,
             evidence: 0,
             invalid_proposals: 0,
+            bonds,
+            slashes: 0,
             fault: None,
             meter,
         };
-        engine.evidence = engine.store.evidence()?.len();
+        let kept = engine.store.evidence()?;
+        engine.evidence = kept.len();
+        for evidence in &kept {
+            engine.slash(evidence)?;
+        }
         engine.invalid_proposals = engine.store.invalid_proposals()?.len();
         if engine.tip_commit.is_none() && engine.tip.height == 0 {
             engine.sign_genesis(now)?;
@@ -641,6 +684,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             mempool: self.mempool.len(),
             evidence: self.evidence,
             invalid_proposals: self.invalid_proposals,
+            slashes: self.slashes,
             refused: self.refused,
             refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
@@ -1036,6 +1080,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if let Checked::Evidence(evidence) = checked {
             if self.store.save_evidence(evidence.evidence())? {
                 self.evidence += 1;
+                self.slash(evidence.evidence())?;
             }
             return Ok(());
         }
@@ -1284,13 +1329,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 )?;
                 self.start_at = Some(now.mono + self.timeouts.commit);
             }
-            Output::Evidence(evidence) => {
-                if self.store.save_evidence(&evidence)? {
-                    self.evidence += 1;
-                    let bytes = ConsensusMessage::Evidence(evidence).encode();
-                    self.effects.push(Effect::PublishConsensus(bytes));
-                }
-            }
+            Output::Evidence(evidence) => self.keep_evidence(evidence)?,
             // Kept, then let go by the keeper's bound: forgotten, so the voter's re-broadcast is
             // checked again and counted once its round is reached (D41).
             Output::Dropped(memories) => {
@@ -1433,6 +1472,55 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(())
     }
 
+    /// Keeps `evidence` this node found, and if it is new, gossips it and slashes its offender.
+    fn keep_evidence(&mut self, evidence: Evidence) -> Result<(), EngineError> {
+        if self.store.save_evidence(&evidence)? {
+            self.evidence += 1;
+            self.slash(&evidence)?;
+            let bytes = ConsensusMessage::Evidence(evidence).encode();
+            self.effects.push(Effect::PublishConsensus(bytes));
+        }
+        Ok(())
+    }
+
+    /// `block`, refused for its causal stamp, made into evidence against its proposer: the
+    /// leader's `PrePrepare` for it, its header, and the tip's header, its parent (G7 · S4;
+    /// ADR-0027 §3). Nothing is made if no envelope for it was seen (an own block, or a block
+    /// only fetched), or if its `PrePrepare` is not its builder's (a re-proposal, which convicts
+    /// the block's builder, whose own `PrePrepare` this node may not hold).
+    fn convict_regression(&mut self, block: &Block) -> Result<(), EngineError> {
+        let Some((pre_prepare, header)) = self.proposals.get(&block.id()).cloned() else {
+            return Ok(());
+        };
+        match CausalRegression::new(pre_prepare, header, self.tip.clone()) {
+            Ok(regression) => self.keep_evidence(Evidence::CausalRegression(Box::new(regression))),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Submits the slash `evidence` calls for, if its offender's bond is still live: built,
+    /// admitted to the mempool and published (see the module documentation). A refusal by the
+    /// mempool is not an error: the same slash may already be pooled from another node, or
+    /// another slash of the same bond. The liveness check is a saving, not a guard: a slash of a
+    /// burned bond is refused by the mempool anyway (`InputNotLive`), after building it and
+    /// verifying its evidence.
+    fn slash(&mut self, evidence: &Evidence) -> Result<(), EngineError> {
+        let Some(bond) = self.bonds.get(&evidence.offender()) else {
+            return Ok(());
+        };
+        if self.ledger.store().resource(&bond.commitment())?.is_none() {
+            return Ok(());
+        }
+        let tx = builder::slash(self.ledger.params().network, bond, evidence.clone())
+            .map_err(|e| EngineError::Inconsistent(format!("a slash could not be built: {e}")))?;
+        let bytes = tx.encode();
+        if self.mempool.admit(&self.ledger, &bytes).is_ok() {
+            self.slashes += 1;
+            self.effects.push(Effect::PublishTransaction(bytes));
+        }
+        Ok(())
+    }
+
     /// The module documentation's rules for a valid block: `Ok(Ok(()))` if `block` is valid,
     /// `Ok(Err(reason))` if not, and an error only for this node's own failures. Adopts the
     /// block's parent certificate as the tip's if that is still missing.
@@ -1462,7 +1550,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.meter.checked(block.id(), &validation);
         match checked {
             Ok(_) => {}
-            Err(BlockError::Invalid(why)) => return Ok(Err(format!("the ledger: {why}"))),
+            Err(BlockError::Invalid(why)) => {
+                if matches!(why, InvalidBlock::CausalRegression(_)) {
+                    self.convict_regression(block)?;
+                }
+                return Ok(Err(format!("the ledger: {why}")));
+            }
             Err(BlockError::Store(e)) => return Err(e.into()),
         }
         if self.tip_commit.is_none() {

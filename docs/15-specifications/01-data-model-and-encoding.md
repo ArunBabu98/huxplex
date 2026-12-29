@@ -12,7 +12,8 @@
 > `TxWeight` accounting (§3.4) built at G3 (`crates/hux-state`, green in CI, run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)); 🟢 `wasm_gas` as program
 > gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)); 🟢 the G6 types
 > (§3.6: registrations, the chain spec, gossip, evidence, the block protocol) built at G6, each
-> pinned by a golden vector (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)); `ValidatorId` derived (§3).
+> pinned by a golden vector (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)); `ValidatorId` derived (§3);
+> 🟢 `LogicProof` kind 4, `Evidence`, at G7 · S4 (`transaction_slash_v1.hex`, §3.2).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -82,10 +83,12 @@ Nullifier          = BLAKE3-derive_key("huxplex:nullifier:v1",  Codec(Resource) 
 Its position and width are fixed here (D4), so a shielded suite can replace it with a secret key
 without changing the layout.
 
-`logic_ref` names what controls the resource. In v1 it is one of three things
+`logic_ref` names what controls the resource. In v1 it is one of four things
 ([03 §3](03-hrm-state-transition.md)): `SIGNATURE_LOGIC_V1`, the owner's key in `data`;
 `CODE_LOGIC_V1`, for a **code resource**, whose `data` is a deployed HuxVM program and which is
-never consumable; or a **program id**, the `ResourceCommitment` of a live code resource
+never consumable; `STAKE_LOGIC_V1 = H("huxplex:builtin-logic:v1", "stake")`, for a validator's
+**bond**, HUX whose `data` is `Codec(ValidatorId)`, created only at genesis and consumed only by
+evidence (G7 · S4, [03 §3.3](03-hrm-state-transition.md)); or a **program id**, the `ResourceCommitment` of a live code resource
 ([08 §9](08-huxvm.md), ADR-0025 §4). A program id is therefore content-addressed like every
 commitment.
 
@@ -97,6 +100,7 @@ TxBody      = suite: (role = Transaction, version)
 LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
               kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
               kind 3 reserved for proof-verified logic, refused (ADR-0025 §5)
+              kind 4 = Evidence (witness 0, program = Codec(Evidence)) (G7 · S4, ADR-0027 §3)
 Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
             ‖ outputs: len ‖ Resource…                                   // G3, ADR-0024 §1
 TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses and outputs excluded
@@ -114,6 +118,17 @@ decoder MUST refuse a transaction unless `|outputs| = |created|` and
 commitment has one opening. Unlike witnesses, outputs are **not** prunable. Added 2026-12-15,
 before anything was deployed: `transaction_v1` and `block_v1` were re-pinned by splicing the
 section into the committed bytes; the pinned `TxId`, commitment and `BlockId` are unchanged.
+
+**Evidence as a proof** (G7 · S4, [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)
+§3). A slash carries its evidence as `LogicProof` kind 4 on the frozen proof layout: `witness` is
+0 and `program` is the evidence's canonical encoding ([04 §3.2](04-consensus-spec.md)). A decoder
+MUST refuse kind 4 with a non-zero witness, or with a `program` that does not decode, canonically
+and entirely, as `Evidence`, so a slash has one encoding. The evidence lies inside the body, and
+so inside `TxId`, signatures and all: deliberately, since the evidence *is* what the transaction
+asserts, and its one encoding means it adds no malleability (D3's rule is that no *witness* is in
+the body; evidence signatures are not the transaction's witnesses). Pinned by
+`transaction_slash_v1.hex` and its `.txid`, a slash of a bond carrying `evidence_v1.hex`'s
+double-sign; the frozen `transaction_v1` is unchanged.
 
 ### 3.3 Block
 ```

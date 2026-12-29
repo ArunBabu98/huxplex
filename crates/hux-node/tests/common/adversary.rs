@@ -58,7 +58,7 @@ use hux_types::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use super::{Chain, NET, live::Wire, memory_ledger};
+use super::{Chain, NET, live::Wire};
 
 /// A sync request in flight: the committed blocks it was answered with, empty if none.
 type Syncing = Pin<Box<dyn Future<Output = Vec<CommittedBlock>> + Send>>;
@@ -184,8 +184,8 @@ impl Adversary {
         let id = chain.keys[me].id;
         let ports = [faces[0].listen_addr().port(), faces[1].listen_addr().port()];
         let handles = [faces[0].clone(), faces[1].clone()];
-        let mut ledger = memory_ledger();
-        ledger.init_genesis(&chain.genesis).unwrap();
+        // Under the set, as the honest engines' ledgers are: a bonded genesis needs it (G7 · S4).
+        let ledger = chain.genesis_ledger();
         let state = State {
             chain,
             me,

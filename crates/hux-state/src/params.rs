@@ -105,6 +105,11 @@ pub struct LedgerParams {
     /// A governed parameter, fixed at genesis until G7 · S5 moves it into state (plan D6). At 0
     /// the fee is 0, and check 9 is G3's for every label but HUX.
     pub gas_price: u64,
+    /// The least HUX a validator's bond may hold (G7 · S4; ADR-0027 §3; plan D3), checked at
+    /// genesis. A governed parameter, fixed at genesis until G7 · S5 moves it into state. At 0
+    /// a validator need hold no bond, which keeps every chain made before G7 valid; such a
+    /// validator cannot be slashed.
+    pub min_bond: u128,
     pub tx_limits: WeightLimits,
     pub block_limits: WeightLimits,
 }
@@ -138,13 +143,15 @@ impl LedgerParams {
     /// a transaction that uses any bytes at all is held a little below its gas limit by the
     /// scalar.
     ///
-    /// **`gas_price` is 0** (G7 · S3): no fee, so every chain and replay pin made before G7 means
-    /// what it did. A chain that charges fees sets its own price at genesis (G7 · S8's devnet).
+    /// **`gas_price` and `min_bond` are 0** (G7 · S3, S4): no fee and no bond required, so every
+    /// chain and replay pin made before G7 means what it did. A chain with an economy sets its
+    /// own at genesis (G7 · S8's devnet).
     pub const fn devnet(network: Network) -> LedgerParams {
         LedgerParams {
             network,
             coefficients: WeightCoefficients::GENESIS,
             gas_price: 0,
+            min_bond: 0,
             tx_limits: WeightLimits {
                 bytes: MAX_TRANSACTION_LEN as u64,
                 inputs: 256,

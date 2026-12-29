@@ -28,12 +28,14 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::Offence};
-use hux_node::{Caps, ConsensusStore, Effect, Engine, EngineConfig, Now, Timeouts};
+use hux_node::{
+    Caps, ConsensusStore, Effect, Engine, EngineConfig, Now, Timeouts, authority::SetAuthority,
+};
 use hux_signer::{LocalSigner, SignerError, keygen};
 use hux_state::{
     builder,
     ledger::{GenesisConfig, Ledger},
-    logic::owned_resource,
+    logic::{bond, bond_validator, owned_resource},
     params::LedgerParams,
     store::{StateStore, memory::MemoryStore},
 };
@@ -59,6 +61,9 @@ const HUX: Hash32 = [0xA1; 32];
 /// Coin owners, each given `COINS` genesis coins of 10.
 pub const OWNERS: u8 = 8;
 pub const COINS: u64 = 8;
+/// Each validator's bond on a [`Chain::bonded`] chain (G7 · S4). The devnet's `gas_price` and
+/// `min_bond` are 0, so any bond is enough; this one is distinct from every coin's quantity.
+pub const BOND: u128 = 1_000_000;
 
 /// Timeouts short enough for tests, in the devnet's proportions.
 pub const FAST: Timeouts = Timeouts {
@@ -239,6 +244,39 @@ impl Chain {
             epoch_heights,
             epochs,
         }
+    }
+
+    /// As [`Chain::new`], with each validator bonded at genesis with [`BOND`] HUX under the
+    /// stake logic (G7 · S4, ADR-0027 §3): a chain whose evidence burns stake. Every chain made
+    /// before G7, and every pinned one, stays unbonded.
+    pub fn bonded(n: u8, name: &str) -> Chain {
+        let mut chain = Self::new(n, name);
+        let bonds: Vec<Resource> = chain
+            .keys
+            .iter()
+            .map(|k| bond(tx_suite(), k.id, BOND, 0))
+            .collect();
+        chain.genesis.allocations.extend(bonds);
+        chain
+    }
+
+    /// Validator `i`'s bond, if the chain is bonded.
+    pub fn bond(&self, i: usize) -> Option<&Resource> {
+        let id = self.keys[i].id;
+        self.genesis
+            .allocations
+            .iter()
+            .find(|r| bond_validator(r) == Some(id))
+    }
+
+    /// An in-memory ledger at this chain's genesis, under its validator set as an engine's is:
+    /// for a test that builds or judges blocks itself. A bonded genesis needs the set, since
+    /// only a validator's bond is valid in one (G7 · S4).
+    pub fn genesis_ledger(&self) -> Ledger<MemoryStore> {
+        let mut ledger = memory_ledger();
+        ledger.set_authority(Arc::new(SetAuthority::new(self.set.clone())));
+        ledger.init_genesis(&self.genesis).unwrap();
+        ledger
     }
 
     pub fn n(&self) -> usize {
@@ -607,6 +645,17 @@ impl<S: StateStore> Harness<S> {
         self.run_until(2_000_000, |h| {
             h.engines.iter().flatten().all(|e| e.tip().height >= height)
         });
+    }
+
+    /// Delivers consensus `bytes` to validator `i` now, as sent by validator `from`, ahead of
+    /// anything in flight: a test's own message (a forged vote, an adversary's proposal).
+    pub fn inject(&mut self, i: usize, from: usize, bytes: &[u8]) {
+        let now = self.now();
+        let peer = self.chain.keys[from].peer;
+        self.engine_mut(i)
+            .on_consensus(now, peer, peer, bytes)
+            .unwrap();
+        self.drain(i);
     }
 
     /// Submits `tx` to validator `i`.
