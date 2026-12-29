@@ -343,11 +343,13 @@ impl ConsensusStore {
         Ok(kept)
     }
 
-    /// Keeps `evidence` under its offender's slot. Returns whether it is new: one piece per
-    /// slot is kept, as the core reports one per slot.
+    /// Keeps `evidence` under its offender's slot ([`Evidence::slot`]). Returns whether it is
+    /// new: one piece per slot is kept, as the core reports one per slot. A double-sign's slot is
+    /// keyed by its phase code and a causal regression's by a tag above every phase code, so the
+    /// rows kept before G7 keep their keys.
     pub fn save_evidence(&mut self, evidence: &Evidence) -> Result<bool, ConsensusStoreError> {
-        let Evidence::DoubleSign(d) = evidence;
-        let key = (d.height(), d.round(), u8::from(d.phase()), d.voter().0);
+        let slot = evidence.slot();
+        let key = (slot.height, slot.round, slot.tag, slot.offender.0);
         let txn = self.begin_write()?;
         let new = {
             let mut table = txn.open_table(EVIDENCE).map_err(backend)?;

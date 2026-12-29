@@ -36,7 +36,7 @@ decoder has no target.
 | `decode_snapshot` | `hux_state::snapshot::Snapshot` (G3 · S8) | `crates/hux-state/tests/vectors/snapshot_v1.hex` |
 | `decode_validator_registration` | `hux_types::consensus::ValidatorRegistration` (G6 · S1) | `…/consensus/registration_v1.hex` |
 | `decode_chain_spec` | `hux_types::consensus::ChainSpec` (G6 · S1) | `…/consensus/chain_spec_v1.hex` |
-| `decode_evidence` | `hux_types::consensus::Evidence` (G6 · S1) | `…/consensus/evidence_v1.hex` |
+| `decode_evidence` | `hux_types::consensus::Evidence` (G6 · S1; kind 2, G7 · S2) | `…/consensus/evidence_v1.hex`, `evidence_causal_regression_v1.hex` |
 | `decode_consensus_message` | `hux_types::consensus::ConsensusMessage` (G6 · S5) | `…/consensus/consensus_proposal_v1.hex` |
 | `decode_block_request` | `hux_types::consensus::BlockRequest` (G6 · S5) | `…/consensus/block_request_committed_v1.hex` |
 | `decode_block_response` | `hux_types::consensus::BlockResponse` (G6 · S5) | `…/consensus/block_response_committed_v1.hex` |

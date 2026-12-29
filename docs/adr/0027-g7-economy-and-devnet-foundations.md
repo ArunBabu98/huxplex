@@ -7,7 +7,9 @@
   - the devnet is processes on one machine (§7);
   - the causal stamp is tightened in v1 (§5).
 
-  The mechanisms below were accepted as written.
+  The mechanisms below were accepted as written. Amended once, 2026-12-29, without moving a
+  decision: the causal-regression evidence carries no certificate
+  ([below](#amendment--2026-12-29-the-causal-regression-evidence-carries-no-certificate)).
   Amends [ADR-0024](0024-g3-ledger-foundations.md) §4 (supply changes by burn, §2) and
   [ADR-0026](0026-g6-consensus-foundations.md) (a registration gains a `Transaction` key, §6;
   slashing moves stake, §3). Answers the [v1 scope](../15-specifications/06-v1-scope.md) open
@@ -90,9 +92,11 @@ G7-T1…T5 do not reach it. The [G7 plan](../18-implementation-plan/09-g7-devnet
   nothing for the offender. Its proof is a new `LogicProof` kind, **4, `Evidence`**, carrying
   canonical evidence:
   - **`DoubleSign`**, G6's evidence: two signed votes for one slot.
-  - **`CausalRegression`**, new: the offender's signed `PrePrepare`, the proposed header, the
-    parent header and the parent's `Commit` QC. Under §5's rule, a stamp can be checked from the
-    two headers alone, so a causal regression becomes provable by anyone with the validator set.
+  - **`CausalRegression`**, new: the offender's signed `PrePrepare`, the proposed header and the
+    parent header. Under §5's rule, a stamp can be checked from the two headers alone, so a
+    causal regression becomes provable by anyone with the validator set. (The parent's `Commit`
+    QC, first listed here, was dropped by the
+    [amendment](#amendment--2026-12-29-the-causal-regression-evidence-carries-no-certificate).)
 - **Anyone may submit a slash, and none needs a witness.** A bond burns once: its nullifier makes
   a second slash for the same bond invalid. Evidence about any height is accepted, because it is
   checked against the registrations in the chain spec, whose keys are public.
@@ -190,6 +194,34 @@ Multi-shard frontiers remain HRM §9's.
 - **A fee field in `TxBody`:** a layout change for what an imbalance already expresses.
 - **Moving the frontier out of v1**: the owner chose to tighten the stamp instead.
 - **Containers or several machines** for the devnet: the owner chose processes on one machine.
+
+## Amendment — 2026-12-29: the causal-regression evidence carries no certificate
+
+G7 · S2 built §3's `CausalRegression` and found that its fourth part, the parent's `Commit` QC,
+protects nothing. It is dropped. No decision moves: a causal regression is still provable from
+the two headers by anyone with the validator set.
+
+**The parent is already bound.** The offender's `PrePrepare` signs the proposed header's
+`BlockId`, a BLAKE3 hash over the whole header, and that header names its parent by `BlockId`.
+The evidence is refused unless `parent.id()` equals `header.parent`. So the parent header in a
+valid piece of evidence is the only one the offender's signature can be about. Framing an honest
+proposer with a different parent, say one whose counter is higher so that the honest stamp looks
+like a skip, needs a second preimage of BLAKE3, which the QC would not make any harder.
+
+**Whether the parent was committed does not matter.** An honest proposer builds only on its
+committed tip, whose header it holds, and stamps from that header (§5). A signed proposal whose
+stamp does not follow the parent it names is misbehaviour whatever that parent is, so a
+certificate for the parent adds nothing to the conviction.
+
+**It would dominate the evidence.** A `Commit` QC holds up to one signature per validator: about
+630 KB at the 256-validator cap. The rest of the evidence is bounded at 144 KiB (a vote and two
+headers at their codec limits), and the golden vector's is under 3 KB. A slash transaction (§3)
+would carry the certificate in its witness to no effect.
+
+The layout is therefore `kind 2 = pre_prepare: Vote ‖ header: BlockHeader ‖ parent: BlockHeader`,
+pinned by `evidence_causal_regression_v1.hex`. The kind-1 double-sign encodes byte-for-byte as at
+G6, and its golden is unchanged. The [plan](../18-implementation-plan/09-g7-devnet.md)'s D4 and
+S2 are amended to match.
 
 ## Links
 

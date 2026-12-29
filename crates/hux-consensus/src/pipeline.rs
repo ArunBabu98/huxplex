@@ -129,8 +129,11 @@ enum Seen {
     Evidence {
         height: u64,
         round: u32,
-        phase: u8,
+        /// The slot's tag ([`hux_types::consensus::EvidenceSlot::tag`]): a double-sign's phase,
+        /// or the causal-regression tag.
+        tag: u8,
         offender: ValidatorId,
+        /// A double-sign's two blocks; a causal regression's block and its parent.
         blocks: (BlockId, BlockId),
     },
 }
@@ -145,14 +148,23 @@ impl Seen {
     }
 
     fn evidence(evidence: &Evidence) -> Self {
-        let Evidence::DoubleSign(double) = evidence;
-        let (a, b) = double.votes();
+        let slot = evidence.slot();
+        let blocks = match evidence {
+            Evidence::DoubleSign(double) => {
+                let (a, b) = double.votes();
+                (a.block_id, b.block_id)
+            }
+            Evidence::CausalRegression(regression) => (
+                regression.pre_prepare().block_id,
+                regression.header().parent,
+            ),
+        };
         Seen::Evidence {
-            height: a.height,
-            round: a.round,
-            phase: u8::from(a.phase),
-            offender: a.voter,
-            blocks: (a.block_id, b.block_id),
+            height: slot.height,
+            round: slot.round,
+            tag: slot.tag,
+            offender: slot.offender,
+            blocks,
         }
     }
 

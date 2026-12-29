@@ -60,7 +60,7 @@ use hux_state::{
 };
 use hux_types::{
     codec::Codec,
-    consensus::{Block, BlockId, ConsensusMessage, Evidence, Vote},
+    consensus::{Block, BlockId, ConsensusMessage, Vote},
 };
 
 /// How many heights' records a [`Meter`] keeps: the oldest is dropped past this.
@@ -158,10 +158,9 @@ pub fn envelope_bytes(envelope: &GossipMessage) -> (Option<u64>, Bytes) {
             Some(pre_prepare.height)
         }
         Ok(ConsensusMessage::Evidence(evidence)) => {
-            let Evidence::DoubleSign(double) = &evidence;
-            let (a, b) = double.votes();
-            bytes.sign(&a.sig.bytes);
-            bytes.sign(&b.sig.bytes);
+            for sig in evidence.signatures() {
+                bytes.sign(&sig.bytes);
+            }
             Some(evidence.height())
         }
         Err(_) => None,

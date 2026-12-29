@@ -22,6 +22,7 @@
 //! | a fresh block built by another | `WrongProposer` | the same |
 //! | a bad proof-of-lock | `Proposal(…)` | the same |
 //! | forged or future evidence | `Evidence(…)`, `OutsideWindow`, `NotMember` | `evidence_is_checked_by_its_signatures` |
+//! | causal-regression evidence: passes once, on its proposer's signature (G7 · S2) | `Duplicate`, `Evidence(PrePrepare(…))` | `a_causal_regression_passes_once_on_its_proposers_signature` |
 //!
 //! `WrongSuite` cannot be reached with today's registry: v1 has one `QuorumCert` suite, and a vote
 //! under any other does not decode.
@@ -30,7 +31,8 @@ mod common;
 
 use common::*;
 use hux_consensus::{
-    Checked, Core, Input, Memory, Output, Pipeline, ProposalRefusal, QcRefusal, Refusal,
+    Checked, Core, EvidenceRefusal, Input, Memory, Output, Pipeline, ProposalRefusal, QcRefusal,
+    Refusal,
 };
 use hux_crypto::{
     context::Network,
@@ -41,8 +43,8 @@ use hux_crypto::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        BlockHeader, BlockId, CausalStamp, ConsensusMessage, DoubleSign, Evidence,
-        ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
+        BlockHeader, BlockId, CausalRegression, CausalStamp, ConsensusMessage, DoubleSign,
+        Evidence, ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -559,4 +561,35 @@ fn evidence_is_checked_by_its_signatures() {
         refused(&mut p, H, against_stranger.encode()),
         Refusal::NotMember(ValidatorId([0xEE; 32]))
     );
+}
+
+#[test]
+fn a_causal_regression_passes_once_on_its_proposers_signature() {
+    let mut p = pipeline();
+    // The parent's stamp is empty (counter 0), and so is its child's: the counter did not advance.
+    let parent = header(H - 1, 0);
+    let proposer = leader(H, 0);
+    let child = BlockHeader {
+        parent: parent.id(),
+        ..header(H, proposer)
+    };
+    let regression = |pre_prepare: Vote| {
+        ConsensusMessage::Evidence(Evidence::CausalRegression(Box::new(
+            CausalRegression::new(pre_prepare, child.clone(), parent.clone()).unwrap(),
+        )))
+        .encode()
+    };
+    let honest = signed(proposer, H, 0, VotePhase::PrePrepare, child.id());
+    assert!(matches!(
+        p.check(H, &regression(honest.clone())),
+        Ok(Checked::Evidence(_))
+    ));
+    assert_eq!(refused(&mut p, H, regression(honest)), Refusal::Duplicate);
+    // Another validator's signature under the proposer's name convicts no one.
+    let mut forged = signed(proposer, H, 1, VotePhase::PrePrepare, child.id());
+    forged.sig = signed((proposer + 1) % 4, H, 1, VotePhase::PrePrepare, child.id()).sig;
+    assert!(matches!(
+        refused(&mut p, H, regression(forged)),
+        Refusal::Evidence(EvidenceRefusal::PrePrepare(_))
+    ));
 }

@@ -13,7 +13,7 @@
 //! | 1 | the header's suite resolves | [`InvalidBlock::UnsupportedSuite`] |
 //! | 2 | `height` = tip + 1, `parent` = tip's `BlockId`, `shard_id` = 0 (single shard, ADR-0006) | `WrongHeight`, `WrongParent`, `WrongShard` |
 //! | 3 | a QC is present, and certifies the parent: its `block_id` and `height` are the tip's | `MissingQc`, `QcNotForParent` |
-//! | 4 | the causal stamp does not regress below the parent's: every shard counter and the HLC | `CausalRegression` |
+//! | 4 | the causal stamp follows the parent's: exactly one `vclock` entry, shard 0's counter plus one, and an HLC not below the parent's (G7 · S2, D5; [`CausalStamp::check_successor`]) | `CausalRegression(StampFault)` |
 //! | 5 | `tx_root` is the body's (D5) | `TxRootMismatch` |
 //! | 6 | the body's summed weight is within the block limits | `OverLimit` |
 //! | 7 | every transaction is valid, applied in order (HRM §2) | `Transaction { index, error }` |
@@ -26,16 +26,23 @@
 //! [`Ledger::check_block_sequential`] is kept as the oracle G4-T4 compares it with. The number of
 //! threads is a node setting ([`Ledger::set_max_workers`]), never consensus.
 //!
-//! Not checked here: the QC's signatures, its phase and quorum, the proposer's eligibility, and
-//! whether an HLC is ahead of the frontier it claims. Those need a validator set and a view of
-//! the network, which is G6's. The ledger is the pure function `(state, block) → state'` that G6
+//! Not checked here: the QC's signatures, its phase and quorum, and the proposer's eligibility.
+//! Those need a validator set, which is G6's. Nor is the HLC bounded against a local clock: time
+//! is advisory (G6 plan D8). The ledger is the pure function `(state, block) → state'` that G6
 //! calls.
+//!
+//! Check 4 is v1's causal frontier (HRM spec §8, for one shard): a block can have observed only
+//! its parent, so its stamp is its parent's, advanced by one. Before G7 the ledger checked only
+//! that a stamp did not regress, which let a proposer claim counters nobody had observed, or
+//! other shards' entries (open item 6). The rule is written once, in `hux-types`, and shared with
+//! causal-regression evidence, so the ledger and a slash can never disagree on what regresses.
 //!
 //! # Genesis
 //!
 //! Genesis has no transactions: supply is **allocated** (ADR-0024 §4), each allocation obeying
 //! D8 like a transaction output. The genesis block has height 0, an all-zero `parent`, an empty
-//! body (so `tx_root` = 0³²), no QC, and the `state_root` of the allocated state. Its `BlockId`
+//! body (so `tx_root` = 0³²), no QC, and the `state_root` of the allocated state. Its causal
+//! stamp may hold only shard 0's entry, or none (check 4's rule starts from it). Its `BlockId`
 //! names the chain. A node reaches the same genesis from the same [`GenesisConfig`].
 //!
 //! A consensus chain also commits its **chain spec** at genesis (G6 · S1, ADR-0026 first
@@ -46,8 +53,8 @@
 
 use hux_crypto::suite::{AlgoSuite, SigRole};
 use hux_types::consensus::{
-    Block, BlockHeader, BlockId, CausalStamp, Hash32, QuorumCertificate, Resource, ShardId,
-    Transaction, ValidatorId,
+    Block, BlockHeader, BlockId, CausalStamp, Hash32, QuorumCertificate, Resource, STAMP_SHARD,
+    ShardId, StampFault, Transaction, ValidatorId,
 };
 
 use crate::{
@@ -64,6 +71,9 @@ use crate::{
 /// The only shard v1 runs (ADR-0006; HRM spec §7).
 pub const SHARD: ShardId = 0;
 
+// The shard a header runs on and the shard its stamp counts are one and the same in v1.
+const _: () = assert!(SHARD == STAMP_SHARD);
+
 /// Why a block is invalid.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidBlock {
@@ -79,8 +89,10 @@ pub enum InvalidBlock {
     MissingQc,
     #[error("the QC does not certify the parent")]
     QcNotForParent,
-    #[error("the causal stamp regresses below the parent's")]
-    CausalRegression,
+    /// The causal stamp does not follow the parent's (check 4), or a genesis stamp names a
+    /// shard other than 0.
+    #[error("the causal stamp does not follow the parent's: {0}")]
+    CausalRegression(StampFault),
     #[error("tx_root is not the body's")]
     TxRootMismatch,
     #[error("the body is over the block's {0:?} limit")]
@@ -216,6 +228,15 @@ impl<S: StateStore> Ledger<S> {
             .suite
             .signature_scheme()
             .map_err(|_| InvalidBlock::UnsupportedSuite)?;
+        // Every later stamp is checked against this one (check 4), which counts only shard 0.
+        if let Some(&shard) = config
+            .causal_stamp
+            .vclock
+            .keys()
+            .find(|&&s| s != STAMP_SHARD)
+        {
+            return Err(InvalidBlock::CausalRegression(StampFault::ForeignShard(shard)).into());
+        }
         let mut pending = PendingState::open(&self.store)?;
         pending
             .allocate(&self.params, &config.allocations)
@@ -447,9 +468,8 @@ fn check_header(
     if qc.block_id != parent || qc.height != tip.height {
         return Err(InvalidBlock::QcNotForParent);
     }
-    if regresses(&tip.causal_stamp, &header.causal_stamp) {
-        return Err(InvalidBlock::CausalRegression);
-    }
+    CausalStamp::check_successor(&tip.causal_stamp, &header.causal_stamp)
+        .map_err(InvalidBlock::CausalRegression)?;
     if header.tx_root != block.compute_tx_root() {
         return Err(InvalidBlock::TxRootMismatch);
     }
@@ -477,17 +497,6 @@ fn over_block_limit(error: InvalidTx) -> InvalidBlock {
         InvalidTx::OverLimit(dimension) => InvalidBlock::OverLimit(dimension),
         other => unreachable!("the weight code returns only OverLimit, got {other}"),
     }
-}
-
-/// Whether `next` falls below `parent` anywhere: a shard counter that decreased or disappeared,
-/// or an HLC that went backwards (HRM spec §4). Equal is not a regression: an empty block need
-/// not observe anything new.
-fn regresses(parent: &CausalStamp, next: &CausalStamp) -> bool {
-    next.hlc < parent.hlc
-        || parent
-            .vclock
-            .iter()
-            .any(|(shard, counter)| next.vclock.get(shard).is_none_or(|c| c < counter))
 }
 
 /// An STF error at body position `index`, as a block error.

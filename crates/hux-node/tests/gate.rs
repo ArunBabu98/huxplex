@@ -145,9 +145,9 @@ async fn g6_t1_a_two_faced_validator_cannot_split_the_chain() {
     // Every honest node keeps evidence against the adversary, and against no one else: of its
     // double votes, not only of its two proposals.
     let double_vote = |evidence: &[Evidence]| {
+        // A `match` since G7 · S2 added causal regression, which is not a double vote.
         evidence.iter().any(|e| {
-            let Evidence::DoubleSign(double) = e;
-            double.phase() != VotePhase::PrePrepare
+            matches!(e, Evidence::DoubleSign(double) if double.phase() != VotePhase::PrePrepare)
         })
     };
     for node in &nodes {

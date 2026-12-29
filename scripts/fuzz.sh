@@ -51,7 +51,7 @@ TARGETS=(
   "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
   "decode_validator_registration|ValidatorRegistration|$CONSENSUS/registration_v1.hex"
   "decode_chain_spec|ChainSpec|$CONSENSUS/chain_spec_v1.hex"
-  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex"
+  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex $CONSENSUS/evidence_causal_regression_v1.hex"
   "decode_consensus_message|ConsensusMessage|$CONSENSUS/consensus_proposal_v1.hex"
   "decode_block_request|BlockRequest|$CONSENSUS/block_request_committed_v1.hex"
   "decode_block_response|BlockResponse|$CONSENSUS/block_response_committed_v1.hex"

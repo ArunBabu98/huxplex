@@ -11,7 +11,8 @@
 > 2026-12-29): check 9 lets HUX fall by a burn of at least each transaction's fee; bonds, slashes
 > and parameters are built-in logics with `LogicProof` kinds 4 and 5; §8's stamp is exactly one
 > `vclock` entry, shard 0, the parent's plus one. Where this text and ADR-0027 differ, ADR-0027
-> governs until G7 rewrites the sections as built.
+> governs until G7 rewrites the sections as built. Rewritten so far: §4 check 4 and §8, the stamp
+> (G7 · S2, 2026-12-29).
 >
 > **Status (2026-12-18).** 🟢 **Built for a single shard** at G3 (signature logic) and G4
 > (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
@@ -20,11 +21,11 @@
 > (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305), PR
 > [#31](https://github.com/ArunBabu98/huxplex/pull/31)). That covers §1 state, §2 the transition
 > function, §3.1 signature logic, §3.2 program logic, §4 blocks and their parallel validation,
-> §5 genesis, §6 determinism, §7 pruning and snapshots, and the non-regression half of §8.
-> 🟡 **Specified, unbuilt:** the frontier half of §8 and its slashing, assigned to G6, which
-> closed on 2026-12-29 without it (open:
-> [01 — open items](../20-completion/01-outstanding-work.md#open-items) 6), and more than one
-> shard (§9). G4 closed on 2026-12-18, and the gas schedule V1 ([HuxVM spec
+> §5 genesis, §6 determinism, §7 pruning and snapshots, and §8 for one shard: non-regression
+> at G3, the frontier at G7 · S2 (closing
+> [open item 6](../20-completion/01-outstanding-work.md#open-items)).
+> 🟡 **Specified, unbuilt:** the slash that burns a regressing proposer's bond (G7 · S4), and
+> more than one shard (§9). G4 closed on 2026-12-18, and the gas schedule V1 ([HuxVM spec
 > §6.3](08-huxvm.md)) is frozen.
 >
 > The v1 choices come from two places. [ADR-0024](../adr/0024-g3-ledger-foundations.md) (D1–D4,
@@ -315,7 +316,7 @@ transaction. An invalid block changes nothing.
 | 1 | the header's suite resolves | `UnsupportedSuite` |
 | 2 | `height = T.height + 1`; `parent = BlockId(T)`; `shard_id = 0` | `WrongHeight`, `WrongParent`, `WrongShard` |
 | 3 | a QC is present, and certifies the parent: its `block_id` is `BlockId(T)` and its `height` is `T.height` | `MissingQc`, `QcNotForParent` |
-| 4 | the causal stamp does not regress below `T`'s (§8) | `CausalRegression` |
+| 4 | the causal stamp follows `T`'s: exactly one `vclock` entry, shard 0's counter plus one, and an HLC not below `T`'s (§8; G7 · S2) | `CausalRegression(StampFault)` |
 | 5 | `tx_root` is the body's (below) | `TxRootMismatch` |
 | 6 | the body's summed **computed** weight is within every block limit (§2.3) | `OverLimit(dimension)` |
 | 7 | every transaction is valid against the state left by those before it, and is applied in order (§2), validated in parallel (§4.1) | `Transaction { index, error }` |
@@ -379,8 +380,9 @@ definition.
 ### 4.2 What the ledger does not check (D11)
 
 The QC's signatures, phase and quorum; the proposer's
-eligibility; whether a stamp is ahead of the frontier it claims. Each needs a validator set or a
-view of the network, which consensus has ([04](04-consensus-spec.md), G6). The ledger is the pure
+eligibility. Each needs a validator set, which consensus has. (Whether a stamp is ahead of the
+frontier it claims was listed here until G7 · S2: with one shard, the frontier is the parent's
+counter, which the ledger holds, so check 4 now decides it.) ([04](04-consensus-spec.md), G6). The ledger is the pure
 function `(state, block) → state'` that consensus calls.
 
 ## 5. Genesis 🟢
@@ -465,15 +467,23 @@ Each block carries a `CausalStamp` (vector clock + HLC). In v1 the stamp is a **
 property: the frozen `TxBody` has no stamp (D10, D11), so transactions carry none and
 `causal_complexity` is 0.
 
-- 🟢 **Non-regression.** A node MUST reject a block whose stamp regresses below its parent's:
-  its `hlc` is below the parent's, or a shard counter in the parent's `vclock` is missing from it
-  or lower in it (§4 check 4).
-- 🟡 **The frontier (assigned to G6, not built there; open).** A node MUST reject a stamp that claims to have observed an event it
-  cannot have, a vector-clock entry beyond the known frontier. That needs a view of the network,
-  which is consensus's.
+- 🟢 **Non-regression** (G3). A node MUST reject a block whose `hlc` is below its parent's
+  (`StampFault::HlcRegression`).
+- 🟢 **The frontier, for one shard** (G7 · S2; ADR-0027 §5). A node MUST reject a stamp that
+  claims to have observed an event it cannot have. With one shard, the only event a proposer can
+  have observed is its parent, so a block's `vclock` MUST hold exactly one entry, shard 0's,
+  equal to the parent's counter plus one (a parent without one counts as 0). Another shard's
+  entry is `ForeignShard`; a counter that is missing, skips or repeats is `NotNext`; a parent
+  counter at `u64::MAX`, which has no successor, is `Exhausted`. A genesis stamp holding another
+  shard's entry is refused too. The rule is one function, `CausalStamp::check_successor` in
+  `hux-types`, which this check, the evidence and the proposer share, so a stamp the ledger
+  refuses is exactly one the evidence convicts. Every honest chain already stamped this way:
+  no replay pin moved.
 
-Causal regression by a validator is a **slashing condition** ([04-consensus-spec](04-consensus-spec.md),
-G6). The novelty/"sentience" metric is **NOT** part of the STF: per
+Causal regression by a validator is a **slashing condition**: from G7 a signed proposal whose
+stamp does not follow its parent's is `Evidence::CausalRegression`, provable from the two
+headers ([04-consensus-spec](04-consensus-spec.md) §10), and slashed by G7 · S4. Multi-shard
+frontiers remain §9's. The novelty/"sentience" metric is **NOT** part of the STF: per
 [ADR-0007](../adr/0007-sentience-framing.md) it is opt-in and off the consensus-critical path.
 The STF uses causality only for *ordering integrity*, never for scoring.
 

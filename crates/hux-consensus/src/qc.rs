@@ -45,7 +45,8 @@
 //! the verified value. Duplicates and windows are the node's (D10).
 
 use hux_types::consensus::{
-    BlockId, DoubleSign, Evidence, QuorumCertificate, ValidatorId, Vote, VotePhase,
+    BlockId, CausalRegression, DoubleSign, Evidence, QuorumCertificate, ValidatorId, Vote,
+    VotePhase,
 };
 
 use crate::set::{KeyRefusal, ValidatorSet};
@@ -130,9 +131,12 @@ pub enum ProposalRefusal {
 /// Why evidence does not convict.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EvidenceRefusal {
-    /// `vote` is 0 for the lower-`block_id` vote, 1 for the other.
+    /// A double-sign's vote: `vote` is 0 for the lower-`block_id` vote, 1 for the other.
     #[error("vote {vote}: {refusal}")]
     Vote { vote: usize, refusal: VoteRefusal },
+    /// A causal regression's `PrePrepare` is not the offender's signature (G7 · S2).
+    #[error("the PrePrepare: {0}")]
+    PrePrepare(VoteRefusal),
 }
 
 /// A vote that passed [`verify_vote`]. Only verification constructs one: the field is private
@@ -348,16 +352,31 @@ pub fn verify_proposal(
     })
 }
 
-/// Verifies that evidence convicts its offender: both votes' signatures check against the set.
-/// No protocol rule applies; see the module documentation.
+/// Verifies that evidence convicts its offender, with the set alone. Its shape was checked when
+/// it was built or decoded; what is left is every signature:
+///
+/// - a **double-sign**: both votes' signatures, under the voter's key for their height;
+/// - a **causal regression** (G7 · S2): the `PrePrepare`'s signature under the offender's key
+///   for its height. That one signature covers the header and, through the header's `parent`
+///   hash, the parent header, so it is all a node needs (`hux_types::consensus::evidence`).
+///
+/// No protocol rule applies beyond these; see the module documentation.
 pub fn verify_evidence(
     set: &ValidatorSet,
     evidence: Evidence,
 ) -> Result<VerifiedEvidence, EvidenceRefusal> {
     match &evidence {
         Evidence::DoubleSign(double) => check_double_sign(set, double)?,
+        Evidence::CausalRegression(regression) => check_regression(set, regression)?,
     }
     Ok(VerifiedEvidence(evidence))
+}
+
+fn check_regression(
+    set: &ValidatorSet,
+    regression: &CausalRegression,
+) -> Result<(), EvidenceRefusal> {
+    check_signature(set, regression.pre_prepare()).map_err(EvidenceRefusal::PrePrepare)
 }
 
 fn check_double_sign(set: &ValidatorSet, double: &DoubleSign) -> Result<(), EvidenceRefusal> {

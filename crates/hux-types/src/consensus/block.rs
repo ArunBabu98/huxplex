@@ -31,6 +31,23 @@
 //! never stand in for a subtree. `TxId` covers each transaction's outputs through
 //! `body.created`. Witnesses are deliberately outside the root: finality attests to them, and a
 //! header has to stay verifiable after they are pruned.
+//!
+//! # The causal stamp's rule (G7 · S2; plan D5, ADR-0027 §5)
+//!
+//! v1 runs one shard (ADR-0006), so a block can only have observed its parent. Its stamp is
+//! therefore exactly determined by its parent's, up to the clock:
+//!
+//! ```text
+//! next.vclock = { SHARD_0 : parent.vclock[SHARD_0] + 1 }     (a missing parent entry counts as 0)
+//! next.hlc   ≥ parent.hlc                                    (time is advisory: G6 plan D8)
+//! ```
+//!
+//! [`CausalStamp::check_successor`] is that rule, and the one place it is written: the ledger
+//! refuses a block whose stamp breaks it (`InvalidBlock::CausalRegression` in `hux-state`), and
+//! causal-regression evidence must show a header that breaks it
+//! ([`super::Evidence::CausalRegression`]). Because the rule needs only the two headers, anyone
+//! holding them can judge it, without the parent's state. This is HRM spec §8's frontier for
+//! one shard; a multi-shard frontier is §9's.
 
 use std::collections::BTreeMap;
 
@@ -46,12 +63,68 @@ use crate::{
     wire,
 };
 
-/// Vector clock plus hybrid logical clock (HRM spec §4). Causal regression is slashable (G6).
+/// Vector clock plus hybrid logical clock (HRM spec §4). Causal regression is slashable (G7,
+/// ADR-0027 §3): see the module's rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausalStamp {
     /// Sorted by construction; a decoded unsorted or duplicated key is refused as non-canonical.
     pub vclock: BTreeMap<ShardId, u64>,
     pub hlc: u64,
+}
+
+/// The one shard v1 stamps: shard 0 (ADR-0006; HRM spec §7).
+pub const STAMP_SHARD: ShardId = 0;
+
+/// Why a stamp cannot follow its parent's (the module's rule). Each is a distinct refusal, so a
+/// test, the ledger and a piece of evidence can name the one they mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StampFault {
+    /// The HLC fell below the parent's.
+    #[error("the HLC {next} is below the parent's {parent}")]
+    HlcRegression { parent: u64, next: u64 },
+    /// An entry for a shard other than [`STAMP_SHARD`]: an event no v1 block can have observed.
+    #[error("an entry for shard {0}; v1 stamps only shard {STAMP_SHARD}")]
+    ForeignShard(ShardId),
+    /// Shard 0's counter is missing, or is not the parent's plus one: skipped ahead, repeated or
+    /// gone back.
+    #[error("shard {STAMP_SHARD}'s counter is {actual:?}; the parent's plus one is {expected}")]
+    NotNext { expected: u64, actual: Option<u64> },
+    /// The parent's counter is `u64::MAX`, so no stamp can follow it.
+    #[error("the parent's counter is at its maximum; no stamp can follow it")]
+    Exhausted,
+}
+
+impl CausalStamp {
+    /// The stamp a block on `parent` must carry, but for its HLC: shard 0's counter plus one, and
+    /// no other entry. `None` if the counter is exhausted.
+    pub fn successor_vclock(parent: &CausalStamp) -> Option<BTreeMap<ShardId, u64>> {
+        let counter = parent.vclock.get(&STAMP_SHARD).copied().unwrap_or(0);
+        Some(BTreeMap::from([(STAMP_SHARD, counter.checked_add(1)?)]))
+    }
+
+    /// Whether `next` may stamp a block whose parent is stamped `parent` (the module's rule).
+    ///
+    /// The checks run in a fixed order and the first broken one is returned: an exhausted
+    /// parent, a foreign shard, shard 0's counter, then the HLC. A foreign entry is named before
+    /// the counter, because it is the more specific claim of something unobserved.
+    pub fn check_successor(parent: &CausalStamp, next: &CausalStamp) -> Result<(), StampFault> {
+        let counter = parent.vclock.get(&STAMP_SHARD).copied().unwrap_or(0);
+        let expected = counter.checked_add(1).ok_or(StampFault::Exhausted)?;
+        if let Some(&shard) = next.vclock.keys().find(|&&shard| shard != STAMP_SHARD) {
+            return Err(StampFault::ForeignShard(shard));
+        }
+        let actual = next.vclock.get(&STAMP_SHARD).copied();
+        if actual != Some(expected) {
+            return Err(StampFault::NotNext { expected, actual });
+        }
+        if next.hlc < parent.hlc {
+            return Err(StampFault::HlcRegression {
+                parent: parent.hlc,
+                next: next.hlc,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -35,6 +35,22 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     item 3.
   - `hux_signer::keygen` derives the identity key and each chain's `Transaction` key
     (`m/44'/931931'/0'/{c}'/0'`) on the offline machine.
+- **S2 · the stamp** (D5):
+  - `CausalStamp::check_successor`, the stamp's rule written once: exactly one `vclock` entry,
+    shard 0's counter plus one, and an HLC that does not fall. Faults by name in `StampFault`:
+    `HlcRegression`, `ForeignShard`, `NotNext`, `Exhausted`. The ledger, the evidence and the
+    proposing engine share it. Closes open item 6 (HRM spec §8's frontier, for one shard).
+  - `Evidence::CausalRegression` (kind 2): a proposer's signed `PrePrepare`, the header it signs
+    and that header's parent, whose stamps do not follow. It is checked from the two headers and
+    the validator set alone, refused by name when it is not one (`NotPrePrepare`,
+    `HeaderNotProposed`, `ProposerMismatch`, `WrongParent`, `StampFollows`), pinned by
+    `evidence_causal_regression_v1.hex` and seeded into the `decode_evidence` fuzz target. The
+    pipeline, the consensus store and the metrics take it; its slot's tag (`0x82`) keeps it apart
+    from a double-sign at the same height and round.
+  - **ADR-0027 amended** (2026-12-29, no decision moved): the causal-regression evidence carries
+    no `Commit` certificate for the parent. The signed header binds its parent by hash, whether
+    the parent was committed does not change the offence, and the certificate would be up to
+    630 KB. The plan's D4 and S2 are amended to match.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -44,6 +60,15 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   re-pinned: only hashes moved, since the chain-spec id reaches the genesis state. G6's
   registration bytes are kept as a fixture that the new decoder refuses. The signing context is
   unchanged.
+- **The ledger's stamp check is exact** (G7 · S2; ADR-0027 §5). `InvalidBlock::CausalRegression`
+  now carries the `StampFault`, and refuses a skipped or repeated counter and another shard's
+  entry, where it refused only a regression; a genesis stamp with another shard's entry is
+  refused too. Two G3 tests now expect the named fault. Honest chains already stamped this way,
+  so no replay pin moved. The engine proposes through `CausalStamp::successor_vclock`, and an
+  exhausted counter is an engine error, not a panic.
+- **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
+  encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
+  its slot, `(height, round, tag, offender)`.
 
 ### G6 — Q-BFT consensus, closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
 All five gate tests, both replay pins and the 5-minute adversarial soak green on `x86_64`,

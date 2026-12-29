@@ -90,8 +90,13 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    `clippy -D warnings`. Fix at that point: a libp2p release whose derive no longer trips it, or a
    scoped `#[allow(unreachable_code)]` on the struct with this reason beside it.
    **Owner: build, at the next toolchain bump.**
-6. **(found 2026-12-29, at G6's close) The causal frontier of HRM spec §8 is not built.** §8
-   requires a node to reject a block whose causal stamp claims an event it cannot have observed,
+6. ~~**(found 2026-12-29, at G6's close) The causal frontier of HRM spec §8 is not built.**~~
+   **Closed 2026-12-29, at G7 · S2,** by the first option, as ADR-0027 §5 decided: a block's
+   `vclock` holds exactly one entry, shard 0's counter plus one, and its HLC does not fall
+   (`CausalStamp::check_successor`, shared by the ledger, the evidence and the proposer). A
+   regressing proposal is now evidence, `Evidence::CausalRegression`, provable from two headers
+   (consensus spec §10); its slash is G7 · S4's. No replay pin moved. The original item follows.
+   §8 requires a node to reject a block whose causal stamp claims an event it cannot have observed,
    a vector-clock entry beyond the known frontier, and assigned the check to G6, because it needs
    a view of the network. G6 did not build it, and no G6 document mentions it: the ledger checks
    only that a stamp does not regress below its parent's (`regresses` in `hux-state`), and an

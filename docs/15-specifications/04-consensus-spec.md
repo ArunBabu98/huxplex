@@ -20,6 +20,8 @@
 > 2026-12-29): a registration binds a `Transaction` key; causal regression becomes evidence,
 > checkable from two headers; evidence is carried in a slashing transaction that burns bonds.
 > Where this text and ADR-0027 differ, ADR-0027 governs until G7 rewrites the sections as built.
+> Rewritten so far: the causal stamp (§6) and causal-regression evidence (§3.2, §4.3, §10), at
+> G7 · S2, with ADR-0027's amendment of 2026-12-29 (the evidence carries no certificate).
 
 | Part | Where |
 |---|---|
@@ -153,8 +155,12 @@ Tendermint's messages map one to one (D1):
 ProposalEnvelope = pre_prepare: Vote ‖ valid_round: Option<u32>
                  ‖ proof: Option<QuorumCertificate> ‖ header: BlockHeader
 ConsensusMessage = kind: u8 ‖ payload     1 = ProposalEnvelope, 2 = Vote, 3 = Evidence
-Evidence         = kind: u8 (1 = DoubleSign) ‖ first: Vote ‖ second: Vote
-                   (same voter, suite, height, round, phase; first.block_id < second.block_id)
+Evidence         = kind: u8 ‖ payload     1 = DoubleSign, 2 = CausalRegression (G7)
+  DoubleSign       = first: Vote ‖ second: Vote
+                     (same voter, suite, height, round, phase; first.block_id < second.block_id)
+  CausalRegression = pre_prepare: Vote ‖ header: BlockHeader ‖ parent: BlockHeader
+                     (a PrePrepare signing header.id(), by header.proposer, at its height;
+                      parent.id() = header.parent; header's stamp does not follow parent's, §6)
 BlockRequest     = kind: u8 ‖ payload     1 = BlockId (GetBlock),
                                           2 = from: u64 ‖ max: u8 (GetCommitted, 1..=64)
 BlockResponse    = kind: u8 ‖ payload     1 = Option<Block>,
@@ -192,8 +198,9 @@ G6-T4 tests them one by one:
 | 7 · an envelope: its `PrePrepare` is signed by `leader(h, r)`; a fresh block (`vr` absent) was built by its signer (`header.proposer`); a proof-of-lock is a valid `Prepare` QC (§4.2) for the same block at `vr < r` | `NotLeader`, `WrongProposer`, `Proposal` | `InvalidSignature` |
 
 - A `PrePrepare` travels only inside an envelope (`LoneProposal`).
-- Evidence is checked by both signatures (§4.3), at any height up to `current + 1`
-  (`Evidence`).
+- Evidence is checked by its signatures (§4.3), at any height up to `current + 1`
+  (`Evidence`). Its duplicate slot is `(height, round, tag, offender)`, where a double-sign's
+  tag is its phase and a causal regression's is `0x82`, so the two never shadow each other.
 - Penalties cost the gossip envelope's author, never a relay; duplicates and window misses
   cost nothing (D26).
 - The duplicate memory forgets heights below `current − 1` and empties itself at 100,000
@@ -222,8 +229,19 @@ never a block's certificate.
 
 ### 4.3 Evidence
 
-`verify_evidence` checks both votes as §4.1 steps 3, 5 and 6 would, under the same key. Valid
-double-sign evidence proves the voter signed two blocks at one `(height, round, phase)`.
+`verify_evidence` checks each signature as §4.1 steps 3, 5 and 6 would. Valid double-sign
+evidence proves the voter signed two blocks at one `(height, round, phase)`: both votes are
+checked, under the same key.
+
+Valid causal-regression evidence (G7) proves the proposer signed a block whose causal stamp
+does not follow its parent's (§6). Its shape is checked when it is built or decoded: the vote
+is a `PrePrepare` (`NotPrePrepare`), for `header.id()` at `header.height`
+(`HeaderNotProposed`), by `header.proposer` (`ProposerMismatch`: a re-proposal convicts the
+block's own proposer, not the leader re-proposing it); `parent.id()` is `header.parent`, one
+height below (`WrongParent`); and the stamp truly does not follow (`StampFollows`). Then only the one
+signature is checked. No certificate for the parent is needed: the signed header names its
+parent by hash, so no other parent can be substituted without a second preimage, and whether
+the parent was committed does not change the offence (ADR-0027's amendment of 2026-12-29).
 
 ## 5. The core: Algorithm 1
 
@@ -303,6 +321,13 @@ Timeouts are node configuration, local timers, never consensus data (D8, D9):
   ledger checks them, for non-regression against the parent. There is **no upper bound against
   a local clock**: nothing in v1 consumes block time (no time locks in v1, owner's decision). A
   proposer stamps `max(parent's, wall clock)` and advances shard 0's causal counter.
+- **The causal stamp follows its parent exactly** (G7 · S2; ADR-0027 §5). A block's `vclock`
+  holds one entry, shard 0's, equal to the parent's counter plus one (a parent without one
+  counts as 0), and its HLC is not below the parent's. One function holds the rule,
+  `CausalStamp::check_successor`, which the ledger (`InvalidBlock::CausalRegression`), the
+  evidence (§4.3) and the proposer share. It refuses, by name, a counter at `u64::MAX`
+  (`Exhausted`), another shard's entry (`ForeignShard`), a counter that is not the next one,
+  missing included (`NotNext`), and an HLC that falls (`HlcRegression`).
 
 ## 7. Safety and liveness
 
@@ -487,7 +512,8 @@ totals, rendered as OpenMetrics text (`Validator::metrics`).
 | Condition | Evidence | v1 status |
 |---|---|---|
 | **Double-sign** | two valid votes by one validator for the same `(height, round, phase)` with different `block_id`s, `nil` included | ✅ `Evidence::DoubleSign`: detected by the core, verified with the set alone (§4.3), gossiped, persisted in the consensus store, exported (`Validator::evidence`). **No stake moves** (ADR-0026 §5) |
-| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression included) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
+| **Causal regression** (G7) | a signed `PrePrepare` for a header whose causal stamp does not follow its parent's (§6) | ✅ `Evidence::CausalRegression` (G7 · S2): the `PrePrepare`, the header and the parent header, checked from the two headers and the set alone (§4.3), with no parent state and no certificate. Built and verified; a node building it from a regressing proposal it receives, and the slash that burns the bond, are G7 · S4's |
+| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression included, until S4 makes it evidence) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
 | ~~Conflicting commit~~ | ~~`Commit` votes for two blocks at one height~~ | **Withdrawn** (ADR-0026 §5): an honest validator may precommit different blocks in different rounds after a newer proof-of-lock releases its lock. Its intent, *amnesia*, needs justification-carrying evidence: research |
 
 The signer's guard (§8) prevents double-signing before the fact; evidence is the record after

@@ -9,6 +9,7 @@
 //! | a decision drops own blocks and proposals at or below its height | `a_decision_drops_what_it_settles` |
 //! | own proposals come back by height, in round order | `proposals_come_back_in_round_order` |
 //! | evidence is kept once per slot | `evidence_is_kept_once_per_slot` |
+//! | a causal regression and a double-sign at one `(height, round, validator)` are two slots, both kept across a reopen (G7 · S2) | `a_regression_and_a_double_sign_are_kept_apart` |
 //! | an invalid proposal is kept once per leader's slot, survives a reopen, and must be a `PrePrepare` for its header (D34) | `d34_an_invalid_proposal_is_kept_once_per_slot` |
 
 mod common;
@@ -21,8 +22,8 @@ use hux_crypto::{
 use hux_node::{ConsensusStore, ConsensusStoreError, InvalidProposal};
 use hux_state::ledger::Proposal;
 use hux_types::consensus::{
-    Block, BlockId, CommittedBlock, DoubleSign, Evidence, ProposalEnvelope, QuorumCertificate,
-    Vote, VotePhase,
+    Block, BlockId, CausalRegression, CommittedBlock, DoubleSign, Evidence, ProposalEnvelope,
+    QuorumCertificate, StampFault, Vote, VotePhase,
 };
 
 fn qc_suite() -> AlgoSuite {
@@ -250,6 +251,50 @@ fn evidence_is_kept_once_per_slot() {
     assert!(!store.save_evidence(&other).unwrap());
     drop(store);
     assert_eq!(fixture.open().evidence().unwrap(), vec![evidence]);
+}
+
+#[test]
+fn a_regression_and_a_double_sign_are_kept_apart() {
+    let fixture = Fixture::new("regression");
+    // The fixture block repeats genesis's stamp, so validator 0's proposal of it regresses.
+    let genesis = memory_ledger()
+        .init_genesis(&fixture.chain.genesis)
+        .unwrap();
+    let pre_prepare = fixture.envelope(&fixture.block, 1).pre_prepare().clone();
+    let regression = CausalRegression::new(
+        pre_prepare.clone(),
+        fixture.block.header.clone(),
+        genesis.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        regression.fault(),
+        StampFault::NotNext {
+            expected: genesis.causal_stamp.vclock[&0] + 1,
+            actual: Some(genesis.causal_stamp.vclock[&0]),
+        }
+    );
+    let regression = Evidence::CausalRegression(Box::new(regression));
+    // And at the same height and round, validator 0 equivocates with a second PrePrepare.
+    let mut other = fixture.block.clone();
+    other.header.timestamp += 1;
+    let double = Evidence::DoubleSign(
+        DoubleSign::new(
+            pre_prepare,
+            fixture.envelope(&other, 1).pre_prepare().clone(),
+        )
+        .unwrap(),
+    );
+    let mut store = fixture.open();
+    assert!(store.save_evidence(&double).unwrap());
+    assert!(
+        store.save_evidence(&regression).unwrap(),
+        "a regression is its own slot, not the PrePrepare double-sign's"
+    );
+    assert!(!store.save_evidence(&regression).unwrap(), "once per slot");
+    drop(store);
+    // In slot order: the double-sign's phase code sorts below the regression's tag.
+    assert_eq!(fixture.open().evidence().unwrap(), vec![double, regression]);
 }
 
 #[test]

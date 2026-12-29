@@ -198,7 +198,7 @@ section does not repeat:
 | `ValidatorRegistration` | [04 §2.3](04-consensus-spec.md) | `registration_v1.hex` |
 | `ChainSpec` | [04 §2.3](04-consensus-spec.md) | `chain_spec_v1.hex` |
 | `ProposalEnvelope`, `ConsensusMessage` | [04 §3.2](04-consensus-spec.md) | `consensus_proposal_v1.hex`, `consensus_vote_v1.hex`, `consensus_evidence_v1.hex` |
-| `Evidence` (`DoubleSign`) | [04 §3.2](04-consensus-spec.md) | `evidence_v1.hex` |
+| `Evidence` (`DoubleSign`; `CausalRegression`, G7) | [04 §3.2](04-consensus-spec.md) | `evidence_v1.hex`, `evidence_causal_regression_v1.hex` |
 | `BlockRequest`, `BlockResponse` | [04 §3.2](04-consensus-spec.md) | `block_request_{get,committed}_v1.hex`, `block_response_{block,none,committed}_v1.hex` |
 
 Kind codes in the tagged types are explicit and `0` is never a kind, as in `LogicProof`.

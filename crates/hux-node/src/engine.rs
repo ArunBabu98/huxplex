@@ -132,8 +132,9 @@ use hux_state::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage,
-        Evidence, ProposalEnvelope, QuorumCertificate, TxId, ValidatorId, Vote, VotePhase,
+        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CausalStamp, CommittedBlock,
+        ConsensusMessage, Evidence, ProposalEnvelope, QuorumCertificate, TxId, ValidatorId, Vote,
+        VotePhase,
     },
 };
 
@@ -1322,7 +1323,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let commit = self.tip_commit.clone().ok_or_else(|| {
             EngineError::Inconsistent("a value without the tip's certificate".into())
         })?;
-        let proposal = self.proposal(now, commit);
+        let proposal = self.proposal(now, commit)?;
         let block = match self.ledger.propose(self.mempool.select(), proposal.clone()) {
             Ok(block) => block,
             Err(BlockError::Invalid(_)) => self.ledger.propose(Vec::new(), proposal)?,
@@ -1333,21 +1334,27 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(Input::Value { round, block_id })
     }
 
-    /// A proposer's choices beyond the transactions: the causal stamp advances shard 0's counter
-    /// and the HLC to at least the wall clock; the advisory timestamp never goes back (D8).
-    fn proposal(&self, now: Now, commit: QuorumCertificate) -> Proposal {
-        let mut causal_stamp = self.tip.causal_stamp.clone();
-        *causal_stamp
-            .vclock
-            .entry(hux_state::ledger::SHARD)
-            .or_default() += 1;
-        causal_stamp.hlc = causal_stamp.hlc.saturating_add(1).max(now.wall_ms);
-        Proposal {
+    /// A proposer's choices beyond the transactions: the causal stamp is the one the ledger
+    /// requires of a block on the tip (G7 plan D5: shard 0's counter plus one, nothing else), with
+    /// the HLC advanced to at least the wall clock; the advisory timestamp never goes back (D8).
+    ///
+    /// Fails only if the tip's causal counter is exhausted: 2^64 − 1 heights from a genesis
+    /// counter of 0, so in practice only a genesis that starts it at the maximum. No block can
+    /// follow such a tip, and the engine says so rather than propose one the ledger refuses.
+    fn proposal(&self, now: Now, commit: QuorumCertificate) -> Result<Proposal, EngineError> {
+        let vclock = CausalStamp::successor_vclock(&self.tip.causal_stamp).ok_or_else(|| {
+            EngineError::Inconsistent("the causal counter is exhausted: no block can follow".into())
+        })?;
+        let causal_stamp = CausalStamp {
+            vclock,
+            hlc: self.tip.causal_stamp.hlc.saturating_add(1).max(now.wall_ms),
+        };
+        Ok(Proposal {
             qc: commit,
             proposer: self.me,
             causal_stamp,
             timestamp: self.tip.timestamp.max(now.wall_ms / 1_000),
-        }
+        })
     }
 
     /// Signs and sends a proposal for a block the core chose: the block is kept before the

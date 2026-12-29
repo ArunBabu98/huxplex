@@ -90,7 +90,9 @@ A v1 release is "done" when **all** of these are true and tested:
       double-sign evidence is detected, verified, gossiped and persisted. No stake moves (v1 has
       no staking), and a causal regression is an invalid proposal, refused by every honest
       validator and recorded locally, which no other node can check without the parent state
-      ([04 §10](04-consensus-spec.md))
+      ([04 §10](04-consensus-spec.md)). **G7 · S2 (2026-12-29):** the stamp is exact, so a causal
+      regression is now evidence, `Evidence::CausalRegression`, checkable from two headers and
+      the validator set; the slash that burns stake is G7 · S4's
 - [x] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
       `leader(h, r) = validators[(h + r) mod n]`; G6, CI 2026-12-29
 - [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
