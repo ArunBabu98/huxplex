@@ -218,6 +218,16 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       gained the re-broadcast interval, relays are no longer asked, and the next catch-up, by
       either rule, rests a whole interval from the end of the last, so a peer that never answers
       cannot keep a node stopped.
+    - **D42** (build): the closing commit's x86_64 run stalled G6-T4 with every connection up.
+      libcrux's Keccak is generic, so it is compiled unoptimised in `hux-crypto` even in a
+      test build that optimises `libcrux-sha3`, and GossipSub hashes every received envelope
+      with it for its message id. On a slower runner the swarms fell behind until GossipSub
+      dropped tens of thousands of messages, own votes included, and the cluster held at one
+      height with no timer pending. Test builds now optimise `hux-crypto`
+      (`[profile.dev.package.hux-crypto] opt-level = 3`); release is unaffected. Reproduced
+      beside 20 and 30 CPU burners (every run failed); with the change, 5 of 5 green. Found
+      beside it: re-broadcast resends every round of the height, which amplifies an overload
+      (a follow-up).
     - **D41** (`hux-consensus`, `hux-node`): the x86_64 run of G6-T4 stalled at height 2, a
       validator holding two prevotes and no timeout to wait for. The vote keeper replaces a
       voter's future-round messages when its higher future round arrives, and re-broadcasts,

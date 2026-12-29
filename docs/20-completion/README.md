@@ -113,7 +113,7 @@ PR [#34](https://github.com/ArunBabu98/huxplex/pull/34) at `ef1e999`, on rustc 1
 passed. The test legs ran on `x86_64`, `aarch64` and `arm64`, each **719 passed · 0 failed · 64
 ignored**, and the G6 gate suite ran on each: G6-T1 to G6-T5 by name, both D20 replay pins, and
 the 5-minute adversarial soak. Tasks S1–S11 are done; S0, the spike, was not run, by the owner's
-choice. Tasks, decisions D1–D41, evidence and the exit: the
+choice. Tasks, decisions D1–D42, evidence and the exit: the
 [G6 plan](../18-implementation-plan/08-g6-qbft-consensus.md#g6-exit). Foundations:
 [ADR-0026](../adr/0026-g6-consensus-foundations.md), which amends ADR-0004 and ADR-0014.
 
@@ -168,10 +168,11 @@ choice. Tasks, decisions D1–D41, evidence and the exit: the
   - Serving the metrics is G7's.
   - Two open items G6 was to settle are still open
     ([01 — open items](01-outstanding-work.md#open-items) 1 and 3).
-  - Follow-ups: the mempool topic is not judged (D40); a validator's own re-sends are forwarded
+  - Follow-ups: re-broadcast resends every round of the height, which amplifies an overload
+    (D42); the mempool topic is not judged (D40); a validator's own re-sends are forwarded
     without a rate limit; the macOS job's `macos-15` pin is lifted once `macos-latest` takes
     jobs; one cycle-1 soak stall on `aarch64`, before D41, passed on re-run, has not recurred,
-    and is unexplained.
+    and is unexplained (possibly D42's cause).
 
 **Against the v1 Definition of Done:** 13 of 21 boxes. G6 ticks two: the three-phase commit and
 the round-robin leader. The signer guard and slashing, and validator key custody, are

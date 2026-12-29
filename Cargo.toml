@@ -104,3 +104,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.libcrux-intrinsics]
 opt-level = 3
+# libcrux's Keccak is generic (`shake256::<N>`), so it is compiled where it is instantiated, in
+# hux-crypto, and the override above does not reach it. Unoptimised, SHAKE-256 over a several-KB
+# gossip envelope, which GossipSub's message id hashes on every receipt, starved a loaded CI
+# runner's swarms until GossipSub dropped tens of thousands of messages and the live gate tests
+# stalled (G6 plan D42). The same dev/test-only optimisation; release unaffected.
+[profile.dev.package.hux-crypto]
+opt-level = 3
