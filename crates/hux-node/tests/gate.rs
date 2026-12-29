@@ -4,6 +4,7 @@
 //! | Gate test | The fault | What must hold | Test |
 //! |---|---|---|---|
 //! | G6-T1 | one validator of four two-faced: block to one half, `nil` to the other; two blocks as leader | agreement; the chain moves; every honest node keeps evidence naming it, and only it, and records no invalid proposal (D34) | `g6_t1_a_two_faced_validator_cannot_split_the_chain` |
+//! | G7 · S6 | G6-T1's two-faced validator, on a chain bonded at genesis whose parameters price gas at 1 | payments pay and burn their fees; the adversary's bond burns; the three honest validators, a quorum, raise the price to 2, in force on every node from the next block; then a payment at the old price is refused everywhere and payments at the new one commit; every ledger agrees, each payment paid the price in force at its height, and the burn is the bond and the fees, exactly | `g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter` |
 //! | G6-T2 | a 2 \| 2 partition | no tip moves while it lasts; after it heals the chain goes on and agrees | `g6_t2_a_partition_stalls_the_chain_and_healing_resumes_it` |
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
@@ -19,29 +20,32 @@ mod common;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use common::{
-    BOND, Chain, FAST, TempDir,
+    BOND, Chain, FAST, FEE_COIN, NET, TempDir,
     adversary::{Adversary, Injector},
     live::{
         Wire, addresses, assert_agree, briefs, disk_parts, highest, lowest_tip, memory_parts,
         reach, start,
     },
     observer::{KEY, Observer, SIG, Tally},
-    payment,
+    pay_fee, payment, priced,
 };
 use hux_crypto::{
     context::Network,
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::PeerState};
-use hux_node::{HeightCost, Site, Timeouts, Validator};
+use hux_node::{HeightCost, Refusal, Site, Timeouts, Validator};
 use hux_signer::{LocalSigner, VoteSigner};
 use hux_state::{
+    builder,
+    fee::fee,
     logic::signature_logic,
+    stf::{InvalidTx, StfError},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
     codec::Codec,
-    consensus::{Block, BlockId, Evidence, Vote, VotePhase},
+    consensus::{Block, BlockId, Evidence, LogicProof, Transaction, ValidatorId, Vote, VotePhase},
 };
 
 type Node = Validator<MemoryStore, LocalSigner>;
@@ -262,6 +266,163 @@ async fn g7_e2_a_two_faced_validator_loses_its_bond() {
             .filter(|tx| tx.body.consumed == [bond(ADVERSARY)])
             .collect();
         assert_eq!(slashes.len(), 1, "one slash committed");
+    }
+}
+
+// ─── G7 · S6: the economy, live ──────────────────────────────────────────────────────────────
+
+/// What a fee-paying payment ([`pay_fee`]) burns: its one fee coin's HUX less its one output's.
+fn burn_of(tx: &Transaction) -> u128 {
+    FEE_COIN - tx.outputs[0].quantity
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter() {
+    // G7-E2's adversary, on a chain that also prices gas at 1 from genesis: the economy's three
+    // rules (a fee, a slash, a parameter change) on real validators over localhost QUIC.
+    const ADVERSARY: usize = 3;
+    let chain = Arc::new(Chain::economy(4, "devnet-g7-s6", 1));
+    let dirs: Vec<TempDir> = (0..4).map(|i| TempDir::new(&format!("s6-{i}"))).collect();
+    let wire = Wire::new();
+    let nodes = honest(&chain, &[0, 1, 2], &dirs, |_| FAST, &wire).await;
+    let halves = [addresses(&[&nodes[0]]), addresses(&[&nodes[1], &nodes[2]])];
+    let adversary = Adversary::start(
+        chain.clone(),
+        ADVERSARY,
+        halves,
+        wire.clone(),
+        nodes[0].peer_id(),
+    )
+    .await;
+
+    // 1. Fees at price 1: owners 1 to 4 each pay a fee coin on, through the honest nodes in
+    //    turn. Every one burns, and nothing but the fees and the adversary's bond burns.
+    let before: Vec<Transaction> = (1..=4).map(|o| pay_fee(o, 0, 1)).collect();
+    assert!(
+        before.iter().all(|tx| burn_of(tx) > 0),
+        "a price above 0 burns"
+    );
+    for (k, tx) in before.iter().enumerate() {
+        let admitted = nodes[k % 3].submit(tx.encode()).await.unwrap();
+        assert_eq!(admitted.unwrap(), tx.id());
+    }
+    let paid_before: u128 = before.iter().map(burn_of).sum();
+    for node in &nodes {
+        eventually(
+            Duration::from_secs(120),
+            "the bond and the fees burned",
+            || async { burned(node).await == BOND + paid_before },
+        )
+        .await;
+    }
+
+    // 2. The three honest validators, a quorum of four, sign a change raising the price to 2
+    //    with their registered Transaction keys. Submitted to one node, it reaches the others'
+    //    pools by gossip, and is in force on each from the block after the one including it.
+    let keys: Vec<_> = (0..3)
+        .map(|i| (chain.keys[i].id, chain.keys[i].tx_key()))
+        .collect();
+    let signers: Vec<(ValidatorId, _)> = keys.iter().map(|(id, key)| (*id, key)).collect();
+    let current = chain.parameters().expect("an economy chain is governed");
+    let change = builder::change_parameters(NET, current, &priced(2), &signers).unwrap();
+    let admitted = nodes[1].submit(change.encode()).await.unwrap();
+    assert_eq!(admitted.unwrap(), change.id());
+    for node in &nodes {
+        eventually(Duration::from_secs(60), "the price raised", || async {
+            node.parameters().await.unwrap().gas_price == 2
+        })
+        .await;
+    }
+
+    // 3. Under price 2: a payment paying price 1's fee is refused by every node, by name; four
+    //    paying price 2's are admitted and commit.
+    let stale = pay_fee(5, 0, 1);
+    for node in &nodes {
+        let refused = node.submit(stale.encode()).await.unwrap();
+        assert!(
+            matches!(
+                refused,
+                Err(Refusal::Invalid(StfError::Invalid(
+                    InvalidTx::Underpaid { .. }
+                )))
+            ),
+            "{refused:?}"
+        );
+    }
+    let after: Vec<Transaction> = (5..=8).map(|o| pay_fee(o, 1, 2)).collect();
+    for (k, tx) in after.iter().enumerate() {
+        let admitted = nodes[k % 3].submit(tx.encode()).await.unwrap();
+        assert_eq!(admitted.unwrap(), tx.id());
+    }
+    let paid_after: u128 = after.iter().map(burn_of).sum();
+    assert!(
+        after.iter().map(burn_of).min() > before.iter().map(burn_of).max(),
+        "the same shape of payment burns more at the higher price"
+    );
+    for node in &nodes {
+        eventually(Duration::from_secs(60), "the later fees burned", || async {
+            burned(node).await == BOND + paid_before + paid_after
+        })
+        .await;
+    }
+    adversary.stop().await;
+
+    // 4. On every ledger, recounted from its blocks: one slash of the adversary's bond and none
+    //    of an honest one; the one change, the price it set in force; every payment committed
+    //    once, each having paid at least the fee at the price in force at its height, 1 up to
+    //    and including the change's block, 2 after it (G7-E4).
+    let bond = |i: usize| chain.bond(i).unwrap().commitment();
+    let mut ledgers = Vec::new();
+    for node in nodes {
+        ledgers.push(node.stop().await.expect("no node faulted").ledger);
+    }
+    let refs: Vec<_> = ledgers.iter().collect();
+    let tip = lowest_tip(&refs);
+    assert_agree(&refs, tip);
+    let payments: BTreeSet<_> = before.iter().chain(&after).map(Transaction::id).collect();
+    for ledger in &ledgers {
+        assert!(ledger.store().resource(&bond(ADVERSARY)).unwrap().is_none());
+        for honest in 0..3 {
+            assert!(ledger.store().resource(&bond(honest)).unwrap().is_some());
+        }
+        assert_eq!(ledger.parameters().unwrap().gas_price, 2);
+        let committed: Vec<(u64, Transaction)> = (1..=tip)
+            .flat_map(|h| {
+                let body = ledger.store().block(h).unwrap().unwrap().body;
+                body.into_iter().map(move |tx| (h, tx))
+            })
+            .collect();
+        let slashes = committed
+            .iter()
+            .filter(|(_, tx)| matches!(tx.body.proofs.as_slice(), [LogicProof::Evidence(_)]));
+        assert_eq!(slashes.count(), 1, "one slash committed");
+        let changes: Vec<u64> = committed
+            .iter()
+            .filter(|(_, tx)| tx.id() == change.id())
+            .map(|(h, _)| *h)
+            .collect();
+        let [changed_at] = changes[..] else {
+            panic!("the change committed {} times", changes.len());
+        };
+        let mut seen = BTreeSet::new();
+        for (height, tx) in committed
+            .iter()
+            .filter(|(_, tx)| payments.contains(&tx.id()))
+        {
+            assert!(seen.insert(tx.id()), "a payment committed twice");
+            let price = if *height <= changed_at { 1 } else { 2 };
+            let due = fee(
+                &common::params().governed_by(&priced(price)),
+                &tx.body.weight,
+            )
+            .unwrap();
+            assert!(
+                burn_of(tx) >= due,
+                "at height {height}, under price {price}"
+            );
+        }
+        assert_eq!(seen, payments, "every payment committed");
+        assert!(!committed.iter().any(|(_, tx)| tx.id() == stale.id()));
     }
 }
 

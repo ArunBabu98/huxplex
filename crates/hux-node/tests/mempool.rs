@@ -12,6 +12,8 @@
 //! | re-checked after commit; a spent input evicts its transaction | `a_commit_evicts_what_it_spent_and_what_it_included` |
 //! | judged under the parameters in force, which a committed change replaces (G7 · S5, D6) | `the_pool_follows_the_parameters_in_force` |
 //! | filled to the block limits in force, not the configuration's (G7 · S5) | `selection_fills_to_the_governed_block_limits` |
+//! | a slash and a parameter change held outside the caps, neither refused as full nor taking a payment's room, offered first; at most one per bond and one change (G7 · S6, D17) | `slashes_and_changes_skip_the_caps_and_are_offered_first` |
+//! | claiming exemption without earning it buys a refusal, not room (G7 · S6, D17) | `a_claimed_exemption_buys_a_refusal_not_room` |
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -27,16 +29,16 @@ use hux_state::{
     authority::Authority,
     builder,
     ledger::{GenesisConfig, Ledger, Proposal},
-    logic::{owned_resource, parameters_resource},
+    logic::{bond, owned_resource, parameters_resource},
     params::{LedgerParams, Parameters},
     stf::{InvalidTx, StfError, computed_weight},
-    store::memory::MemoryStore,
+    store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockHeader, CausalStamp, Evidence, Hash32, QuorumCertificate, Resource,
-        Transaction, ValidatorId, Vote, VotePhase,
+        Block, BlockHeader, BlockId, CausalStamp, DoubleSign, Evidence, Hash32, QuorumCertificate,
+        Resource, Transaction, ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -389,6 +391,10 @@ fn a_commit_evicts_what_it_spent_and_what_it_included() {
 
 /// A chain of one validator, `ValidatorId([100; 32])`, signing quorums with `key(100)`: the
 /// least authority under which a parameter change can pass (a quorum of one is one).
+///
+/// It convicts a double-sign naming its validator whose two votes `key(100)` signed, and nothing
+/// else: the least of what the real authority checks, which is tested in `hux-state`'s and this
+/// crate's engine tests. Here it decides only which slashes the pool sees as valid.
 struct OneValidator {
     ids: [ValidatorId; 1],
     key: PublicKey,
@@ -412,8 +418,17 @@ impl Authority for OneValidator {
         &self.ids
     }
 
-    fn verify_evidence(&self, _: &Evidence) -> Result<(), String> {
-        Err("no evidence here".into())
+    fn verify_evidence(&self, evidence: &Evidence) -> Result<(), String> {
+        let Evidence::DoubleSign(double) = evidence else {
+            return Err("only a double-sign convicts here".into());
+        };
+        let (first, second) = double.votes();
+        let signed = |vote: &Vote| matches!(vote.verify(&self.key, NET), Ok(true));
+        if evidence.offender() == self.ids[0] && signed(first) && signed(second) {
+            Ok(())
+        } else {
+            Err("the votes are not the validator's".into())
+        }
     }
 
     fn transaction_key(&self, validator: &ValidatorId) -> Option<&PublicKey> {
@@ -510,4 +525,171 @@ fn selection_fills_to_the_governed_block_limits() {
         .map(Transaction::id)
         .collect();
     assert_eq!(chosen, vec![first.id()], "300 inputs do not fit 256");
+}
+
+// ─── Slashes and parameter changes (G7 · S6, D17) ────────────────────────────────────────────
+
+/// The validator of [`OneValidator`]'s chain.
+const VALIDATOR: ValidatorId = ValidatorId([100; 32]);
+
+/// `voter`'s double-sign at `height`, signed by `key(signer)`: two `Prepare` votes for two
+/// blocks, the second's block named by `which`.
+fn double_sign(signer: u8, voter: ValidatorId, height: u64, which: u8) -> Evidence {
+    let vote = |block: u8| {
+        Vote::sign(
+            &key(signer),
+            AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1),
+            NET,
+            height,
+            0,
+            VotePhase::Prepare,
+            BlockId([block; 32]),
+            voter,
+        )
+        .unwrap()
+    };
+    Evidence::DoubleSign(DoubleSign::new(vote(0xA0), vote(which)).unwrap())
+}
+
+/// A ledger under [`OneValidator`], its genesis the usual coins, `VALIDATOR`'s bond of 1,000
+/// and the parameters at the devnet's values. Returns the bond and the parameters resource too.
+fn economy() -> (Ledger<MemoryStore>, Resource, Resource) {
+    let staked = bond(suite(), VALIDATOR, 1_000, 0);
+    let current = parameters_resource(suite(), &params().governed(), 0);
+    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger.set_authority(Arc::new(OneValidator::new()));
+    ledger
+        .init_genesis(&genesis(vec![staked.clone(), current.clone()]))
+        .unwrap();
+    (ledger, staked, current)
+}
+
+/// A parameter change of `current` to the devnet's values with `min_bond` set, signed by
+/// `key(signer)` as `VALIDATOR`.
+fn change(current: &Resource, min_bond: u128, signer: u8) -> Transaction {
+    let next = Parameters {
+        min_bond,
+        ..params().governed()
+    };
+    builder::change_parameters(NET, current, &next, &[(VALIDATOR, &key(signer))]).unwrap()
+}
+
+#[test]
+fn slashes_and_changes_skip_the_caps_and_are_offered_first() {
+    let (mut ledger, staked, current) = economy();
+    let payment = pay(&coin(1, 0), 1, 2, 9_000);
+    // Room for that one payment, by count and by bytes: then the pool is full.
+    let mut pool = Mempool::new(Caps {
+        transactions: 1,
+        bytes: payment.encode().len(),
+    });
+    pool.admit(&ledger, &payment.encode()).unwrap();
+    let crowd = pay(&coin(2, 0), 2, 3, 9_001);
+    assert!(matches!(
+        pool.admit(&ledger, &crowd.encode()),
+        Err(Refusal::Full { .. })
+    ));
+
+    // A slash and a change are admitted all the same, past both caps: the payment already holds
+    // every byte the pool allows.
+    let slash = builder::slash(NET, &staked, double_sign(100, VALIDATOR, 5, 0xB0)).unwrap();
+    let changed = change(&current, 7, 100);
+    assert_eq!(pool.admit(&ledger, &slash.encode()).unwrap(), slash.id());
+    assert_eq!(
+        pool.admit(&ledger, &changed.encode()).unwrap(),
+        changed.id()
+    );
+    assert_eq!(pool.len(), 3);
+    assert_eq!(
+        pool.bytes(),
+        payment.encode().len() + slash.encode().len() + changed.encode().len(),
+        "every byte held is counted"
+    );
+    // They took no payment's room, and freed none: the caps still count the one payment.
+    assert!(matches!(
+        pool.admit(&ledger, &crowd.encode()),
+        Err(Refusal::Full {
+            transactions: 1,
+            ..
+        })
+    ));
+
+    // Bounded by the claims: one slash per bond, one change at a time. Other evidence against
+    // the same validator, or another change, is a conflict.
+    let again = builder::slash(NET, &staked, double_sign(100, VALIDATOR, 6, 0xC0)).unwrap();
+    assert!(matches!(
+        pool.admit(&ledger, &again.encode()),
+        Err(Refusal::Conflict { by, .. }) if by == slash.id()
+    ));
+    assert!(matches!(
+        pool.admit(&ledger, &change(&current, 8, 100).encode()),
+        Err(Refusal::Conflict { by, .. }) if by == changed.id()
+    ));
+
+    // Offered first, in arrival order, though the payment arrived before both.
+    let chosen = pool.select(&ledger).unwrap();
+    assert_eq!(
+        chosen.iter().map(Transaction::id).collect::<Vec<_>>(),
+        vec![slash.id(), changed.id(), payment.id()]
+    );
+    // The ledger accepts them together, and the pool lets all three go, with their room.
+    let block = commit(&mut ledger, chosen);
+    let recheck = pool.committed(&ledger, &block).unwrap();
+    assert_eq!(recheck.evicted.len(), 3);
+    assert!(pool.is_empty());
+    assert_eq!(pool.bytes(), 0);
+    assert_eq!(ledger.parameters().unwrap().min_bond, 7);
+    assert!(
+        ledger
+            .store()
+            .resource(&staked.commitment())
+            .unwrap()
+            .is_none()
+    );
+    pool.admit(&ledger, &crowd.encode()).unwrap();
+}
+
+#[test]
+fn a_claimed_exemption_buys_a_refusal_not_room() {
+    let (ledger, staked, current) = economy();
+    let payment = pay(&coin(1, 0), 1, 2, 9_000);
+    let mut pool = Mempool::new(Caps {
+        transactions: 1,
+        bytes: usize::MAX,
+    });
+    pool.admit(&ledger, &payment.encode()).unwrap();
+
+    // Each claim passes the caps, and the STF refuses it. Evidence naming the validator, its
+    // votes signed by another key: a forgery.
+    let forged = builder::slash(NET, &staked, double_sign(101, VALIDATOR, 5, 0xB0)).unwrap();
+    assert!(matches!(
+        pool.admit(&ledger, &forged.encode()),
+        Err(Refusal::Invalid(StfError::Invalid(
+            InvalidTx::BadEvidence { input: 0 }
+        )))
+    ));
+    // Genuine evidence against someone else, spending the validator's bond.
+    let stranger = ValidatorId([101; 32]);
+    let misdirected = builder::slash(NET, &staked, double_sign(101, stranger, 5, 0xB0)).unwrap();
+    assert!(matches!(
+        pool.admit(&ledger, &misdirected.encode()),
+        Err(Refusal::Invalid(StfError::Invalid(
+            InvalidTx::SlashNotOffender { input: 0 }
+        )))
+    ));
+    // A change signed with a key the validator never registered.
+    let unsigned = change(&current, 7, 101);
+    assert!(matches!(
+        pool.admit(&ledger, &unsigned.encode()),
+        Err(Refusal::Invalid(StfError::Invalid(
+            InvalidTx::QuorumBadSignature { .. }
+        )))
+    ));
+    // Neither is held, nor claims anything: the genuine ones are admitted after them.
+    assert_eq!(pool.ids().copied().collect::<Vec<_>>(), vec![payment.id()]);
+    let slash = builder::slash(NET, &staked, double_sign(100, VALIDATOR, 5, 0xB0)).unwrap();
+    pool.admit(&ledger, &slash.encode()).unwrap();
+    pool.admit(&ledger, &change(&current, 7, 100).encode())
+        .unwrap();
+    assert_eq!(pool.len(), 3);
 }

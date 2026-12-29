@@ -60,6 +60,7 @@ use std::fmt::Debug;
 use hux_types::codec::Codec;
 
 pub mod consensus;
+pub mod economy;
 pub mod parallel;
 pub mod vm;
 

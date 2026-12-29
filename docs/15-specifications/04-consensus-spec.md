@@ -497,10 +497,26 @@ the two connections held are older than 5 s, does the same (D35;
 ### 9.6 The mempool
 
 Linear, in `hux-node` (D12, D25). Transactions arrive on `shard/0/mempool`, are checked with the
-STF's `validate` against the tip, deduplicated by `TxId` and capped (devnet: 8,192 transactions
-or 64 MiB; the newest is refused, nothing evicted to make room), kept first-in first-out, and
-re-checked after every commit. The proposer builds with `Ledger::propose` from
-`Mempool::select`, and proposes an empty block if the ledger refuses the selection.
+STF's `validate` against the tip, under the chain's authority and the parameters in force there
+(G7 · S5), deduplicated by `TxId` and capped (devnet: 8,192 transactions or 64 MiB; the newest is
+refused, nothing evicted to make room), kept first-in first-out, and re-checked after every
+commit. The proposer builds with `Ledger::propose` from `Mempool::select`, and proposes an empty
+block if the ledger refuses the selection.
+
+*Amended at G7 · S6 ([G7 plan](../18-implementation-plan/09-g7-devnet.md) D17), by the owner's
+decisions of 2026-12-29:*
+
+- **The fee is a floor, not a priority.** A transaction must pay at least its fee to be admitted
+  (the STF's check 9); the pool does not order by fee. Every fee is burned and v1 pays proposers
+  nothing, so fee order would profit no one and would bring replacement and eviction rules.
+- **Slashes and parameter changes are held outside the caps and offered first.** Neither owes a
+  fee, and neither may be crowded out by a pool kept full of payments, or a slash or a quorum's
+  change could be held off for as long as the flood lasted. Such a transaction (`LogicProof`
+  kind 4 or 5, `stf::is_fee_exempt`) is not refused as `Full` and takes no payment's room, and
+  `Mempool::select` takes the pooled ones, in arrival order, before any other. Every other check
+  applies to it: it is admitted only if its evidence convicts or its quorum is met, and its
+  nullifier is claimed, so at most one slash per validator and one change are pooled: *n* + 1
+  transactions over the caps, for a set of *n*.
 
 ### 9.7 Metrics
 
@@ -568,7 +584,7 @@ same constants on `x86_64`, `aarch64` Linux and `arm64` macOS.
 | consensus message | ≤ 2 MiB | `MAX_CONSENSUS_MESSAGE_LEN` |
 | block request timeout | 30 s; a catch-up request waits at most `Timeouts::catch_up_request` (D36), a body fetch `Timeouts::fetch_request` (D39) | `block::REQUEST_TIMEOUT` |
 | devnet timeouts | §6 | `Timeouts::DEVNET` |
-| devnet mempool | 8,192 transactions or 64 MiB | `Caps::DEVNET` |
+| devnet mempool | 8,192 transactions or 64 MiB; slashes and parameter changes outside the caps, at most *n* + 1 (§9.6) | `Caps::DEVNET` |
 
 ## 13. What v1 does not build
 

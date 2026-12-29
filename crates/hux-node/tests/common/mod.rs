@@ -34,9 +34,10 @@ use hux_node::{
 use hux_signer::{LocalSigner, SignerError, keygen};
 use hux_state::{
     builder,
+    fee::hux_label,
     ledger::{GenesisConfig, Ledger},
     logic::{bond, bond_validator, is_parameters, owned_resource, parameters_resource},
-    params::LedgerParams,
+    params::{LedgerParams, Parameters},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
@@ -64,6 +65,11 @@ pub const COINS: u64 = 8;
 /// Each validator's bond on a [`Chain::bonded`] chain (G7 · S4). The devnet's `gas_price` and
 /// `min_bond` are 0, so any bond is enough; this one is distinct from every coin's quantity.
 pub const BOND: u128 = 1_000_000;
+/// Each fee coin on a [`Chain::economy`] chain: HUX, the fee asset, unlike [`coin`]'s label, so
+/// a payment of one can pay its fee (G7 · S6). Distinct from [`BOND`] and every coin.
+pub const FEE_COIN: u128 = 500_000;
+/// Fee coins per owner on a [`Chain::economy`] chain.
+pub const FEE_COINS: u64 = 4;
 
 /// Timeouts short enough for tests, in the devnet's proportions.
 pub const FAST: Timeouts = Timeouts {
@@ -278,6 +284,23 @@ impl Chain {
         chain
     }
 
+    /// The economy's chain (G7 · S6): bonded as [`Chain::bonded`] is; governed as
+    /// [`Chain::governed`] is, but its parameters pricing gas at `gas_price` from genesis; and each
+    /// owner given [`FEE_COINS`] fee coins ([`fee_coin`]), so its payments can pay their fees
+    /// ([`pay_fee`]). A chain that pays fees, slashes and changes its parameters.
+    pub fn economy(n: u8, name: &str, gas_price: u64) -> Chain {
+        let mut chain = Self::bonded(n, name);
+        chain
+            .genesis
+            .allocations
+            .push(parameters_resource(tx_suite(), &priced(gas_price), 0));
+        chain
+            .genesis
+            .allocations
+            .extend((1..=OWNERS).flat_map(|o| (0..FEE_COINS).map(move |i| fee_coin(o, i))));
+        chain
+    }
+
     /// The parameters resource genesis allocates, if the chain is governed.
     pub fn parameters(&self) -> Option<&Resource> {
         self.genesis.allocations.iter().find(|r| is_parameters(r))
@@ -374,6 +397,53 @@ pub fn pay(o: u8, i: u64) -> Transaction {
         &[&owner_key(o)],
         vec![owned(&owner_key(to), 10, 10_000 + u64::from(o) * 100 + i)],
     )
+    .unwrap()
+}
+
+/// The governed parameters at [`params`]'s values, but pricing gas at `gas_price`.
+pub fn priced(gas_price: u64) -> Parameters {
+    Parameters {
+        gas_price,
+        ..params().governed()
+    }
+}
+
+/// Owner `o`'s `i`-th fee coin on a [`Chain::economy`] chain: [`FEE_COIN`] HUX.
+pub fn fee_coin(o: u8, i: u64) -> Resource {
+    let nonce = 50_000 + u64::from(o) * 100 + i;
+    owned_resource(
+        tx_suite(),
+        owner_key(o).public_key(),
+        hux_label(),
+        FEE_COIN,
+        nonce,
+    )
+}
+
+/// Owner `o` pays its `i`-th fee coin to the next owner under a gas price of `gas_price`: all of
+/// the coin but the fee, which burns (G7 · S3, D2). [`builder::paying`] finds the burn, so the
+/// payment pays exactly its own fee; its burn is [`FEE_COIN`] less its one output's quantity.
+/// Independent of every other `pay_fee` of another coin.
+pub fn pay_fee(o: u8, i: u64, gas_price: u64) -> Transaction {
+    let to = owner_key(o % OWNERS + 1);
+    let nonce = 60_000 + u64::from(o) * 100 + i;
+    let under = params().governed_by(&priced(gas_price));
+    builder::paying(&under, |burn| {
+        let left = FEE_COIN.checked_sub(burn).expect("a fee coin pays its fee");
+        builder::transfer(
+            tx_suite(),
+            NET,
+            &[fee_coin(o, i)],
+            &[&owner_key(o)],
+            vec![owned_resource(
+                tx_suite(),
+                to.public_key(),
+                hux_label(),
+                left,
+                nonce,
+            )],
+        )
+    })
     .unwrap()
 }
 

@@ -15,6 +15,7 @@
 //! | S9 · what post-quantum signatures cost: per-height records and OpenMetrics text (D17, D31) | [`metrics`] |
 //! | G7 · S4 · the chain's authority over its validator set; slashing evidence; a regressing proposal made evidence | [`authority`], [`engine`] |
 //! | G7 · S5 · a quorum signer's `Transaction` key from the set; the mempool under the parameters in force | [`authority`], [`mempool`] |
+//! | G7 · S6 · slashes and parameter changes outside the mempool's caps and proposed first; the fee a floor, not a priority; the parameters in force read from a running validator | [`mempool`], [`node`] |
 
 pub mod authority;
 pub mod engine;

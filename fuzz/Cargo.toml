@@ -190,6 +190,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "economy_block"
+path = "fuzz_targets/economy_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "consensus_sim"
 path = "fuzz_targets/consensus_sim.rs"
 test = false

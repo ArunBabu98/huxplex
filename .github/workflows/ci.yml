@@ -140,18 +140,19 @@ jobs:
         run: ./scripts/check-reproducible.sh
 
   fuzz:
-    name: fuzz every decoder and the oracles (G2-T4, G2b · E8, G4 · S10, G6 · S10)
+    name: fuzz every decoder and the oracles (G2-T4, G2b · E8, G4 · S10, G6 · S10, G7 · S6)
     # G2's exit criterion: "fuzz target in CI". One libFuzzer target per Codec::decode — fifteen
     # today, the table in scripts/fuzz.sh — on the dated nightly pinned in
     # fuzz/rust-toolchain.toml. G4 · S10 adds three oracle targets: the deploy path and the gas
     # path, the interpreter against its reference, and parallel validation against sequential.
     # G6 · S10 adds a fourth: the consensus core under schedules the fuzzer chooses, held to the
-    # simulator's invariants. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
+    # simulator's invariants. G7 · S6 adds a fifth: parallel validation against sequential on the
+    # economy's fees, slashes and parameter changes. fuzz/ is its own Cargo workspace, so the 1.88 pin and the
     # reproducible build are untouched. What each step proves: fuzz/README.md.
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
-      # Per target. Nineteen targets (fifteen decoders, four oracles), so ≈ 19 minutes of fuzzing
+      # Per target. Twenty targets (fifteen decoders, five oracles), so ≈ 20 minutes of fuzzing
       # after the build. A smoke run on every
       # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
       HUX_FUZZ_SECONDS: 60

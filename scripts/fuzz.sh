@@ -71,6 +71,7 @@ ORACLES=(
   "vm_validate|vm::validate|$VM_VECTORS|$VM_CANARY|vm_validate:accepted"
   "vm_execute|vm::execute|$VM_VECTORS|$VM_CANARY|vm_execute:exited"
   "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
+  "economy_block|economy::block|fuzz/seeds/economy_block/*.hex|fuzz/seeds/economy_block/*.hex|economy_block:valid"
   "consensus_sim|consensus::sim|fuzz/seeds/consensus_sim/*.hex|fuzz/seeds/consensus_sim/*.hex|consensus_sim:decided"
 )
 

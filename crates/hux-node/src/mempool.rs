@@ -1,8 +1,11 @@
 //! The v1 mempool — **G6 · S6**
-//! ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D12, D25).
+//! ([plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D12, D25), with the
+//! economy's two exceptions from **G7 · S6**
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D17).
 //!
 //! Linear: transactions are admitted in the order they arrive, held first-in first-out, and
-//! offered to the proposer in that order. Everything a peer can make the pool hold is bounded.
+//! offered to the proposer in that order, slashes and parameter changes first. Everything a peer
+//! can make the pool hold is bounded.
 //!
 //! # Admission
 //!
@@ -12,7 +15,7 @@
 //! |---|---|
 //! | canonical, bounded decode | [`Refusal::Undecodable`] |
 //! | a transaction already pooled, by `TxId` | [`Refusal::Duplicate`] |
-//! | the caps: [`Caps::transactions`] and [`Caps::bytes`] of encodings | [`Refusal::Full`] |
+//! | the caps: [`Caps::transactions`] and [`Caps::bytes`] of encodings, unless the transaction is fee-exempt (below) | [`Refusal::Full`] |
 //! | a nullifier or created commitment a pooled transaction already claims | [`Refusal::Conflict`] |
 //! | the STF's `validate` against the tip's state, under the ledger's authority, which checks a slash's evidence and a quorum (G7 · S4, S5), and under the parameters in force at the tip (S5) | [`Refusal::Invalid`] |
 //!
@@ -22,16 +25,41 @@
 //! the claims are what make the pool's contents a set the ledger accepts together.
 //!
 //! **Full refuses the newest**, and evicts nothing to make room: the order stays first-in
-//! first-out, and no one can push others out. (Fees and priority come with the economy.)
+//! first-out, and no one can push others out.
+//!
+//! **The fee is a floor, not a priority** (owner's decision, G7 · S6). Admission requires a
+//! transaction to pay at least its fee at the price in force (the STF's check 9), and nothing
+//! more: the pool does not order by fee. Every fee is burned and v1 pays proposers nothing, so a
+//! proposer gains nothing from fee order, while fee priority would bring replacement and eviction
+//! rules, each a way for one sender to push out another's. Priority by fee is for after v1.
+//!
+//! # Slashes and parameter changes
+//!
+//! A slash (`LogicProof` kind 4) and a parameter change (kind 5) owe no fee, so nothing prices
+//! them out of a block; and they must not be crowded out of the pool either, or anyone could
+//! hold off a slash or a quorum's change by keeping the pool full of cheap payments. So
+//! (owner's decision, G7 · S6) such a transaction, [`hux_state::stf::is_fee_exempt`]:
+//!
+//! - **is held outside the caps**: the caps are not checked for it, and it does not count
+//!   towards them, so it neither is refused as `Full` nor takes a payment's room;
+//! - **is offered first**: [`Mempool::select`] takes the pooled exempt transactions, in arrival
+//!   order, before any other.
+//!
+//! **Still bounded.** Every other step applies to it, the STF's above all: a slash is admitted
+//! only if its evidence convicts a validator under the chain's authority and its bond is live, a
+//! change only with its quorum. A valid one spends exactly one bond or the parameters (check 3),
+//! and its nullifier is claimed, so the pool holds at most one slash per validator and one
+//! parameter change: at most *n* + 1 exempt transactions over the caps, for a set of *n*.
+//! Claiming exemption without earning it buys a refusal, not room.
 //!
 //! **Validated against the tip only**, so a transaction spending another pooled transaction's
 //! output is refused: no chains within the pool in v1.
 //!
 //! # Selection, and after a commit
 //!
-//! [`Mempool::select`] takes transactions first-in first-out while their summed computed weight
-//! stays within the block limits (the ledger's own `check_limits`), skipping, not stopping at, one
-//! that does not fit. [`Mempool::committed`] removes a committed block's transactions and
+//! [`Mempool::select`] takes the exempt transactions, then the others, each first-in first-out,
+//! while their summed computed weight stays within the block limits (the ledger's own
+//! `check_limits`), skipping, not stopping at, one that does not fit. [`Mempool::committed`] removes a committed block's transactions and
 //! validates every other one again against the new tip: one that no longer is valid (an input the
 //! block spent, an output the block created first) is evicted with its reason, and its claims are
 //! released.
@@ -51,7 +79,7 @@ use hux_state::{
     ledger::Ledger,
     params::WeightTotals,
     state::PendingState,
-    stf::{StfError, check_limits, computed_weight, validate_under},
+    stf::{StfError, check_limits, computed_weight, is_fee_exempt, validate_under},
     store::StateStore,
 };
 use hux_types::{
@@ -59,7 +87,8 @@ use hux_types::{
     consensus::{Block, Nullifier, ResourceCommitment, Transaction, TxId, TxWeight},
 };
 
-/// The pool's bounds (D12).
+/// The pool's bounds (D12), on every transaction but a fee-exempt one (G7 · S6; see the module
+/// documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     /// The most transactions held.
@@ -124,6 +153,8 @@ struct Entry {
     bytes: usize,
     /// Its weight as the block-limit check computes it.
     weight: TxWeight,
+    /// A slash or a parameter change: outside the caps, and offered first (G7 · S6).
+    exempt: bool,
 }
 
 impl Entry {
@@ -140,11 +171,15 @@ impl Entry {
 #[derive(Debug)]
 pub struct Mempool {
     caps: Caps,
-    /// Arrival order.
+    /// Arrival order, of every pooled transaction.
     order: VecDeque<TxId>,
     entries: HashMap<TxId, Entry>,
     claims: BTreeMap<Claim, TxId>,
+    /// Bytes of every pooled encoding.
     bytes: usize,
+    /// The transactions and bytes the caps bound: those of the transactions not exempt.
+    capped: usize,
+    capped_bytes: usize,
 }
 
 /// What a commit did to the pool.
@@ -164,10 +199,12 @@ impl Mempool {
             entries: HashMap::new(),
             claims: BTreeMap::new(),
             bytes: 0,
+            capped: 0,
+            capped_bytes: 0,
         }
     }
 
-    /// Transactions held.
+    /// Transactions held, exempt ones included.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -176,7 +213,7 @@ impl Mempool {
         self.entries.is_empty()
     }
 
-    /// Bytes of transaction encodings held.
+    /// Bytes of transaction encodings held, exempt ones included.
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -202,18 +239,23 @@ impl Mempool {
         if self.entries.contains_key(&id) {
             return Err(Refusal::Duplicate);
         }
-        if self.entries.len() >= self.caps.transactions
-            || self.bytes + bytes.len() > self.caps.bytes
+        // Exempt by its claim alone, before anything is verified: the STF below admits it only
+        // if it is the slash or the change it claims to be (see the module documentation).
+        let exempt = is_fee_exempt(&tx);
+        if !exempt
+            && (self.capped >= self.caps.transactions
+                || self.capped_bytes + bytes.len() > self.caps.bytes)
         {
             return Err(Refusal::Full {
-                transactions: self.entries.len(),
-                bytes: self.bytes,
+                transactions: self.capped,
+                bytes: self.capped_bytes,
             });
         }
         let entry = Entry {
             weight: TxWeight::default(),
             bytes: bytes.len(),
             tx,
+            exempt,
         };
         if let Some((what, by)) = entry
             .claims()
@@ -234,13 +276,18 @@ impl Mempool {
             self.claims.insert(claim, id);
         }
         self.bytes += entry.bytes;
+        if !entry.exempt {
+            self.capped += 1;
+            self.capped_bytes += entry.bytes;
+        }
         self.order.push_back(id);
         self.entries.insert(id, entry);
         Ok(id)
     }
 
-    /// The transactions for a proposal: first-in first-out, each one whose weight keeps the
-    /// block within its limits, skipping one that does not fit.
+    /// The transactions for a proposal: the exempt ones, then the others, each first-in
+    /// first-out, each one whose weight keeps the block within its limits, skipping one that does
+    /// not fit.
     ///
     /// Under the block limits in force at `ledger`'s tip, which the proposal is checked under.
     pub fn select<S: StateStore>(
@@ -251,8 +298,14 @@ impl Mempool {
         let limits = &params.block_limits;
         let mut totals = WeightTotals::default();
         let mut chosen = Vec::new();
-        for id in &self.order {
-            let entry = &self.entries[id];
+        // Two passes over one order: the exempt first (G7 · S6), then the rest.
+        let exempt_first = [true, false].into_iter().flat_map(|exempt| {
+            self.order
+                .iter()
+                .map(|id| &self.entries[id])
+                .filter(move |entry| entry.exempt == exempt)
+        });
+        for entry in exempt_first {
             let Some(next) = totals.checked_add(&entry.weight) else {
                 continue;
             };
@@ -312,6 +365,10 @@ impl Mempool {
             self.claims.remove(&claim);
         }
         self.bytes -= entry.bytes;
+        if !entry.exempt {
+            self.capped -= 1;
+            self.capped_bytes -= entry.bytes;
+        }
         self.order.retain(|o| o != id);
         true
     }

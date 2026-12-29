@@ -43,7 +43,7 @@ use hux_network::{
     transport::socket::DatagramFilter,
 };
 use hux_signer::VoteSigner;
-use hux_state::{ledger::Ledger, store::StateStore};
+use hux_state::{ledger::Ledger, params::LedgerParams, store::StateStore};
 use hux_types::consensus::{Block, BlockId, Evidence, TxId};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -110,6 +110,7 @@ enum Command {
     Evidence(oneshot::Sender<Result<Vec<Evidence>, String>>),
     InvalidProposals(oneshot::Sender<Result<Vec<InvalidProposal>, String>>),
     Metrics(oneshot::Sender<Report>),
+    Parameters(oneshot::Sender<Result<LedgerParams, String>>),
     Stop,
 }
 
@@ -251,6 +252,19 @@ where
         rx.await.map_err(|_| NodeFault::Lost)
     }
 
+    /// The parameters in force at the validator's tip: those its next block is checked under,
+    /// and its mempool judges by (G7 · S6). A parameter change is in force here from the commit
+    /// of the block that includes it (G7-E4).
+    pub async fn parameters(&self) -> Result<LedgerParams, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Parameters(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await
+            .map_err(|_| NodeFault::Lost)?
+            .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+
     /// What this node's peer table says of `peer`: whether it is connected, or banned.
     pub async fn peer_state(&self, peer: PeerId) -> Result<PeerState, NodeFault> {
         Ok(self.node.peer_state(peer).await?)
@@ -350,6 +364,10 @@ where
                     }
                     Some(Command::Metrics(reply)) => {
                         let _ = reply.send(self.engine.meter().report());
+                    }
+                    Some(Command::Parameters(reply)) => {
+                        let parameters = self.engine.ledger().parameters();
+                        let _ = reply.send(parameters.map_err(|e| e.to_string()));
                     }
                     Some(Command::Stop) | None => break,
                 },

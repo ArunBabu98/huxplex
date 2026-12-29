@@ -112,6 +112,22 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - `builder::change_parameters`. **G7-E4** in the ledger (`hux-state/tests/parameters.rs`) and
     through consensus in the engine harness: the block that includes a change is checked under the
     old values, the next under the new; a lowered block limit binds the next block.
+- **S6 · the node and the economy** (D17, the owner's two decisions):
+  - `stf::is_fee_exempt`: the one test, kind 4 or 5, by which check 9 waives the fee and the
+    mempool lifts its caps, so the two cannot disagree.
+  - `Validator::parameters`: the parameters in force at a running validator's tip.
+  - **The live cluster pays fees, slashes and changes a parameter**
+    (`g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter`, `hux-node/tests/gate.rs`):
+    on a chain bonded at genesis and pricing gas at 1, beside G6-T1's two-faced validator,
+    payments burn their fees, the adversary's bond burns, and the three honest validators raise
+    the price to 2. From the next block it is in force on every node; a payment at the old price
+    is refused everywhere, and payments at the new one commit. Each ledger, recounted, agrees: one
+    slash, one change, each payment paying the price in force at its height. 15 of 15 runs, and 15
+    of 15 beside eight CPU burners. The node fixture's `Chain::economy`, `fee_coin`, `pay_fee`.
+  - **The `economy_block` fuzz target**, a fifth oracle: parallel validation against sequential,
+    and a proposal against sequential application, on blocks assembled from signed fees, slashes
+    and parameter changes, valid and refused, on a governed chain at genesis or after a committed
+    change. Three seeds, each a valid block holding a slash and a change, reach its canary.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -154,6 +170,13 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   stale values. `selection_is_fifo_within_the_block_limits` now puts its tight limits on the
   ledger instead of the pool (the pool no longer has any); a new test fills a pool to governed
   block limits.
+- **Slashes and parameter changes are held outside the mempool's caps and proposed first**
+  (G7 · S6, D17; the owner's decision). Neither owes a fee, so a pool kept full of payments was
+  the one way left to hold either off. A fee-exempt transaction is neither refused as `Full` nor
+  counted towards the caps, and `Mempool::select` takes the exempt ones, in arrival order, before
+  any other. Every other admission step applies, so at most one slash per validator and one
+  change are pooled. `Refusal::Full` reports the capped transactions and bytes. **The fee is a
+  floor, not a priority** (the owner's other decision): the pool stays first-in first-out.
 - **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
   encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
   its slot, `(height, round, tag, offender)`.

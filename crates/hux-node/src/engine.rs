@@ -62,6 +62,8 @@
 //!   whichever node builds it, so the network's copies are one; a second piece of evidence
 //!   against the same validator claims the same nullifier and is refused. On opening, the kept
 //!   evidence is slashed again, in case a crash lost the mempool before its slash was included.
+//!   A full mempool never refuses it: a slash is held outside the caps and proposed before any
+//!   payment (G7 · S6, plan D17), so no flood of payments can hold it off.
 //!
 //! # Fetching a body (D26, D39)
 //!
@@ -1502,7 +1504,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// Submits the slash `evidence` calls for, if its offender's bond is still live: built,
     /// admitted to the mempool and published (see the module documentation). A refusal by the
     /// mempool is not an error: the same slash may already be pooled from another node, or
-    /// another slash of the same bond. The liveness check is a saving, not a guard: a slash of a
+    /// another slash of the same bond. (Never `Full`: the caps do not apply to a slash, S6.) The liveness check is a saving, not a guard: a slash of a
     /// burned bond is refused by the mempool anyway (`InputNotLive`), after building it and
     /// verifying its evidence.
     fn slash(&mut self, evidence: &Evidence) -> Result<(), EngineError> {

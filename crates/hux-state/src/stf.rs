@@ -335,6 +335,24 @@ fn has_program_input(tx: &Transaction) -> bool {
         .any(|proof| matches!(proof, LogicProof::Program { .. }))
 }
 
+/// Whether `tx` claims to be one of the two transactions that owe no fee: a slash, which carries
+/// evidence (`LogicProof` kind 4), or a parameter change, which carries a quorum (kind 5). An
+/// owner's decision, G7 · S5: either is authorised by its evidence or its quorum, not paid for,
+/// so no price a quorum sets can stop either.
+///
+/// A *claim* only: whether the evidence convicts or the quorum is met is the rest of
+/// validation's. Check 3 holds a transaction that claims it to the one shape each may take (one
+/// input; for a slash nothing created and nothing signed, for a change one output and one witness
+/// per signer), so a *valid* exempt transaction spends exactly one bond or the parameters. Check
+/// 9 waives the fee by this test, and the mempool (G7 · S6) keeps such a transaction outside its
+/// caps by it: the one definition, so the two cannot disagree on what is exempt.
+pub fn is_fee_exempt(tx: &Transaction) -> bool {
+    tx.body
+        .proofs
+        .iter()
+        .any(|proof| matches!(proof, LogicProof::Evidence(_) | LogicProof::Quorum { .. }))
+}
+
 /// Whether `totals` (one transaction's weight, or a block's sum) is within `limits`, each
 /// dimension and the scalar.
 pub fn check_limits(
@@ -454,7 +472,9 @@ pub fn validate_with(
     }
     // A slash or a parameter change is authorised by its evidence or its quorum, not paid for:
     // it owes no fee, so no price a quorum sets can stop either (owner's decision, G7 · S5).
-    let exempt = slashes || quorum_signers.is_some();
+    // The one definition, which the mempool shares (G7 · S6); here it is exactly
+    // `slashes || quorum_signers.is_some()`.
+    let exempt = is_fee_exempt(tx);
 
     // 4. No repeats.
     if let Some(input) = first_repeat(&body.consumed) {
