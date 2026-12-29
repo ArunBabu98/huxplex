@@ -30,7 +30,7 @@
 //! |---|---|
 //! | S2 · the guard: what to answer, as a pure function | [`guard`] |
 //! | S2 · the signer on its own redb log | [`store`] |
-//! | S2 · vote keys per chain and epoch, for the offline machine | [`keygen`] |
+//! | S2 · vote keys per chain and epoch, for the offline machine; G7 · S1 · the identity and `Transaction` keys | [`keygen`] |
 
 pub mod guard;
 pub mod keygen;

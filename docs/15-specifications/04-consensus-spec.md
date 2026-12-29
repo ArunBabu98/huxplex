@@ -78,6 +78,8 @@ ValidatorRegistration = suite: (u32 role = Identity, u16 version)
                       ‖ identity: (scheme: u16 ‖ len ‖ bytes)
                       ‖ chain: ChainName ‖ epoch_heights: varint u64 (≥ 1)
                       ‖ transport: [u8; 32]                          (the validator's PeerId)
+                      ‖ tx_suite: (u32 role = Transaction, u16 version)          (G7 · S1)
+                      ‖ tx_key: (scheme: u16 ‖ len ‖ bytes)     (none of the vote keys; G7 · S1)
                       ‖ vote_suite: (u32 role = QuorumCert, u16 version)
                       ‖ vote_keys: len ‖ (scheme: u16 ‖ len ‖ bytes)…   (1..=256, none twice)
                       ‖ sig: (scheme: u16 ‖ len ‖ bytes)
@@ -91,8 +93,11 @@ ChainSpec             = network: u8 ‖ chain: ChainName ‖ epoch_heights: vari
   which key may sign which heights on which chain, and a registration cannot be moved into
   another chain's spec. Votes name no chain, so without this a `nil` vote (the all-zero
   `BlockId` on every chain) would replay onto another chain on the same network.
-- A chain spec refuses a vote key that appears twice, in one registration or across two, and a
-  registration whose chain or `epoch_heights` differs from the spec's. The network is the
+- A registration binds one **`Transaction` key** (G7 · S1; ADR-0027 §6): the validator's witness
+  on a parameter change. It may not be one of its own vote keys.
+- A chain spec refuses a vote key that appears twice, in one registration or across two, any key
+  (vote or `Transaction`) that two validators register, and a registration whose chain or
+  `epoch_heights` differs from the spec's. The network is the
   spec's; a registration's signature is checked under that network's context.
 - Structure is checked whenever a registration or spec is built or decoded (one function each);
   the SLH-DSA signature is checked by the validator set (`hux-consensus`), with a named refusal.

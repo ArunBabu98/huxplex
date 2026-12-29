@@ -1,6 +1,9 @@
 //! Validator identity, registration and the chain spec — **G6 · S1**
 //! ([ADR-0026](../../../../docs/adr/0026-g6-consensus-foundations.md) §3, §6 and its first
-//! amendment; [plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D3, D6).
+//! amendment; [plan](../../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D3, D6), and
+//! the registration's `Transaction` key, **G7 · S1**
+//! ([ADR-0027](../../../../docs/adr/0027-g7-economy-and-devnet-foundations.md) §6;
+//! [plan](../../../../docs/18-implementation-plan/09-g7-devnet.md) D7).
 //!
 //! # Who a validator is
 //!
@@ -24,6 +27,21 @@
 //! replay onto another chain sharing the network. Naming the chain keeps a registration from
 //! being moved into another chain's spec. The [`ChainSpec`] refuses a vote key that appears twice.
 //!
+//! # The `Transaction` key (G7)
+//!
+//! A registration also binds one ML-DSA-44 **`Transaction` key** (ADR-0027 §6; open item 1 of
+//! the outstanding work). It is the validator's key for its own transactions: its witness on a
+//! parameter change, which a quorum of registered `Transaction` keys must sign (ADR-0027 §4).
+//! It is not a vote key, and the structural checks keep it apart from them: a registration whose
+//! `Transaction` key is also one of its vote keys is refused, and a chain spec refuses any key
+//! that two validators register, whatever role each gives it. Otherwise one signature could count
+//! for two validators, or one key sign under two roles.
+//!
+//! Adding the key changed the registration's layout (G7 · S1). The signing context stays
+//! `validator:registration:v1`: no registration was ever deployed under the G6 layout, and a G6
+//! registration cannot decode as a G7 one, because its vote suite stands where the `Transaction`
+//! suite must be (pinned by `a_g6_registration_does_not_decode`).
+//!
 //! # The chain spec
 //!
 //! The v1 validator set is static (ADR-0026 §6): a [`ChainSpec`] lists every registration, in
@@ -40,7 +58,7 @@
 //! not checked at decode**: verifying an SLH-DSA signature is the validator set's step
 //! (`hux-consensus`), with a named refusal, as a transaction's witnesses are the ledger's.
 //!
-//! # Layout — new at G6, pinned by golden vectors in `tests/consensus/`
+//! # Layout — new at G6, the `Transaction` key added at G7; pinned by golden vectors in `tests/consensus/`
 //!
 //! ```text
 //! ChainName             = len ‖ bytes                          ([a-z0-9-], 1..=64 bytes)
@@ -48,6 +66,9 @@
 //!                       ‖ identity: (scheme: u16 ‖ len ‖ bytes)        (the suite's scheme)
 //!                       ‖ chain: ChainName ‖ epoch_heights: varint u64 (≥ 1)
 //!                       ‖ transport: [u8; 32]                          (the validator's PeerId)
+//!                       ‖ tx_suite: (u32 role = Transaction, u16 version)
+//!                       ‖ tx_key: (scheme: u16 ‖ len ‖ bytes)          (the tx suite's scheme;
+//!                                                                       none of the vote keys)
 //!                       ‖ vote_suite: (u32 role = QuorumCert, u16 version)
 //!                       ‖ vote_keys: len ‖ (scheme: u16 ‖ len ‖ bytes)…
 //!                                       (1..=256 keys, each the vote suite's scheme, none twice)
@@ -194,6 +215,19 @@ pub enum RegistrationFault {
     },
     #[error("vote key {index} repeats vote key {first}")]
     DuplicateVoteKey { first: usize, index: usize },
+    #[error("the transaction suite has role {0:?}; the bound key is a Transaction key")]
+    WrongTxSuiteRole(SigRole),
+    #[error("the transaction suite resolves to no signature scheme")]
+    UnsupportedTxSuite,
+    #[error("the Transaction key is {actual:?}; the transaction suite signs with {expected:?}")]
+    TxKeySchemeMismatch {
+        expected: SignatureSchemeId,
+        actual: SignatureSchemeId,
+    },
+    #[error("the Transaction key is {actual} bytes; {expected} expected")]
+    TxKeyLength { expected: usize, actual: usize },
+    #[error("the Transaction key is also vote key {index}; one key signs under one role")]
+    TxKeyIsVoteKey { index: usize },
 }
 
 /// Why a registration could not be signed: it is malformed, or signing failed.
@@ -217,6 +251,10 @@ pub struct RegistrationTerms {
     /// The validator's transport `PeerId` (`SHAKE-256(transport_pk)[..32]`), the peer it gossips
     /// as. Raw bytes here, because `hux-network`, which defines `PeerId`, sits above this crate.
     pub transport: Hash32,
+    /// The `Transaction` key's descriptor: `(Transaction, version)` (ADR-0027 §6).
+    pub tx_suite: AlgoSuite,
+    /// The validator's public `Transaction` key: its witness on a parameter change (ADR-0027 §4).
+    pub tx_key: PublicKey,
     /// The vote keys' descriptor: `(QuorumCert, version)`. A vote verifies only under this suite.
     pub vote_suite: AlgoSuite,
     /// `vote_keys[e]` is the public `QuorumCert` key for key epoch `e`.
@@ -248,6 +286,13 @@ struct RegistrationWire {
     transport: Hash32,
     #[serde(
         serialize_with = "wire::suite::serialize",
+        deserialize_with = "wire::suite::transaction"
+    )]
+    tx_suite: AlgoSuite,
+    #[serde(with = "wire::public_key")]
+    tx_key: PublicKey,
+    #[serde(
+        serialize_with = "wire::suite::serialize",
         deserialize_with = "wire::suite::quorum_cert"
     )]
     vote_suite: AlgoSuite,
@@ -268,6 +313,10 @@ struct RegistrationBody<'a> {
     epoch_heights: u64,
     transport: Hash32,
     #[serde(serialize_with = "wire::suite::serialize")]
+    tx_suite: &'a AlgoSuite,
+    #[serde(serialize_with = "wire::public_key::serialize")]
+    tx_key: &'a PublicKey,
+    #[serde(serialize_with = "wire::suite::serialize")]
     vote_suite: &'a AlgoSuite,
     #[serde(serialize_with = "wire::public_keys::serialize")]
     vote_keys: &'a [PublicKey],
@@ -280,6 +329,8 @@ fn body_bytes(identity: &PublicKey, terms: &RegistrationTerms) -> Vec<u8> {
         chain: &terms.chain,
         epoch_heights: terms.epoch_heights,
         transport: terms.transport,
+        tx_suite: &terms.tx_suite,
+        tx_key: &terms.tx_key,
         vote_suite: &terms.vote_suite,
         vote_keys: &terms.vote_keys,
     })
@@ -324,6 +375,26 @@ pub fn check_registration(
     if terms.epoch_heights == 0 {
         return Err(F::ZeroEpochHeights);
     }
+    if terms.tx_suite.role != SigRole::Transaction {
+        return Err(F::WrongTxSuiteRole(terms.tx_suite.role));
+    }
+    let tx_scheme = terms
+        .tx_suite
+        .signature_scheme()
+        .map_err(|_| F::UnsupportedTxSuite)?;
+    if terms.tx_key.scheme != tx_scheme {
+        return Err(F::TxKeySchemeMismatch {
+            expected: tx_scheme,
+            actual: terms.tx_key.scheme,
+        });
+    }
+    let tx_key_len = key_len(tx_scheme).ok_or(F::UnsupportedTxSuite)?;
+    if terms.tx_key.bytes.len() != tx_key_len {
+        return Err(F::TxKeyLength {
+            expected: tx_key_len,
+            actual: terms.tx_key.bytes.len(),
+        });
+    }
     if terms.vote_suite.role != SigRole::QuorumCert {
         return Err(F::WrongVoteSuiteRole(terms.vote_suite.role));
     }
@@ -358,6 +429,11 @@ pub fn check_registration(
             return Err(F::DuplicateVoteKey { first, index });
         }
         seen.insert(&key.bytes, index);
+    }
+    // After the vote keys, so a duplicate among them is named as such first. Compared by bytes, as
+    // the chain spec compares keys: one byte string is one key, whatever scheme it is labelled.
+    if let Some(&index) = seen.get(terms.tx_key.bytes.as_slice()) {
+        return Err(F::TxKeyIsVoteKey { index });
     }
     if sig_scheme != scheme {
         return Err(F::SignatureSchemeMismatch {
@@ -449,6 +525,8 @@ impl From<ValidatorRegistration> for RegistrationWire {
             chain: r.terms.chain,
             epoch_heights: r.terms.epoch_heights,
             transport: r.terms.transport,
+            tx_suite: r.terms.tx_suite,
+            tx_key: r.terms.tx_key,
             vote_suite: r.terms.vote_suite,
             vote_keys: r.terms.vote_keys,
             sig: r.sig,
@@ -465,6 +543,8 @@ impl TryFrom<RegistrationWire> for ValidatorRegistration {
             chain: w.chain,
             epoch_heights: w.epoch_heights,
             transport: w.transport,
+            tx_suite: w.tx_suite,
+            tx_key: w.tx_key,
             vote_suite: w.vote_suite,
             vote_keys: w.vote_keys,
         };
@@ -508,6 +588,8 @@ pub enum ChainSpecFault {
     SharedTransport { first: usize, index: usize },
     #[error("validator {index} registers a vote key validator {first} also registers")]
     SharedVoteKey { first: usize, index: usize },
+    #[error("validator {index}'s Transaction key is a key validator {first} also registers")]
+    SharedTransactionKey { first: usize, index: usize },
 }
 
 /// The chain spec: the network, the chain's name, its key epochs and its static validator set
@@ -552,7 +634,10 @@ pub fn check_spec(
         return Err(F::NotAscending { index });
     }
     let mut transports: BTreeMap<Hash32, usize> = BTreeMap::new();
-    let mut vote_keys: BTreeMap<&[u8], usize> = BTreeMap::new();
+    // Every key any validator registers, vote or Transaction, and who registered it first. One
+    // map for both roles: a key registered twice under any roles lets one signature count for
+    // two validators (a vote key), or two validators in one quorum (a Transaction key).
+    let mut keys: BTreeMap<&[u8], usize> = BTreeMap::new();
     for (index, v) in validators.iter().enumerate() {
         let terms = v.terms();
         if terms.chain != *chain {
@@ -566,13 +651,17 @@ pub fn check_spec(
         }
         transports.insert(terms.transport, index);
         // A registration has no key twice (its own check), so any repeat here is across two.
+        if let Some(&first) = keys.get(terms.tx_key.bytes.as_slice()) {
+            return Err(F::SharedTransactionKey { first, index });
+        }
         let own: BTreeSet<&[u8]> = terms.vote_keys.iter().map(|k| k.bytes.as_slice()).collect();
         for key in own {
-            if let Some(&first) = vote_keys.get(key) {
+            if let Some(&first) = keys.get(key) {
                 return Err(F::SharedVoteKey { first, index });
             }
-            vote_keys.insert(key, index);
+            keys.insert(key, index);
         }
+        keys.insert(&terms.tx_key.bytes, index);
     }
     Ok(())
 }

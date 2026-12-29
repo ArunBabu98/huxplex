@@ -1,6 +1,9 @@
 //! **G6 · S1** — validator identity, registration and the chain spec
 //! ([ADR-0026](../../../docs/adr/0026-g6-consensus-foundations.md) §3, §6 and its first amendment;
-//! [plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D3, D6, D20).
+//! [plan](../../../docs/18-implementation-plan/08-g6-qbft-consensus.md) D3, D6, D20); and **G7 ·
+//! S1**, the registration's `Transaction` key
+//! ([ADR-0027](../../../docs/adr/0027-g7-economy-and-devnet-foundations.md) §6;
+//! [plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D7).
 //!
 //! | Property | Tests |
 //! |---|---|
@@ -11,9 +14,11 @@
 //! | a full registration fits its codec bound | `a_maximal_registration_fits_its_bound` |
 //! | a chain spec's order and id do not depend on the caller | `a_chain_spec_sorts_and_its_id_is_order_free` |
 //! | every chain-spec fault is refused by name | `each_chain_spec_fault_is_refused_by_name` |
+//! | the `Transaction` key: refused by name if malformed or a vote key, and no key in two registrations | `each_transaction_key_fault_is_refused_by_name`, `a_key_in_two_registrations_is_refused_whatever_its_role` |
+//! | a G6-layout registration does not decode as a G7 one | `a_g6_registration_does_not_decode` |
 //! | the id moves with every field | `the_chain_spec_id_moves_with_every_field` |
 //! | encodings are canonical and decoders do not panic | `round_trip_and_canonical`, `random_bytes_never_panic` |
-//! | freeze (D20) | `g6_v1_golden_encodings` |
+//! | freeze (D20), re-pinned at G7 · S1 for the `Transaction` key | `registration_and_chain_spec_golden_encodings` |
 
 use std::sync::OnceLock;
 
@@ -47,6 +52,10 @@ fn vote_suite() -> AlgoSuite {
     AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1)
 }
 
+fn tx_suite() -> AlgoSuite {
+    AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1)
+}
+
 /// Validator `n`'s SLH-DSA identity keypair, from a fixed seed.
 fn identity(n: u8) -> Keypair {
     Keypair::generate_from_seed(SignatureSchemeId::SlhDsa128s, &[n; 48]).unwrap()
@@ -55,6 +64,15 @@ fn identity(n: u8) -> Keypair {
 /// Validator `n`'s vote key for epoch `e`, from a fixed seed.
 fn vote_key(n: u8, e: u8) -> PublicKey {
     Keypair::generate(SignatureSchemeId::Dilithium2, [n.wrapping_mul(16) ^ e; 32])
+        .unwrap()
+        .public_key()
+        .clone()
+}
+
+/// Validator `n`'s `Transaction` key, from a fixed seed no vote key here uses (vote seeds are
+/// `n·16 ⊕ e`, all below `0xA0` for the validators these tests build).
+fn tx_key(n: u8) -> PublicKey {
+    Keypair::generate(SignatureSchemeId::Dilithium2, [0xE0 ^ n; 32])
         .unwrap()
         .public_key()
         .clone()
@@ -70,6 +88,8 @@ fn terms(n: u8, keys: u8) -> RegistrationTerms {
         chain: chain(),
         epoch_heights: EPOCH,
         transport: [0xA0 ^ n; 32],
+        tx_suite: tx_suite(),
+        tx_key: tx_key(n),
         vote_suite: vote_suite(),
         vote_keys: (0..keys).map(|e| vote_key(n, e)).collect(),
     }
@@ -149,6 +169,10 @@ fn a_registration_verifies_only_as_signed() {
         },
         RegistrationTerms {
             transport: [0xFF; 32],
+            ..terms(1, 3)
+        },
+        RegistrationTerms {
+            tx_key: tx_key(9),
             ..terms(1, 3)
         },
         RegistrationTerms {
@@ -279,6 +303,10 @@ struct Shadow {
     epoch_heights: u64,
     transport: [u8; 32],
     #[serde(serialize_with = "wire::suite::serialize")]
+    tx_suite: AlgoSuite,
+    #[serde(serialize_with = "wire::public_key::serialize")]
+    tx_key: PublicKey,
+    #[serde(serialize_with = "wire::suite::serialize")]
     vote_suite: AlgoSuite,
     #[serde(serialize_with = "wire::public_keys::serialize")]
     vote_keys: Vec<PublicKey>,
@@ -295,6 +323,8 @@ impl Shadow {
             chain: t.chain.as_str().to_owned(),
             epoch_heights: t.epoch_heights,
             transport: t.transport,
+            tx_suite: t.tx_suite,
+            tx_key: t.tx_key.clone(),
             vote_suite: t.vote_suite,
             vote_keys: t.vote_keys.clone(),
             sig: r.sig().clone(),
@@ -315,6 +345,8 @@ fn named_fault(shadow: &Shadow) -> RegistrationFault {
         chain,
         epoch_heights: shadow.epoch_heights,
         transport: shadow.transport,
+        tx_suite: shadow.tx_suite,
+        tx_key: shadow.tx_key.clone(),
         vote_suite: shadow.vote_suite,
         vote_keys: shadow.vote_keys.clone(),
     };
@@ -374,6 +406,30 @@ fn decode_refuses_what_sign_refuses() {
         ),
         (
             Shadow {
+                tx_suite: vote_suite(),
+                ..good.clone()
+            },
+            F::WrongTxSuiteRole(SigRole::QuorumCert),
+        ),
+        (
+            Shadow {
+                tx_key: identity(2).public_key().clone(),
+                ..good.clone()
+            },
+            F::TxKeySchemeMismatch {
+                expected: SignatureSchemeId::Dilithium2,
+                actual: SignatureSchemeId::SlhDsa128s,
+            },
+        ),
+        (
+            Shadow {
+                tx_key: good.vote_keys[0].clone(),
+                ..good.clone()
+            },
+            F::TxKeyIsVoteKey { index: 0 },
+        ),
+        (
+            Shadow {
                 identity: vote_key(1, 0),
                 ..good.clone()
             },
@@ -406,6 +462,163 @@ fn decode_refuses_what_sign_refuses() {
         );
         assert_eq!(named_fault(&shadow), expected);
     }
+}
+
+#[test]
+fn each_transaction_key_fault_is_refused_by_name() {
+    use RegistrationFault as F;
+    let id = identity(1);
+    let sign = |t: RegistrationTerms| ValidatorRegistration::sign(&id, Network::Testnet, t);
+
+    // The descriptor must be a Transaction one: a vote or identity descriptor binds no
+    // Transaction key, whatever the key is.
+    for role in [SigRole::QuorumCert, SigRole::Identity, SigRole::Governance] {
+        assert_eq!(
+            fault(sign(RegistrationTerms {
+                tx_suite: AlgoSuite::new(role, SuiteVersion::V1),
+                ..terms(1, 2)
+            })),
+            F::WrongTxSuiteRole(role)
+        );
+    }
+    // The key must be the suite's scheme, at its length.
+    assert_eq!(
+        fault(sign(RegistrationTerms {
+            tx_key: identity(2).public_key().clone(),
+            ..terms(1, 2)
+        })),
+        F::TxKeySchemeMismatch {
+            expected: SignatureSchemeId::Dilithium2,
+            actual: SignatureSchemeId::SlhDsa128s,
+        }
+    );
+    let mut short = tx_key(1);
+    short.bytes.pop();
+    assert_eq!(
+        fault(sign(RegistrationTerms {
+            tx_key: short,
+            ..terms(1, 2)
+        })),
+        F::TxKeyLength {
+            expected: 1312,
+            actual: 1311,
+        }
+    );
+    // And it must not be one of the registration's own vote keys: one key, one role.
+    for index in 0..2 {
+        let t = terms(1, 2);
+        assert_eq!(
+            fault(sign(RegistrationTerms {
+                tx_key: t.vote_keys[index].clone(),
+                ..t
+            })),
+            F::TxKeyIsVoteKey { index }
+        );
+    }
+    // A duplicate among the vote keys is named as that, even when the Transaction key repeats too.
+    let mut t = terms(1, 3);
+    t.vote_keys[2] = t.vote_keys[0].clone();
+    t.tx_key = t.vote_keys[0].clone();
+    assert_eq!(fault(sign(t)), F::DuplicateVoteKey { first: 0, index: 2 });
+
+    // The bound key is the one in the terms, readable back from the registration.
+    assert_eq!(registration(1).terms().tx_key, tx_key(1));
+    assert_eq!(registration(1).terms().tx_suite, tx_suite());
+}
+
+#[test]
+fn a_key_in_two_registrations_is_refused_whatever_its_role() {
+    use ChainSpecFault as F;
+    let new = |v: Vec<ValidatorRegistration>| ChainSpec::new(Network::Testnet, chain(), EPOCH, v);
+    let sign = |n: u8, t: RegistrationTerms| {
+        ValidatorRegistration::sign(&identity(n), Network::Testnet, t).unwrap()
+    };
+    // Positions are by ValidatorId, so find where each validator lands before naming indices.
+    let position = |regs: &[ValidatorRegistration], n: u8| {
+        let mut ids: Vec<ValidatorId> = regs.iter().map(|r| r.validator_id()).collect();
+        ids.sort();
+        ids.iter()
+            .position(|id| *id == ValidatorId::from_identity_key(identity(n).public_key()))
+            .unwrap()
+    };
+    let expect = |regs: Vec<ValidatorRegistration>, make: fn(usize, usize) -> ChainSpecFault| {
+        let (p1, p2) = (position(&regs, 1), position(&regs, 2));
+        let (first, index) = (p1.min(p2), p1.max(p2));
+        assert_eq!(new(regs), Err(make(first, index)));
+    };
+
+    // Two validators binding one Transaction key: one witness would count twice in a quorum.
+    let same_tx = sign(
+        2,
+        RegistrationTerms {
+            tx_key: tx_key(1),
+            ..terms(2, 1)
+        },
+    );
+    expect(vec![registration(1).clone(), same_tx], |first, index| {
+        F::SharedTransactionKey { first, index }
+    });
+
+    // One validator's Transaction key as another's vote key, in either order of the two: the
+    // later one in the spec is named, by the role it gives the key.
+    let tx_as_vote = sign(
+        2,
+        RegistrationTerms {
+            vote_keys: vec![tx_key(1)],
+            ..terms(2, 1)
+        },
+    );
+    let regs = vec![registration(1).clone(), tx_as_vote];
+    let (p1, p2) = (position(&regs, 1), position(&regs, 2));
+    let expected = if p1 < p2 {
+        F::SharedVoteKey {
+            first: p1,
+            index: p2,
+        }
+    } else {
+        F::SharedTransactionKey {
+            first: p2,
+            index: p1,
+        }
+    };
+    assert_eq!(new(regs), Err(expected));
+
+    let vote_as_tx = sign(
+        2,
+        RegistrationTerms {
+            tx_key: vote_key(1, 0),
+            ..terms(2, 1)
+        },
+    );
+    let regs = vec![registration(1).clone(), vote_as_tx];
+    let (p1, p2) = (position(&regs, 1), position(&regs, 2));
+    let expected = if p1 < p2 {
+        F::SharedTransactionKey {
+            first: p1,
+            index: p2,
+        }
+    } else {
+        F::SharedVoteKey {
+            first: p2,
+            index: p1,
+        }
+    };
+    assert_eq!(new(regs), Err(expected));
+
+    // The honest four, each with its own keys, are a spec.
+    assert!(new((1..=4).map(|n| registration(n).clone()).collect()).is_ok());
+}
+
+#[test]
+fn a_g6_registration_does_not_decode() {
+    // The registration as G6 pinned it, before the Transaction key: its vote suite (role
+    // QuorumCert) stands where the Transaction suite must be, so it is refused at decode, and no
+    // G6 registration can be read as a G7 one with a different meaning.
+    let g6 = golden("registration_g6.hex");
+    assert!(matches!(
+        ValidatorRegistration::decode(&g6),
+        Err(CodecError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -668,9 +881,11 @@ fn golden_spec() -> ChainSpec {
 }
 
 #[test]
-fn g6_v1_golden_encodings() {
-    // New at G6 · S1. A failure means what a validator signs, or what genesis commits, changed:
-    // every registration must be re-signed and every chain re-created — never a refactor.
+fn registration_and_chain_spec_golden_encodings() {
+    // New at G6 · S1; re-pinned at G7 · S1, when the registration gained its Transaction key
+    // (ADR-0027 §6), with the G6 bytes kept as `registration_g6.hex` for the refusal above. A
+    // failure means what a validator signs, or what genesis commits, changed: every registration
+    // must be re-signed and every chain re-created — never a refactor.
     let registration = golden("registration_v1.hex");
     let r = ValidatorRegistration::decode(&registration).unwrap();
     assert_eq!(r.encode(), registration);
@@ -698,7 +913,7 @@ fn g6_v1_golden_encodings() {
 
 /// Writes the golden files. Run once with `HUX_WRITE_GOLDEN=1`; otherwise inert.
 #[test]
-fn write_g6_golden_when_asked() {
+fn write_golden_when_asked() {
     if std::env::var("HUX_WRITE_GOLDEN").as_deref() != Ok("1") {
         return;
     }

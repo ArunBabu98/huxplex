@@ -103,6 +103,11 @@ impl Keys {
             chain: chain.clone(),
             epoch_heights,
             transport: peer.id,
+            tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+            tx_key: keygen::transaction_keypair(&keygen::transaction_seed(&master, 0).unwrap())
+                .unwrap()
+                .public_key()
+                .clone(),
             vote_suite: qc_suite(),
             vote_keys: keygen::vote_public_keys(&master, 0, epochs).unwrap(),
         };

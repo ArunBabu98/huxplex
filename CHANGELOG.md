@@ -28,6 +28,22 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - The signer runs as its own process; the seed and identity key stay offline; the identity key
     gets its HD path; a registration binds a `Transaction` key. It amends ADR-0026.
   - The devnet is processes on one machine; the 24-hour soak runs locally.
+- **S1 · a validator's keys** (D7):
+  - The `Identity` key has an HD path: an SLH-DSA seed is the HKDF-SHA-256 expansion of the BIP32
+    child at its path (`derive_slh_dsa_seed_at`), and a validator's identity is at
+    `m/44'/931931'/2'/0'/0'`. Its KAT was computed by an independent implementation. Closes open
+    item 3.
+  - `hux_signer::keygen` derives the identity key and each chain's `Transaction` key
+    (`m/44'/931931'/0'/{c}'/0'`) on the offline machine.
+
+#### Changed
+- **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
+  New fields `tx_suite` and `tx_key` follow `transport`. A malformed key, or one that is also a
+  vote key, is refused by name. A chain spec refuses any key two validators register, whatever the
+  role. The registration and chain-spec goldens and the S7 replay pin over real ledgers are
+  re-pinned: only hashes moved, since the chain-spec id reaches the genesis state. G6's
+  registration bytes are kept as a fixture that the new decoder refuses. The signing context is
+  unchanged.
 
 ### G6 — Q-BFT consensus, closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
 All five gate tests, both replay pins and the 5-minute adversarial soak green on `x86_64`,

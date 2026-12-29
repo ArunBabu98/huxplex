@@ -72,6 +72,11 @@ fn fixture() -> &'static Fixture {
                     chain: ChainName::new("devnet-s3").unwrap(),
                     epoch_heights: EPOCH,
                     transport: [seed; 32],
+                    tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+                    tx_key: Keypair::generate(SignatureSchemeId::Dilithium2, [0xE0 ^ seed; 32])
+                        .unwrap()
+                        .public_key()
+                        .clone(),
                     vote_suite: vote_suite(),
                     vote_keys: (0..EPOCHS)
                         .map(|e| vote_keypair(seed, e).public_key().clone())

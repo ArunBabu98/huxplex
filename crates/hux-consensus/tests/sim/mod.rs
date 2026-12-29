@@ -124,6 +124,11 @@ fn registrations() -> &'static [ValidatorRegistration] {
                     chain: ChainName::new("devnet-sim").unwrap(),
                     epoch_heights: EPOCH,
                     transport: [seed; 32],
+                    tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+                    tx_key: Keypair::generate(SignatureSchemeId::Dilithium2, [0xE0 ^ seed; 32])
+                        .unwrap()
+                        .public_key()
+                        .clone(),
                     vote_suite: vote_suite(),
                     vote_keys: vec![vote_keys()[seed as usize - 1].public_key().clone()],
                 };

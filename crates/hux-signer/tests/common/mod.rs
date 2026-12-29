@@ -49,6 +49,11 @@ pub fn register(n: u8, network: Network) -> ValidatorRegistration {
         chain: ChainName::new("devnet-signer").unwrap(),
         epoch_heights: EPOCH_HEIGHTS,
         transport: [n; 32],
+        tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+        tx_key: keygen::transaction_keypair(&keygen::transaction_seed(&master(), 0).unwrap())
+            .unwrap()
+            .public_key()
+            .clone(),
         vote_suite: AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1),
         vote_keys: keygen::vote_public_keys(&master(), 0, EPOCHS).unwrap(),
     };

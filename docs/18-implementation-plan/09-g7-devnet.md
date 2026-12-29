@@ -22,8 +22,8 @@
 >
 > This file is the *how*: which file, in what order, proven by which test.
 >
-> **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29; S1 started the same
-> day.
+> **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29. S1 (keys) done the
+> same day.
 
 ## Why this gate is load-bearing
 
@@ -64,7 +64,8 @@ v1 scope §2, the 8 boxes still open after G6, and §4's exit criteria:
 
 ```
 crates/hux-types/src/consensus/validator.rs   # the registration binds a Transaction key (D7)      (S1)
-crates/hux-crypto/src/hd.rs                   # the identity key's HD path, SLH-DSA (D7)            (S1)
+crates/hux-crypto/src/bip32.rs                # SLH-DSA seeds: the identity key's HD path (D7)      (S1)
+crates/hux-signer/src/keygen.rs               # a validator's identity and Transaction keys (D7)    (S1)
 crates/hux-types/src/consensus/evidence.rs    # Evidence::CausalRegression (D4)                     (S2)
 crates/hux-state/src/ledger.rs                # the tightened stamp (D5); check 9 with the burn (D2) (S2, S3)
 crates/hux-state/src/fee.rs                   # NEW — weight scalar, fee, burn (D2)                 (S3)
@@ -97,7 +98,7 @@ Part A, the economy:
 | **D4** | How is a validator slashed? | A transaction consumes its bonds and burns them; its proof is **`LogicProof` kind 4, `Evidence`**: `DoubleSign` (G6) or the new **`CausalRegression`** (the signed `PrePrepare`, the proposed header, the parent header, the parent's `Commit` QC). Anyone may submit; no witness; a bond burns once (its nullifier) | A transaction carries evidence without changing the frozen `Block`; under D5 a stamp is judged from two headers, so causal regression becomes provable |
 | **D5** | What is a valid causal stamp? | Exactly one `vclock` entry, shard 0, the parent's plus one; the HLC never below the parent's (D8 of G6) | The owner's choice: HRM §8's frontier for one shard; honest proposers and every test chain already stamp this way |
 | **D6** | How are parameters voted? | `gas_price`, `min_bond` and the block limits live in one state resource under `PARAMS_LOGIC_V1 = H(builtin-logic, "parameters")`, quantity 1. A change consumes it and creates the next; its proof is **`LogicProof` kind 5, `Quorum`**: witnesses by ⌊2n/3⌋ + 1 distinct validators' registered `Transaction` keys over the body. In force from the next block: each block is checked under its parent state's parameters | The owner's choice: validators vote. A transaction is the tally, so no message type, topic or context is new, and no activation height is scheduled |
-| **D7** | How are keys held? | **The signer becomes a process**, answering over a Unix-domain socket; the node holds no vote key. Offline tooling derives each epoch's vote keys from the master seed and makes the registration with the cold identity key. **The identity key's HD path** is fixed (open item 3). **A registration binds a `Transaction` key** (open item 1): a new field, so the registration's golden vector and chain-spec hashes are re-pinned | ADR-0014 rules 3 and 4 in full; open items 1 and 3 were due by G7 |
+| **D7** | How are keys held? | **The signer becomes a process**, answering over a Unix-domain socket; the node holds no vote key. Offline tooling derives each epoch's vote keys from the master seed and makes the registration with the cold identity key. **The identity key's HD path** is fixed (open item 3). **A registration binds a `Transaction` key** (open item 1): a new field, so the registration's golden vector and chain-spec hashes are re-pinned. *As built in S1:* an SLH-DSA seed is the HKDF-SHA-256 expansion (label `huxplex:bip32:slh-dsa-seed:v1`) of the BIP32 child at its path; the identity key is at `m/44'/931931'/2'/0'/0'`, a chain's `Transaction` key at `m/44'/931931'/0'/{c}'/0'`; the `Transaction` key may not be one of the registration's vote keys, and a spec refuses any key two validators register; the signing context stays `validator:registration:v1`, since nothing was deployed under G6's layout and a G6 registration does not decode as a G7 one. DHT records move onto the bound key in S10, with discovery | ADR-0014 rules 3 and 4 in full; open items 1 and 3 were due by G7. HKDF-SHA-256 is the suite's KDF already, so no primitive is added; one key per role keeps a witness from counting twice |
 | **D8** | How does the ledger check evidence and quorums without knowing consensus? | `Ledger` takes an **`Authority`** from its caller: verify a piece of evidence, verify a quorum of witnesses, name a validator's bonds. `hux-node` builds it from the chain spec, whose hash genesis pins, so it is a pure function of the chain | Keeps `hux-state` below `hux-consensus` (layering); the ledger already takes finality from its caller (G3 D12) |
 
 Part B, the devnet:
@@ -117,7 +118,7 @@ Part B, the devnet:
 
 | Task | What | Done when |
 |---|---|---|
-| **S1** | **Keys** (D7): the identity key's HD path (crypto spec); the `Transaction` key in the registration; ADR-0026's amendment; golden vectors re-pinned | Registration v2 golden; identity keys derived reproducibly from a seed; a registration whose `Transaction` key does not verify is refused by name |
+| **S1** ✅ | **Keys** (D7): the identity key's HD path (crypto spec); the `Transaction` key in the registration; ADR-0026's amendment; golden vectors re-pinned | The registration's golden re-pinned, the G6 bytes kept and refused at decode; identity keys derived reproducibly from a seed, pinned by an independently computed vector; a malformed `Transaction` key, one that is a vote key, or one two validators register, each refused by name. *Done 2026-12-29.* |
 | **S2** | **The stamp** (D5): the ledger refuses any stamp but shard 0's counter plus one; `Evidence::CausalRegression`, checkable from headers | Every refusal by name; every existing replay pin unchanged; causal-regression evidence verified and refused by name (wrong parent, uncertified parent, valid stamp) |
 | **S3** | **HUX, fees, burn** (D1, D2): `fee.rs`, check 9 amended, burn metered | **G7-E1** green; G3's and G4's gates and pins unchanged at `gas_price` 0 |
 | **S4** | **Authority, bonds, slashes** (D3, D4, D8): `Authority`, kind 4, the stake logic, the genesis bond check | **G7-E2**, **G7-E3** green; kind 4's golden vector; a slash without evidence, with forged or foreign evidence, or for a burned bond refused by name |
@@ -126,7 +127,7 @@ Part B, the devnet:
 | **S7** | **The signer as a process** (D7) | G6-T3's guard tests against the process: a node SIGKILLed mid-request, the signer SIGKILLed mid-write; never two signatures for one slot |
 | **S8** | **The binary and the launcher** (D9): `hux-node` subcommands, configuration, `scripts/devnet.sh` | A 4-validator devnet of processes started from nothing by the launcher finalizes blocks with transactions |
 | **S9** | **Metrics served** (D11) | `/metrics` read by a test and checked against the node's own report; state-growth series present |
-| **S10** | **Joining** (D10): **G7-T2**, **G7-T3** | Both green across processes |
+| **S10** | **Joining** (D10): **G7-T2**, **G7-T3**; DHT records signed with the registration's `Transaction` key (D7, open item 1) | Both green across processes; a validator's record under any other key refused by name |
 | **S11** | **The G6 follow-ups** (D15) | Each with its test; the loaded gate runs no worse than before |
 | **S12** | **Gate suite and CI** (D13): `g7-gate.sh`, `check-critical-path.sh`, the CI steps | Green on the three-architecture matrix; G7-T5 fails on a seeded violation |
 | **S13** | **The 24-hour soak** (D14): **G7-T1** | One 24-hour run green, its data kept |

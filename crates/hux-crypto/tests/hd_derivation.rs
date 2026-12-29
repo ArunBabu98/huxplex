@@ -1,5 +1,6 @@
-//! BIP32 -> ML-DSA seed derivation and key purposes.
-//! Path: m/44'/931931'/{purpose}'/0'/{index}'  (ADR-0014, ADR-0018).
+//! BIP32 -> ML-DSA and SLH-DSA seed derivation, and key purposes.
+//! Path: m/44'/931931'/{purpose}'/{account}'/{index}'  (ADR-0014, ADR-0018; the SLH-DSA expansion,
+//! G7 plan D7 and ADR-0027 §6).
 //!
 //! Extracted from `lib.rs` at gate G0 (workspace migration, task W2).
 //! Integration tests reach only the crate's **public API**, which is the point: an over-broad
@@ -7,14 +8,17 @@
 //!
 //! See `docs/18-implementation-plan/00-workspace-migration.md`.
 
+use hkdf::Hkdf;
 use hux_crypto::{
     bip32::{
-        KeyPurpose, MAX_HARDENED_INDEX, derive_mldsa_seed, derive_mldsa_seed_at,
-        derive_mldsa_seed_for_purpose,
+        KeyPurpose, MAX_HARDENED_INDEX, SLH_DSA_SEED_INFO, SLH_DSA_SEED_LEN, derive_mldsa_seed,
+        derive_mldsa_seed_at, derive_mldsa_seed_for_purpose, derive_slh_dsa_seed_at,
     },
+    context::{Network, Purpose, context},
     signature::Keypair,
     signaturescheme::SignatureSchemeId,
 };
+use sha2::Sha256;
 
 const HEXSEED: &str = "75ca70e0863b97e3e5cde1bc9b6eae8101158802cf7e916e7afc03f241941996dd0d391e42f36345af6079f35003270390a4a958492b5f9563fa629e89262177";
 
@@ -303,4 +307,106 @@ fn test_bip32_an_index_past_the_hardened_range_is_refused() {
         MAX_HARDENED_INDEX + 1,
         0,
     );
+}
+
+// ─── SLH-DSA seeds: the `Identity` key's HD path (G7 · S1; plan D7, ADR-0027 §6) ─────────────
+
+#[test]
+fn test_slh_dsa_seed_is_the_hkdf_expansion_of_the_bip32_child() {
+    // The construction, restated from crypto spec §4.1 rather than read from the code: the BIP32
+    // child at the path (which is exactly the ML-DSA seed there) expanded by HKDF-SHA-256 under
+    // the SLH-DSA label, to 48 bytes.
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    for (purpose, account, index) in [
+        (KeyPurpose::Identity, 0, 0),
+        (KeyPurpose::Identity, 0, 7),
+        (KeyPurpose::Identity, 3, 0),
+    ] {
+        let child = derive_mldsa_seed_at(master, purpose, account, index);
+        let mut expected = [0u8; SLH_DSA_SEED_LEN];
+        Hkdf::<Sha256>::new(None, &child)
+            .expand(SLH_DSA_SEED_INFO, &mut expected)
+            .unwrap();
+        assert_eq!(
+            *derive_slh_dsa_seed_at(master, purpose, account, index),
+            expected,
+            "{purpose:?}/{account}/{index}"
+        );
+    }
+}
+
+#[test]
+fn test_identity_seed_matches_the_independent_vector() {
+    // m/44'/931931'/2'/0'/0' from the §7.1 master seed. The vector was computed by an independent
+    // implementation (hardened-only BIP32 over secp256k1 and HKDF-SHA-256, in Python's standard
+    // library), which also reproduces `hd_quorumcert_chain1_epoch2.hex`; so a change here is a
+    // change of path or construction, never a refactor.
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    assert_eq!(
+        hex::encode(*derive_slh_dsa_seed_at(master, KeyPurpose::Identity, 0, 0)),
+        include_str!("vectors/hd_identity_slh_dsa_seed.hex").trim()
+    );
+}
+
+#[test]
+fn test_slh_dsa_seeds_are_separated_from_ml_dsa_and_from_each_other() {
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    // At one path, the SLH-DSA seed shares no prefix with the ML-DSA seed: it is the HKDF image of
+    // the child, not the child stretched.
+    let slh = derive_slh_dsa_seed_at(master, KeyPurpose::Identity, 0, 0);
+    let ml = derive_mldsa_seed_at(master, KeyPurpose::Identity, 0, 0);
+    assert_ne!(&slh[..32], &ml[..]);
+    // Every purpose, account and index gives its own seed.
+    let mut seen = std::collections::HashSet::new();
+    for purpose in [
+        KeyPurpose::Transaction,
+        KeyPurpose::QuorumCert,
+        KeyPurpose::Identity,
+        KeyPurpose::Governance,
+        KeyPurpose::Transport,
+    ] {
+        for account in 0..3 {
+            for index in 0..3 {
+                assert!(
+                    seen.insert(*derive_slh_dsa_seed_at(master, purpose, account, index)),
+                    "{purpose:?}/{account}/{index} repeats a seed"
+                );
+            }
+        }
+    }
+    // And another master seed gives another tree.
+    assert_ne!(
+        *derive_slh_dsa_seed_at([0x11; 64], KeyPurpose::Identity, 0, 0),
+        *slh
+    );
+}
+
+#[test]
+fn test_a_derived_identity_key_signs_registrations() {
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    let seed = derive_slh_dsa_seed_at(master, KeyPurpose::Identity, 0, 0);
+    let identity = Keypair::generate_from_seed(SignatureSchemeId::SlhDsa128s, &*seed).unwrap();
+    // Reproducible: the same path gives the same key, as an operator re-deriving it offline needs.
+    let again = Keypair::generate_from_seed(
+        SignatureSchemeId::SlhDsa128s,
+        &*derive_slh_dsa_seed_at(master, KeyPurpose::Identity, 0, 0),
+    )
+    .unwrap();
+    assert_eq!(identity.public_key(), again.public_key());
+    assert_eq!(identity.public_key().bytes.len(), 32);
+
+    let ctx = context(Network::Testnet, Purpose::ValidatorRegistration);
+    let sig = identity.sign(b"a registration body", Some(&ctx)).unwrap();
+    assert!(
+        identity
+            .public_key()
+            .verify(b"a registration body", &sig, Some(&ctx))
+            .unwrap()
+    );
+}
+
+#[test]
+#[should_panic(expected = "a hardened BIP32 index is at most 2^31 - 1")]
+fn test_slh_dsa_an_index_past_the_hardened_range_is_refused() {
+    derive_slh_dsa_seed_at([0x11; 64], KeyPurpose::Identity, 0, MAX_HARDENED_INDEX + 1);
 }
