@@ -5,6 +5,12 @@
 > the canonical algorithm-suite decision in [ADR-0002](../adr/0002-cryptographic-parameter-set.md).
 > Where this spec and the code disagree, that is a bug to be fixed in one of them.
 >
+> **G6 (2026-12-26):** the `QuorumCert` and `Identity` roles are now used by consensus. Vote keys
+> derive under purpose `1'` with an account level for the chain (§4.1), registrations are built
+> (§4.1 rule 4), the consensus gossip context is registered (§5), the chain-spec hash domain is
+> added (§2), and the path a vote or certificate is verified on is §5.2
+> ([04-consensus-spec](04-consensus-spec.md), [ADR-0026](../adr/0026-g6-consensus-foundations.md)).
+>
 > Keywords are per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
 ## 1. Algorithm suite v1
@@ -142,6 +148,7 @@ state that used it.
 | `huxplex:spender-binding:v1` | the network name (`"mainnet"`, `"testnet"`) | the v1 transparent `spender_binding` | G3 |
 | `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, and `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4) | G3 |
 | `huxplex:program-hash:v1` | anything a program passes to the HuxVM host's `hash` | a program's own digests; never equal to a ledger value | G4 |
+| `huxplex:chain-spec:v1` | `Codec(ChainSpec)` | the chain-spec id, the `label` of the genesis chain-spec marker; the marker's `logic_ref` is `builtin-logic` over `"chain-spec"` ([01 §3.6](01-data-model-and-encoding.md), [04 §2.3](04-consensus-spec.md)) | G6 |
 
 The tree shapes the G3 rows hash are defined in [ADR-0024](../adr/0024-g3-ledger-foundations.md)
 §3 (the sparse Merkle set) and the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md),
@@ -174,11 +181,17 @@ ML-DSA-44 is used with the **context** (domain-separation) parameter of the FIPS
 
 ## 4. Key derivation
 
-### 4.1 BIP32 → ML-DSA seed (`src/crypto/bip32.rs`)
+### 4.1 BIP32 → ML-DSA seed (`crates/hux-crypto/src/bip32.rs`)
 - Input: a **64-byte** master seed.
-- Path (hardened at every level, **fixed**): **`m/44'/931931'/{purpose}'/0'/{index}'`** where
-  `931931` is the Huxplex registered coin type, `{purpose}` is the **key purpose** (below), and
-  `index` is a `u32` — the validator key epoch per [ADR-0014](../adr/0014-validator-key-management.md).
+- Path (hardened at every level, **fixed**): **`m/44'/931931'/{purpose}'/{account}'/{index}'`**
+  where `931931` is the Huxplex registered coin type, `{purpose}` is the **key purpose** (below),
+  and `account` and `index` are each at most `2³¹ − 1` (a larger one panics rather than derive a
+  different path).
+- `account` is `0'` in every path except vote keys. **Vote keys** (purpose `1'`) use
+  **`m/44'/931931'/1'/{c}'/{e}'`**: `c` the chain's index in the operator's configuration, `e`
+  the key epoch `height / epoch_heights` ([04 §2.2](04-consensus-spec.md); ADR-0026, first
+  amendment), so one seed never gives two chains the same vote key. `account = 0` reproduces the
+  pre-G6 path byte for byte (`derive_mldsa_seed_at`).
 - Output: the **32-byte** BIP32 child private key, used directly as the ML-DSA-44 keygen seed.
 - This derivation is deterministic: the same `(seed, purpose, index)` MUST always yield the same
   key.
@@ -189,7 +202,7 @@ signature roles of §1.1, so a key's purpose and the role it may sign under cann
 | `{purpose}` | Purpose | Notes |
 |---|---|---|
 | `0'` | `Transaction` | Hot per-block / per-vote signing and user transactions |
-| `1'` | `QuorumCert` | **Reserved.** Gives a future synchronized/aggregating scheme its own key tree (R-A1) without colliding with session keys |
+| `1'` | `QuorumCert` | **Vote keys (G6).** One ML-DSA-44 key per chain and key epoch, `m/44'/931931'/1'/{c}'/{e}'`; held only by the signer (`hux-signer`, [04 §8](04-consensus-spec.md)). Its own tree also leaves room for a future aggregating scheme (R-A1) without colliding with session keys |
 | `2'` | `Identity` | Long-lived validator identity / root of trust |
 | `3'` | `Governance` | Credential issuance, constitutional records, registry updates |
 | `4'` | `Transport` | TLS certificate key; `PeerId = SHAKE-256(pk)[..32]`. **Separate from `Transaction` because the TLS stack requires the raw private key**, which would defeat the remote-signer isolation of [ADR-0014](../adr/0014-validator-key-management.md) rule 3 |
@@ -202,7 +215,10 @@ Rules:
 3. `purpose = 0'` reproduces the pre-ADR-0018 path byte-for-byte, so **no previously derived key
    or test vector changes** (🟢 `test_transaction_purpose_reproduces_the_original_path`).
 4. A validator is **not** assumed to hold exactly one signing key. Registration records
-   (`validator:registration:v1`) MUST be able to bind more than one purpose.
+   (`validator:registration:v1`) MUST be able to bind more than one purpose. **Built at G6**
+   ([04 §2.3](04-consensus-spec.md)): a `ValidatorRegistration` binds the `Identity` key that
+   signs it (its SHAKE-256 digest is the `ValidatorId`), the `Transport` `PeerId`, and 1 to 256
+   `QuorumCert` vote keys, one per epoch, all under one SLH-DSA-SHAKE-128s signature.
 
 ### 4.2 ML-KEM-768 session key (`src/crypto/kem.rs`)
 After `decapsulate`/`encapsulate` produce a 32-byte shared secret `ss`, the directional session
@@ -258,15 +274,16 @@ other (cross-network, cross-shard, cross-phase, cross-purpose). All strings are 
 | Purpose | Context string | Role | Source |
 |---|---|---|---|
 | Transaction signing | `huxplex-{network}:tx:v1` | `Transaction` | code |
-| Block phase — pre-prepare | `huxplex-{network}:block:preprepare:v1` | `QuorumCert` | code |
-| Block phase — prepare | `huxplex-{network}:block:prepare:v1` | `QuorumCert` | code |
-| Block phase — commit | `huxplex-{network}:block:commit:v1` | `QuorumCert` | code |
+| Block phase — pre-prepare | `huxplex-{network}:block:preprepare:v1` | `QuorumCert` | code; signed at G6 (proposals) |
+| Block phase — prepare | `huxplex-{network}:block:prepare:v1` | `QuorumCert` | code; signed at G6 (prevotes) |
+| Block phase — commit | `huxplex-{network}:block:commit:v1` | `QuorumCert` | code; signed at G6 (precommits, the genesis certificate) |
 | Gossip message (per topic) | `huxplex-{network}:gossip:{topic}:v1` | `Transaction` | `src/network/topic.rs` 🟢 |
+| Gossip — consensus (G6) | `huxplex-{network}:gossip:huxplex/consensus:v1`, the rule above for the `huxplex/consensus` topic | `Transaction` | `crates/hux-network/src/topic.rs` 🟢 |
 | DHT entry | `huxplex-{network}:dht:entry:v1` | `Transaction` | `src/network/topic.rs` 🟢 |
 | ~~Transport handshake transcript~~ | ~~`huxplex-{network}:tls:handshake:v1`~~ | `Transport` † | **retired 2026-09-22** |
 | Intent (agent economy) | `huxplex-{network}:intent:v1` | `Transaction` | code |
 | Provenance record | `huxplex-{network}:provenance:v1` | `Transaction` | code |
-| Validator registration | `huxplex-{network}:validator:registration:v1` | `Identity` | code |
+| Validator registration | `huxplex-{network}:validator:registration:v1` | `Identity` | code; signed at G6 |
 | Verifiable credential / Work Visa | `huxplex-{network}:vc:v1` | `Governance` | code |
 | ML-KEM HKDF info prefix | `ML-KEM-768-v1-DERIVE` | — | `src/crypto/kem.rs` |
 | Hybrid KEM combiner info prefix | `X25519-MLKEM768-v1-COMBINE` | — | `src/kem/hybrid.rs` (§4.3) |
@@ -313,6 +330,25 @@ The implementation MUST guarantee (these are covered by existing tests in
   signature MUST NOT verify under a shard topic.
 - A block `prepare`-phase signature MUST NOT verify under `preprepare` or `commit`.
 - Tampering with any signed byte (payload, key, value) MUST cause verification to fail.
+- A vote or certificate MUST NOT verify under another phase, another network or another key
+  epoch's key (🟢 `a_vote_verifies_only_as_its_own_phase`,
+  `a_certificate_verifies_only_in_its_own_phase`, `a_vote_verifies_only_on_the_sets_network`,
+  `a_vote_verifies_only_under_its_epochs_key` in `crates/hux-consensus/tests/validator_set.rs`;
+  G6-T4 in `pipeline.rs`).
+
+### 5.2 How a vote and a certificate are verified (G6)
+
+A `Vote` carries no key and no key index (frozen at G2b), so a verifier derives both from chain
+data. It looks the voter's `ValidatorId` up in the chain spec, takes the registered vote key of
+key epoch `height / epoch_heights` (none, and the vote is refused), checks that the vote's suite
+is the `(QuorumCert, version)` the registration names, then verifies ML-DSA-44 over the vote's
+signed bytes under the context of the vote's **own** phase and the node's network. A
+`QuorumCertificate` is verified the same way for each of its signers, after checking they are
+members, strictly ascending and at least a quorum; a QC for `nil` never certifies a block.
+Registrations are verified once, when the validator set is built from the chain spec: the
+SLH-DSA signature under `validator:registration:v1` on the spec's network. The full rules, and
+the order the node checks them in, are [04 §4](04-consensus-spec.md) (`hux-consensus`,
+`ValidatorSet` and `Pipeline`).
 
 ## 6. Network identifiers
 
@@ -333,6 +369,7 @@ hex(PeerId) = 64 lowercase hex chars
 | Shard blocks | `huxplex/shard/{shard_id}/blocks` |
 | Shard mempool | `huxplex/shard/{shard_id}/mempool` |
 | Intent overlay | `huxplex/intents` |
+| Consensus (G6): proposals, votes, evidence, network-wide | `huxplex/consensus` |
 
 `shard_id` is a `u16`. All topics in a deployment MUST be unique (no cross-shard leakage).
 

@@ -300,3 +300,35 @@ fn test_gossip_message_large_payload_is_signable() {
 
 //     // ══════════════════════════════════════════════════════════════════════════
 //     // GROUP 5: DHT entry authentication
+
+// G6 · S5 — the consensus topic (plan D7, D24).
+
+#[test]
+fn g6_s5_the_consensus_topic_is_one_canonical_string_and_context() {
+    let consensus = GossipTopic::consensus();
+    assert_eq!(consensus.as_str(), "huxplex/consensus");
+    assert_eq!(
+        gossip_context("testnet", &consensus),
+        b"huxplex-testnet:gossip:huxplex/consensus:v1"
+    );
+    assert_ne!(
+        gossip_context("testnet", &consensus),
+        gossip_context("mainnet", &consensus)
+    );
+    // Distinct from every other topic, so its signatures replay nowhere else.
+    assert_ne!(consensus, GossipTopic::intents());
+    for shard in 0u16..16 {
+        assert_ne!(consensus, GossipTopic::shard_blocks(shard));
+        assert_ne!(consensus, GossipTopic::shard_mempool(shard));
+    }
+    // It parses back, and only from its one spelling.
+    assert_eq!(GossipTopic::parse("huxplex/consensus"), Some(consensus));
+    for bad in [
+        "huxplex/Consensus",
+        "huxplex/consensus/",
+        "huxplex/consensus/0",
+        "huxplex/shard/0/consensus",
+    ] {
+        assert_eq!(GossipTopic::parse(bad), None, "{bad} parsed");
+    }
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # G2b · E8 — fuzz every canonical decoder, and prove the fuzzing is real.
 # G4 · S10 — and the HuxVM and parallel-validation oracle targets, held to the same standard.
+# G6 · S10 — and the consensus core under fuzzer-chosen schedules (plan D32).
 #
 #   docs/18-implementation-plan/05-g2b-consensus-encoding.md, task E8:
 #   "cargo-fuzz targets — one per Codec::decode, wire types included — and a CI job running each
@@ -48,6 +49,12 @@ TARGETS=(
   "decode_gossip_message|GossipMessage|$WIRE/gossip_message_v1.hex"
   "decode_dht_entry|DhtEntry|$WIRE/dht_entry_v1.hex"
   "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
+  "decode_validator_registration|ValidatorRegistration|$CONSENSUS/registration_v1.hex"
+  "decode_chain_spec|ChainSpec|$CONSENSUS/chain_spec_v1.hex"
+  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex"
+  "decode_consensus_message|ConsensusMessage|$CONSENSUS/consensus_proposal_v1.hex"
+  "decode_block_request|BlockRequest|$CONSENSUS/block_request_committed_v1.hex"
+  "decode_block_response|BlockResponse|$CONSENSUS/block_response_committed_v1.hex"
 )
 
 # The oracle targets (G4 · S10): each holds consensus code to an independent implementation of
@@ -64,6 +71,7 @@ ORACLES=(
   "vm_validate|vm::validate|$VM_VECTORS|$VM_CANARY|vm_validate:accepted"
   "vm_execute|vm::execute|$VM_VECTORS|$VM_CANARY|vm_execute:exited"
   "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
+  "consensus_sim|consensus::sim|fuzz/seeds/consensus_sim/*.hex|fuzz/seeds/consensus_sim/*.hex|consensus_sim:decided"
 )
 
 # Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and

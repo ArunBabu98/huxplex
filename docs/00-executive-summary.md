@@ -54,8 +54,11 @@ message *types* but no actual swarm, transport, or peer state machine.
 > single-shard HRM ledger on redb with post-finality witness pruning and snapshots, closed in CI
 > on 2026-12-16 (run [49619968402](https://github.com/ArunBabu98/huxplex/actions/runs/49619968402)). **G4**, HuxVM (an RV64IM
 > interpreter of our own, gas-metered program logic, and parallel validation), closed in CI on
-> 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)). The table and the paragraph above are the
-> 2026-09 baseline: a ledger, a storage engine and a VM now exist; consensus still does not.
+> 2026-12-18 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)). **G6**, Q-BFT consensus (Tendermint
+> over the frozen phases, ML-DSA-signed, with a signer that cannot equivocate), closed in CI on
+> 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)). The table and the paragraph above are
+> the 2026-09 baseline: a ledger, a storage engine, a VM and consensus now exist; a devnet of
+> separate nodes does not yet.
 
 ## 3. What is claimed but does not exist (🟡 / 🔴 the gap)
 

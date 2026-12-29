@@ -1427,6 +1427,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "hux-consensus"
+version = "0.1.0"
+dependencies = [
+ "hux-crypto",
+ "hux-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "hux-crypto"
 version = "0.1.0"
 dependencies = [
@@ -1457,7 +1466,9 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "hex",
+ "hux-consensus",
  "hux-crypto",
+ "hux-state",
  "hux-types",
  "libp2p",
  "quinn",
@@ -1467,6 +1478,33 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "x509-cert",
+]
+
+[[package]]
+name = "hux-node"
+version = "0.1.0"
+dependencies = [
+ "hux-consensus",
+ "hux-crypto",
+ "hux-network",
+ "hux-signer",
+ "hux-state",
+ "hux-types",
+ "redb",
+ "thiserror 2.0.20",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "hux-signer"
+version = "0.1.0"
+dependencies = [
+ "hux-crypto",
+ "hux-types",
+ "redb",
+ "thiserror 2.0.20",
+ "zeroize",
 ]
 
 [[package]]
@@ -2077,6 +2115,7 @@ dependencies = [
  "libp2p-mdns",
  "libp2p-metrics",
  "libp2p-quic",
+ "libp2p-request-response",
  "libp2p-swarm",
  "libp2p-tcp",
  "libp2p-upnp",
@@ -2278,6 +2317,22 @@ dependencies = [
  "socket2",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "libp2p-request-response"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca1d1f3a4d7b7080eb959098f276f57ecbc3102f7d3d46f109ccdaa00d2842d9"
+dependencies = [
+ "futures",
+ "futures-bounded",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-swarm",
+ "rand",
+ "smallvec",
  "tracing",
 ]
 

@@ -8,7 +8,10 @@
 //! See `docs/18-implementation-plan/00-workspace-migration.md`.
 
 use hux_crypto::{
-    bip32::{KeyPurpose, derive_mldsa_seed, derive_mldsa_seed_for_purpose},
+    bip32::{
+        KeyPurpose, MAX_HARDENED_INDEX, derive_mldsa_seed, derive_mldsa_seed_at,
+        derive_mldsa_seed_for_purpose,
+    },
     signature::Keypair,
     signaturescheme::SignatureSchemeId,
 };
@@ -240,4 +243,64 @@ fn test_transaction_purpose_reproduces_the_original_path() {
         );
     }
     println!("✓ Purpose 0 is byte-identical to the original derivation — no key changed");
+}
+
+// ─── G6 · S2: the account level, one per chain for vote keys (ADR-0026, first amendment) ─────
+
+#[test]
+fn test_bip32_account_zero_is_the_original_path() {
+    // Every key derived before G6 used `0'` at the fourth level; account 0 must reproduce them.
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    for purpose in [
+        KeyPurpose::Transaction,
+        KeyPurpose::QuorumCert,
+        KeyPurpose::Identity,
+        KeyPurpose::Governance,
+        KeyPurpose::Transport,
+    ] {
+        for index in [0, 1, 63, MAX_HARDENED_INDEX] {
+            assert_eq!(
+                derive_mldsa_seed_at(master, purpose, 0, index),
+                derive_mldsa_seed_for_purpose(master, purpose, index),
+                "{purpose:?} index {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_bip32_each_chain_gets_its_own_vote_keys() {
+    // m/44'/931931'/1'/{c}'/{e}': no two (chain, epoch) pairs share a seed, so one master seed
+    // registered on two chains never registers one vote key twice.
+    let master: [u8; 64] = hex::decode(HEXSEED).unwrap().try_into().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for chain in 0..4 {
+        for epoch in 0..16 {
+            assert!(
+                seen.insert(derive_mldsa_seed_at(
+                    master,
+                    KeyPurpose::QuorumCert,
+                    chain,
+                    epoch
+                )),
+                "chain {chain} epoch {epoch} repeats a seed"
+            );
+        }
+    }
+    // Pinned, so the path cannot change unnoticed: chain 1, epoch 2.
+    assert_eq!(
+        hex::encode(derive_mldsa_seed_at(master, KeyPurpose::QuorumCert, 1, 2)),
+        include_str!("vectors/hd_quorumcert_chain1_epoch2.hex").trim()
+    );
+}
+
+#[test]
+#[should_panic(expected = "a hardened BIP32 index is at most 2^31 - 1")]
+fn test_bip32_an_index_past_the_hardened_range_is_refused() {
+    derive_mldsa_seed_at(
+        [0x11; 64],
+        KeyPurpose::QuorumCert,
+        MAX_HARDENED_INDEX + 1,
+        0,
+    );
 }

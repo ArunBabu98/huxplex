@@ -1,0 +1,18 @@
+[package]
+name = "hux-consensus"
+description = "Huxplex — Q-BFT consensus (gate G6): the validator set, verification against it, and the Tendermint core as a pure state machine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# Pure by construction (ADR-0026 §2, plan D19): no store, socket, runtime, clock or randomness
+# crate may appear here. The signer (hux-signer) and the node (hux-node) bring those.
+[dependencies]
+hux-crypto.workspace = true
+hux-types.workspace = true
+thiserror.workspace = true

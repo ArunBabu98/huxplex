@@ -1,13 +1,13 @@
-//! The harness shared by every fuzz target — gate **G2b**, task **E8**, and gate **G4**, task
-//! **S10** ([G2b plan](../../docs/18-implementation-plan/05-g2b-consensus-encoding.md),
+//! The harness shared by every fuzz target — gate **G2b**, task **E8**, gate **G4**, task
+//! **S10**, and gate **G6**, task **S10** ([G2b plan](../../docs/18-implementation-plan/05-g2b-consensus-encoding.md),
 //! [G4 plan](../../docs/18-implementation-plan/07-g4-huxvm-execution.md),
-//! [README](../README.md)).
+//! [G6 plan](../../docs/18-implementation-plan/08-g6-qbft-consensus.md), [README](../README.md)).
 //!
 //! Two kinds of target share it. The **decoder targets** (this module, [`check`]) hold every
-//! canonical decoder to one property. The **oracle targets** ([`vm`], [`parallel`]) hold
-//! consensus code to an independent implementation of the same rule: the deploy path and the
-//! interpreter to the reference, parallel validation to sequential. Both kinds have a canary
-//! ([`canary`]).
+//! canonical decoder to one property. The **oracle targets** ([`vm`], [`parallel`],
+//! [`consensus`]) hold consensus code to an independent statement of the same rule: the deploy
+//! path and the interpreter to the reference, parallel validation to sequential, the consensus
+//! core to the simulator's invariants. Both kinds have a canary ([`canary`]).
 //!
 //! # The decoder targets
 //!
@@ -59,6 +59,7 @@ use std::fmt::Debug;
 
 use hux_types::codec::Codec;
 
+pub mod consensus;
 pub mod parallel;
 pub mod vm;
 
@@ -73,6 +74,12 @@ mod vm_tx;
 #[allow(dead_code, missing_docs, clippy::all)]
 #[path = "../../crates/hux-state/tests/common/mod.rs"]
 mod state_fixtures;
+
+/// `hux-consensus`'s simulator (G6 · S4), shared the same way: four real cores over a network in
+/// virtual time, its invariants checked after every event, for the consensus target.
+#[allow(dead_code, missing_docs, clippy::all)]
+#[path = "../../crates/hux-consensus/tests/sim/mod.rs"]
+mod sim;
 
 /// The marker the `canary` build prints when a target reaches the code it is for. `scripts/fuzz.sh`
 /// matches on it, so it is spelled once, here.

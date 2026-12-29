@@ -10,7 +10,7 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0001](0001-canonical-architecture-reconciliation.md) | Reconcile readme vs. essay architecture | Accepted |
 | [0002](0002-cryptographic-parameter-set.md) | Cryptographic parameter set + agility-first | Accepted |
 | [0003](0003-state-model-hrm.md) | HRM as the canonical state model (eUTXO as subset) | Accepted |
-| [0004](0004-consensus-selection.md) | Q-BFT: HotStuff-derived BFT over a DAG mempool | Accepted |
+| [0004](0004-consensus-selection.md) | Q-BFT: HotStuff-derived BFT over a DAG mempool | Accepted; amended by ADR-0026 (v1: Tendermint over the frozen phases; DAG mempool deferred) |
 | [0005](0005-build-strategy.md) | Custom Rust workspace, not Substrate | Accepted |
 | [0006](0006-sharding-strategy.md) | Single chain first, S-EUTXO shard-ready | Accepted |
 | [0007](0007-sentience-framing.md) | "Sentience" as a bounded, off-consensus proxy metric | Accepted |
@@ -20,7 +20,7 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0011](0011-canonical-serialization.md) | Canonical deterministic serialization (postcard + `Codec` trait) | Accepted |
 | [0012](0012-network-transport.md) | Network transport: rust-libp2p/QUIC + PQ-hybrid handshake | Accepted |
 | [0013](0013-did-huxplex-method.md) | `did:huxplex` self-certifying, chain-anchored DID method | Accepted |
-| [0014](0014-validator-key-management.md) | Validator key management & custody (hot/cold tiers) | Accepted |
+| [0014](0014-validator-key-management.md) | Validator key management & custody (hot/cold tiers) | Accepted; amended by ADR-0026 (`ValidatorId` from the identity key; vote-key epochs) |
 | [0015](0015-connector-architecture.md) | Connector architecture — wrap MCP, never widen authority | Accepted |
 | [0016](0016-evidence-and-attestation.md) | Evidence model — typed claims, classed trust, no truth by signature | Accepted |
 | *0017* | *(reserved — reconcile the two intent models; blocks G10)* | — |
@@ -32,6 +32,7 @@ future maintainers inherit the *reasoning*, not just the conclusion (Principle #
 | [0023](0023-toolchain-1-88-and-libp2p-0-57.md) | rustc 1.88 and libp2p 0.57, for the GossipSub PRUNE DoS fix; bip32 0.6; no deny ignores | Accepted |
 | [0024](0024-g3-ledger-foundations.md) | G3 foundations: transaction output disclosure, redb behind `StateStore`, an owned sparse Merkle tree, transparent v1 semantics | Accepted |
 | [0025](0025-g4-huxvm-foundations.md) | G4 foundations: parallel validation with sequential semantics, an RV64IM interpreter we own (chosen by spike S0 over Wasm/wasmi), our own allowlist, gas and stack we own, programs as resources, verify rather than recompute | Accepted (2026-12-17) |
+| [0026](0026-g6-consensus-foundations.md) | G6 foundations: Tendermint over the frozen phases (amends ADR-0004), a consensus core we own, `ValidatorId` from the identity key and pre-authorized vote-key epochs (amends ADR-0014), an unconditional signer, slashing as evidence, a static set | Accepted (2026-12-21) |
 
 ## Process
 

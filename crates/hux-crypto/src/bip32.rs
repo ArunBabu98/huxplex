@@ -39,9 +39,39 @@ impl KeyPurpose {
 /// Derives a 32-byte ML-DSA keygen seed at `m/44'/931931'/{purpose}'/0'/{index}'`.
 ///
 /// `index` is the key epoch (ADR-0014). Hardened at every level, so a leaked child key never
-/// exposes a sibling or the parent.
+/// exposes a sibling or the parent. The same as [`derive_mldsa_seed_at`] with `account = 0`.
 pub fn derive_mldsa_seed_for_purpose(bytes: [u8; 64], purpose: KeyPurpose, index: u32) -> [u8; 32] {
-    let path_str = format!("m/44'/931931'/{}'/0'/{index}'", purpose.index());
+    derive_mldsa_seed_at(bytes, purpose, 0, index)
+}
+
+/// The largest index a hardened BIP32 level takes: indices are 31 bits, the top bit marking
+/// hardening.
+pub const MAX_HARDENED_INDEX: u32 = (1 << 31) - 1;
+
+/// Derives a 32-byte ML-DSA keygen seed at `m/44'/931931'/{purpose}'/{account}'/{index}'`.
+///
+/// The fourth level, `0'` in every path before G6, is an **account**. `QuorumCert` vote keys use
+/// it for the chain: `m/44'/931931'/1'/{c}'/{e}'`, chain `c`, key epoch `e`, so one seed never
+/// gives two chains the same vote key ([ADR-0026], first amendment). `account = 0` is the
+/// original path, byte for byte.
+///
+/// # Panics
+///
+/// If `account` or `index` exceeds [`MAX_HARDENED_INDEX`]: such a path does not exist, and
+/// deriving a different one silently would hand out a key nobody asked for.
+///
+/// [ADR-0026]: ../../../docs/adr/0026-g6-consensus-foundations.md
+pub fn derive_mldsa_seed_at(
+    bytes: [u8; 64],
+    purpose: KeyPurpose,
+    account: u32,
+    index: u32,
+) -> [u8; 32] {
+    assert!(
+        account <= MAX_HARDENED_INDEX && index <= MAX_HARDENED_INDEX,
+        "a hardened BIP32 index is at most 2^31 - 1"
+    );
+    let path_str = format!("m/44'/931931'/{}'/{account}'/{index}'", purpose.index());
     let path: DerivationPath = path_str.parse().expect("Invalid path string");
     let child_xprv = XPrv::derive_from_path(&bytes, &path).expect("BIP32 derivation failed");
 

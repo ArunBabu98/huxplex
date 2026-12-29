@@ -15,7 +15,7 @@
 
 [package]
 name = "hux-fuzz"
-description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8) and the HuxVM and parallel-validation oracles (G4 · S10). Not published."
+description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8), the HuxVM and parallel-validation oracles (G4 · S10) and the consensus core (G6 · S10). Not published."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -45,6 +45,8 @@ hux-state = { path = "../crates/hux-state" }
 # the fixtures' keys, already in this lockfile through hux-state.
 hux-vm = { path = "../crates/hux-vm" }
 hux-crypto = { path = "../crates/hux-crypto" }
+# The consensus target (G6 · S10): the simulator's cores, keys and verification.
+hux-consensus = { path = "../crates/hux-consensus" }
 
 [lints.rust]
 # The workspace forbids `unsafe_code` (principle 8). The harness library keeps that rule with a
@@ -119,6 +121,48 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "decode_validator_registration"
+path = "fuzz_targets/decode_validator_registration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_chain_spec"
+path = "fuzz_targets/decode_chain_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_evidence"
+path = "fuzz_targets/decode_evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_consensus_message"
+path = "fuzz_targets/decode_consensus_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_block_request"
+path = "fuzz_targets/decode_block_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_block_response"
+path = "fuzz_targets/decode_block_response.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 # Symbolised stack traces in crash reports; cargo-fuzz already enables debug assertions and
 # overflow checks, so an arithmetic overflow in a decoder is a crash, not a wrap.
@@ -141,6 +185,13 @@ bench = false
 [[bin]]
 name = "parallel_block"
 path = "fuzz_targets/parallel_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "consensus_sim"
+path = "fuzz_targets/consensus_sim.rs"
 test = false
 doc = false
 bench = false

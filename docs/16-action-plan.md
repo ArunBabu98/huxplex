@@ -51,6 +51,11 @@ Verified by reading `src/` and running the test suite, not by reading docs.
 > all five gate tests green on the matrix; the gas schedule V1 frozen. Decisions in
 > [ADR-0025](adr/0025-g4-huxvm-foundations.md) and the
 > [G4 plan](18-implementation-plan/07-g4-huxvm-execution.md), all accepted.
+> **G6**, Q-BFT consensus, **closed 2026-12-29** (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)):
+> Tendermint over the frozen phases in a core of our own, a write-ahead signer, double-sign
+> evidence, four validators on QUIC; all five gate tests and an adversarial soak green on the
+> matrix. Decisions in [ADR-0026](adr/0026-g6-consensus-foundations.md) and the
+> [G6 plan](18-implementation-plan/08-g6-qbft-consensus.md), all accepted.
 
 **Read this honestly:** the repository is a *spec-test-first* project. The founder has
 written extensive conformance tests ahead of the implementations — including full FIPS 205

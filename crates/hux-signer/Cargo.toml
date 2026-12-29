@@ -1,0 +1,21 @@
+[package]
+name = "hux-signer"
+description = "Huxplex — the consensus signer (gate G6): the only holder of vote keys, a write-ahead guard that cannot equivocate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The signer knows nothing of the protocol beyond the guard's ordering (ADR-0026 §4, plan D19):
+# it must not depend on hux-consensus, and hux-consensus must not depend on it. Its one store is
+# its own log (plan D21), never the ledger's.
+[dependencies]
+hux-crypto.workspace = true
+hux-types.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

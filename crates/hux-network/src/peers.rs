@@ -47,6 +47,9 @@ pub enum Offence {
     CrossContextReplay,
     /// A DHT record that fails validation (bad signature, wrong key, wrong network).
     InvalidRecord,
+    /// A block-protocol response that did not decode, ran past its bound, or decoded but did not
+    /// check (a wrong block, a bad certificate: the application reports those).
+    BadBlockResponse,
     /// GossipSub's own scoring has graylisted the peer: it now drops everything the peer sends,
     /// so no further offence would ever reach this table. Bans outright — otherwise the peer is
     /// silenced but never disconnected, and keeps a connection slot for as long as it likes.
@@ -59,7 +62,10 @@ impl Offence {
     pub fn penalty(self) -> i32 {
         match self {
             Offence::Malformed => -20,
-            Offence::InvalidSignature | Offence::CrossContextReplay | Offence::InvalidRecord => -30,
+            Offence::InvalidSignature
+            | Offence::CrossContextReplay
+            | Offence::InvalidRecord
+            | Offence::BadBlockResponse => -30,
             Offence::GossipGraylisted => -100,
         }
     }

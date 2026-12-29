@@ -444,7 +444,10 @@ pub fn validate_with(
             Some(valid) => valid,
             None => {
                 memo.inspect(|memo| memo.count_inline());
-                matches!(tx.verify_witness(witness, &owner, params.network), Ok(true))
+                let start = std::time::Instant::now();
+                let valid = matches!(tx.verify_witness(witness, &owner, params.network), Ok(true));
+                memo.inspect(|memo| memo.count_verification(start.elapsed()));
+                valid
             }
         };
         if !valid {

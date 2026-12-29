@@ -1,6 +1,7 @@
 # ADR-0004: Q-BFT — HotStuff-derived BFT over a DAG mempool
 
-- Status: Accepted
+- Status: Accepted; amended by [ADR-0026](0026-g6-consensus-foundations.md) (2026-12-21): v1's
+  commit rule is Tendermint over the frozen phases, not the 2-chain rule; the DAG mempool is deferred
 - Date: 2026-06-19
 - Deciders: Founding architect, distributed systems
 
