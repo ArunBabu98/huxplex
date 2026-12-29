@@ -212,7 +212,7 @@ fn name(error: &InvalidBlock) -> &'static str {
         InvalidBlock::BondForNonValidator { .. } => "BondForNonValidator",
         InvalidBlock::SecondBond { .. } => "SecondBond",
         InvalidBlock::BondBelowMinimum { .. } => "BondBelowMinimum",
-        InvalidBlock::BondBelowFee { .. } => "BondBelowFee",
+        InvalidBlock::SecondParameters { .. } => "SecondParameters",
         InvalidBlock::Unbonded(_) => "Unbonded",
     }
 }
@@ -384,12 +384,14 @@ fn every_invalid_block_variant_is_produced_by_its_own_fault() {
         "BondForNonValidator",
         "SecondBond",
         "BondBelowMinimum",
-        "BondBelowFee",
         "Unbonded",
     ]);
+    // Produced in `tests/parameters.rs` (G7 · S5). S5 also removed S4's `BondBelowFee`, by the
+    // owner's decision that a slash owes no fee, so the count is unchanged.
+    produced.insert("SecondParameters");
     // Unreachable while suite v1 is the only version, as for transactions.
     produced.insert("UnsupportedSuite");
-    // 20 since G7 · S4 (14 before).
+    // 20 since G7 · S4 (14 before); still 20 at S5, one variant gone and one added.
     assert_eq!(produced.len(), 20, "variants produced: {produced:?}");
 
     // And the control still applies: the refusals did not poison anything.

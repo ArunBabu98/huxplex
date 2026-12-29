@@ -127,7 +127,10 @@ A v1 release is "done" when **all** of these are true and tested:
       The speedup is measured by G4-T5 and printed in CI on every architecture; the PQ signature
       overhead and block time are metered per height by G6 and rendered as OpenMetrics text
       (G6-T5); serving them is G7's
-- [ ] Basic governance parameter voting (param changes only)
+- [ ] Basic governance parameter voting (param changes only): **built at G7 · S5** in the ledger
+      and the node: the gas price, `min_bond` and the per-block limits live in state, changed by
+      a quorum of validators' `Transaction` keys, in force from the next block
+      ([03 §3.4](03-hrm-state-transition.md)). Ticked when G7 closes in CI
 
 ## 3. Explicitly OUT of scope for v1
 

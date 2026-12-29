@@ -13,7 +13,9 @@
 > `vclock` entry, shard 0, the parent's plus one. Where this text and ADR-0027 differ, ADR-0027
 > governs until G7 rewrites the sections as built. Rewritten so far: §4 check 4 and §8, the stamp
 > (G7 · S2, 2026-12-29); §2.1 check 9, the fee and the burn (G7 · S3, 2026-12-29); §2.1 checks
-> 3, 6, 8 and 10, §3.3 stake logic and §5's bonds, the slash (G7 · S4, 2026-12-29).
+> 3, 6, 8 and 10, §3.3 stake logic and §5's bonds, the slash (G7 · S4, 2026-12-29); §2.1 checks
+> 3, 6, 8, 9, 10 and 13, §2.3's governed limits, §3.4 parameters logic, §4 and §5's parameters,
+> the parameter change (G7 · S5, 2026-12-29).
 >
 > **Status (2026-12-18).** 🟢 **Built for a single shard** at G3 (signature logic) and G4
 > (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
@@ -119,17 +121,17 @@ Indices below are positions in `body.consumed` (input `i`), `body.created` and `
 |---|---|---|---|
 | 1 | `body.suite` resolves to a signature scheme | `UnsupportedSuite` | ADR-0002 |
 | 2 | at least one input: `|consumed| ≥ 1` | `NoInputs` | D7 |
-| 3 | `|nullifiers| = |consumed|` and `|proofs| = |consumed|`; a transaction with an evidence proof (a slash, §3.3) has exactly one input, nothing created, no outputs and no witnesses | `NullifierCount`, `ProofCount`, `SlashShape` | one nullifier and one proof per input; G7 D4 |
+| 3 | `|nullifiers| = |consumed|` and `|proofs| = |consumed|`; a transaction with an evidence proof (a slash, §3.3) has exactly one input, nothing created, no outputs and no witnesses; one with a quorum proof (a parameter change, §3.4) has exactly one input, one output and one witness per signer | `NullifierCount`, `ProofCount`, `SlashShape`, `QuorumShape` | one nullifier and one proof per input; G7 D4, D6 |
 | 4 | no repeat within `consumed`, within `nullifiers`, or within `created` | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | no in-transaction double spend; D8 |
 | 5 | `body.weight` **equals** the computed weight (§2.3), and that weight is within every per-transaction limit | `WeightMismatch`, `OverLimit(dimension)` | D10; G4 D8 |
-| 6 | for each input `i`, in order: (a) `consumed[i]` is live, giving resource `rᵢ`; (b) `nullifiers[i] = Nullifier(rᵢ, spender_binding)`; (c) `nullifiers[i]` ∉ NullifierSet; (d) `rᵢ` is not a code resource; (e) `proofs[i]`'s kind is `rᵢ`'s logic's: a signature proof under `SIGNATURE_LOGIC_V1`, an evidence proof under `STAKE_LOGIC_V1` for a well-formed bond (§3.3), a program proof under any other `logic_ref`; then, for an evidence proof, (e′) its offender is the validator the bond names; then, for a signature proof, (f) `rᵢ.data` is one canonical public key of the suite's scheme and (g) the proof's witness index is `< |witnesses|`; for a program proof, (h) `rᵢ.logic_ref` names a live code resource | (a) `InputNotLive`, (b) `WrongNullifier`, (c) `AlreadySpent`, (d) `CodeNotSpendable`, (e) `ProofKindMismatch`, (e′) `SlashNotOffender`, (f) `MalformedOwner`, (g) `MissingWitness`, (h) `ProgramNotDeployed` | §3; G4 D11; G7 D3, D4 |
+| 6 | for each input `i`, in order: (a) `consumed[i]` is live, giving resource `rᵢ`; (b) `nullifiers[i] = Nullifier(rᵢ, spender_binding)`; (c) `nullifiers[i]` ∉ NullifierSet; (d) `rᵢ` is not a code resource; (e) `proofs[i]`'s kind is `rᵢ`'s logic's: a signature proof under `SIGNATURE_LOGIC_V1`, an evidence proof under `STAKE_LOGIC_V1` for a well-formed bond (§3.3), a quorum proof under `PARAMETERS_LOGIC_V1` (§3.4), a program proof under any other `logic_ref`; then, for an evidence proof, (e′) its offender is the validator the bond names; then, for a signature proof, (f) `rᵢ.data` is one canonical public key of the suite's scheme and (g) the proof's witness index is `< |witnesses|`; for a program proof, (h) `rᵢ.logic_ref` names a live code resource | (a) `InputNotLive`, (b) `WrongNullifier`, (c) `AlreadySpent`, (d) `CodeNotSpendable`, (e) `ProofKindMismatch`, (e′) `SlashNotOffender`, (f) `MalformedOwner`, (g) `MissingWitness`, (h) `ProgramNotDeployed` | §3; G4 D11; G7 D3, D4, D6 |
 | 7 | *moved to 13 (G4 D11)* | | |
-| 8 | for each output `j`, in order: (a) not ephemeral; (b) its suite is `body.suite`; (c) its encoding fits `MAX_RESOURCE_LEN`; (d) by its logic: under `SIGNATURE_LOGIC_V1`, its `data` is one canonical public key of the suite's scheme; under `CODE_LOGIC_V1`, it is in the canonical code form (§3.2) and its program is valid ([08 §4](08-huxvm.md)); under `STAKE_LOGIC_V1`, never (bonds are created only at genesis, §5), and at genesis only a well-formed bond (§3.3); under any other `logic_ref`, that program is live; (e) its commitment is not live; (f) its nullifier is not spent | (a) `OutputEphemeral`, (b) `OutputSuiteMismatch`, (c) `OutputTooLarge`, (d) `OutputMalformedOwner`, `NonCanonicalCode`, `InvalidProgram { reason }`, `OutputBond`, `OutputMalformedBond` (genesis), `OutputProgramUnavailable`, (e) `OutputNotFresh`, (f) `OutputAlreadySpent` | D8; G4 D4, D11; G7 D3 |
-| 9 | for every label `L`: Σ `quantity` of inputs with `L` = Σ `quantity` of outputs with `L`, summed in `u128`; except `HUX_LABEL`, whose inputs may exceed its outputs. Then `burned` = Σ HUX in − Σ HUX out (0 without HUX) is at least `fee = gas_price × scalar_weight` (§2.3), computed in `u128` | `BalanceOverflow` (a sum overflows), else `Unbalanced` for the smallest unbalanced label (HUX only if it rises); then `FeeOverflow` (the fee overflows), else `Underpaid { fee, burned }` | ADR-0024 §4; ADR-0027 §2, G7 D2 |
-| 10 | each signature input's witness verifies, under `rᵢ`'s owner key, over `Codec(TxBody)` in context `huxplex-{network}:tx:v1`; each evidence proof convicts its offender under the chain's validator set, as the ledger's `Authority` checks it (§3.3) | `BadWitness`, `BadEvidence` | §3.1; G7 D8 |
+| 8 | for each output `j`, in order: (a) not ephemeral; (b) its suite is `body.suite`; (c) its encoding fits `MAX_RESOURCE_LEN`; (d) by its logic: under `SIGNATURE_LOGIC_V1`, its `data` is one canonical public key of the suite's scheme; under `CODE_LOGIC_V1`, it is in the canonical code form (§3.2) and its program is valid ([08 §4](08-huxvm.md)); under `STAKE_LOGIC_V1`, never (bonds are created only at genesis, §5), and at genesis only a well-formed bond (§3.3); under `PARAMETERS_LOGIC_V1`, only at genesis or as a parameter change's output, well formed and safe (§3.4), and a parameter change's output is nothing else; under any other `logic_ref`, that program is live; (e) its commitment is not live; (f) its nullifier is not spent | (a) `OutputEphemeral`, (b) `OutputSuiteMismatch`, (c) `OutputTooLarge`, (d) `OutputMalformedOwner`, `NonCanonicalCode`, `InvalidProgram { reason }`, `OutputBond`, `OutputMalformedBond` (genesis), `OutputParameters`, `OutputMalformedParameters`, `ParametersUnsafe { dimension }`, `OutputProgramUnavailable`, (e) `OutputNotFresh`, (f) `OutputAlreadySpent` | D8; G4 D4, D11; G7 D3, D6 |
+| 9 | for every label `L`: Σ `quantity` of inputs with `L` = Σ `quantity` of outputs with `L`, summed in `u128`; except `HUX_LABEL`, whose inputs may exceed its outputs. Then `burned` = Σ HUX in − Σ HUX out (0 without HUX) is at least `fee = gas_price × scalar_weight` (§2.3), computed in `u128`, unless the transaction is a slash or a parameter change, which owes no fee | `BalanceOverflow` (a sum overflows), else `Unbalanced` for the smallest unbalanced label (HUX only if it rises); then `FeeOverflow` (the fee overflows), else `Underpaid { fee, burned }` | ADR-0024 §4; ADR-0027 §2, G7 D2; the owner's decision at S5 |
+| 10 | each signature input's witness verifies, under `rᵢ`'s owner key, over `Codec(TxBody)` in context `huxplex-{network}:tx:v1`; each evidence proof convicts its offender under the chain's validator set, as the ledger's `Authority` checks it (§3.3); a quorum's signers are strictly ascending, each a validator, at least `⌊2n/3⌋ + 1` of the `n`, and witness `i` verifies under `signers[i]`'s registered `Transaction` key (§3.4) | `BadWitness`, `BadEvidence`, `QuorumUnsorted`, `QuorumDuplicateSigner`, `QuorumNonValidator`, `QuorumShort { signers, needed }`, `QuorumBadSignature` | §3.1; G7 D6, D8 |
 | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share (§3.2) | `ProgramRejected { code }`, `ProgramTrapped { trap }`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
 | 12 | the gas the programs consumed equals the declared `wasm_gas` | `GasMismatch` | G4 D8 |
-| 13 | every witness is used: referenced by a signature proof, or verified successfully by a program's `verify_witness` | `UnusedWitness` | every byte is accounted for (D10); G4 D12 |
+| 13 | every witness is used: referenced by a signature proof, signed by a quorum's signer, or verified successfully by a program's `verify_witness` | `UnusedWitness` | every byte is accounted for (D10); G4 D12 |
 
 Notes on the checks:
 
@@ -157,8 +159,10 @@ Notes on the checks:
   builder that cannot know its final length in advance may round up (`builder::paying`). The
   burn may pay for nothing else: HUX falling never balances another label rising. At a
   `gas_price` of 0 (the devnet parameters', and every chain's before G7) the fee is 0 and every
-  label but HUX is held to G3's rule. `gas_price` is a genesis parameter until G7 · S5 moves it
-  into state. A block's burn is the sum of its transactions', reported with its state changes
+  label but HUX is held to G3's rule. `gas_price` is the parameters' in force (§3.4): a genesis
+  value, or the last a quorum set. A slash and a parameter change owe no fee, whatever the price
+  (the owner's decision at S5): the price can never put the validators' one way of changing it,
+  or of punishing an offence, out of reach. A block's burn is the sum of its transactions', reported with its state changes
   (`StateChanges::burned`) and metered by the node (`hux_burned_total`).
 - **Check 10**: several inputs owned by one key MAY share one witness. Each distinct
   `(witness, key)` pair is verified once. Evidence is verified every time it is checked, never
@@ -168,8 +172,14 @@ Notes on the checks:
   3), so a malformed slash is refused before any lookup; the offender is matched against the
   bond (check 6), a cheap comparison, before the evidence's signatures are verified (check 10),
   the costly step. A slash's single input is the bond, all of which is burned: check 9 sees HUX
-  fall by the bond's quantity, which pays the slash's fee (§5 guarantees it can). Its weight is
-  sealed as any transaction's (§2.3).
+  fall by the bond's quantity, and a slash owes no fee. Its weight is sealed as any
+  transaction's (§2.3) and counts against the block limits.
+- **Checks 3, 6, 8 and 10 for a parameter change** (G7 · S5; ADR-0027 §4). The shape comes first
+  (check 3); the input's logic is matched to the quorum proof (check 6); the output is the next
+  parameters resource, well formed and safe (check 8); and only then are the signers judged and
+  their signatures verified (check 10): order, then membership, then the count, then each
+  signature, so a malformed quorum never costs a verification. Check 9 sees the parameters'
+  own label conserved (one in, one out) and no HUX: a change owes no fee.
 - **Checks 11–13** come last because they are the most expensive: a malformed, unbalanced or
   badly signed transaction never runs a program.
 - **Replaced at G4 · S7.** G3 refused every program proof with `ProgramLogicUnavailable`, an
@@ -217,7 +227,8 @@ at most two steps. Because the weight is in the signed body, a block whose witne
 pruned cannot be re-declared lighter without changing its `TxId`, `tx_root` and `BlockId` (§7).
 
 The coefficients and the limits are **governance parameters** (`LedgerParams`), fixed at genesis
-in v1. Every node of a network MUST run with the same values. Only the formula's shape is
+in v1, except the per-block limits, which a chain keeping its parameters in state may change by a
+quorum of validators (§3.4; G7 · S5). Every node of a network MUST run with the same values. Only the formula's shape is
 consensus-fixed ([01 §3.4](01-data-model-and-encoding.md)). Each dimension and the scalar weight
 have a per-transaction limit and a per-block limit; the per-block limit applies to the sum over
 the body. The devnet values (`LedgerParams::devnet`) are:
@@ -351,8 +362,51 @@ The ledger checks the evidence through the `Authority` its caller gives it (G7 D
 gives the chain's validator set, whose spec genesis commits, so the verdict is a function of the
 chain. A ledger with no authority convicts no one. Anyone may submit a slash; it needs no witness.
 Its nullifier makes it once: a second slash of the same bond, on the same or other evidence, finds
-the bond gone (`InputNotLive`). The whole bond is burned, its fee among it; nothing is paid to the
-reporter in v1.
+the bond gone (`InputNotLive`). The whole bond is burned, and a slash owes no fee (§2.1 check 9);
+nothing is paid to the reporter in v1.
+
+### 3.4 Parameters logic: governed parameters 🟢 (G7 · S5)
+
+```
+logic_ref = PARAMETERS_LOGIC_V1 = H("huxplex:builtin-logic:v1", "parameters")
+label     = PARAMETERS_LABEL    = H("huxplex:label:v1", "parameters")
+quantity  = 1
+data      = Codec(Parameters)   { gas_price: u64, min_bond: u128, block_limits }
+ephemeral = false
+```
+
+`block_limits` is the six per-block limits of §2.3 in the order bytes, inputs, outputs,
+wasm_gas, causal_complexity, scalar. The layout is pinned by
+`crates/hux-state/tests/vectors/parameters_v1.hex`, the two hashes beside it. A resource of this
+shape is **the parameters resource**. A chain that allocates one at genesis (§5) keeps its
+**governed parameters** in state; the rest of `LedgerParams` (network, coefficients,
+per-transaction limits) stays fixed at genesis. A chain without it keeps its configuration's
+values, as every chain made before G7 does.
+
+It is consumed by exactly one thing, a **parameter change**: a transaction whose only input is
+it, whose proof is `LogicProof::Quorum` (kind 5, [01](01-data-model-and-encoding.md)) naming the
+signers, whose witnesses are their signatures in the same order, and whose only output is the
+next parameters resource, fresh as every output must be (the builder takes the input's nonce
+plus one). The signers are a quorum of the
+validator set the ledger's `Authority` names, `⌊2n/3⌋ + 1` distinct validators, each signing
+`Codec(TxBody)` in `huxplex-{network}:tx:v1` with the `Transaction` key its registration binds
+([04](04-consensus-spec.md)). A ledger with no authority has no validators, so its parameters
+never change. Its own label and quantity 1 make check 9 keep exactly one parameters resource in
+existence; a second change of the same resource finds it gone (`InputNotLive`).
+
+A change's output MUST be **safe**: no per-block limit below the per-transaction limit of the
+same dimension (`ParametersUnsafe { dimension }`, the first in the order above). Otherwise a
+quorum could lower a block below the size of the transaction that would raise it again, and no
+later change could ever fit in a block (the owner's decision at S5). The rule holds at genesis
+too.
+
+**In force from the next block.** Each block is checked under the parameters of its parent's
+state: a change committed in block `h` governs block `h + 1` on, and block `h`, every
+transaction in it, is checked under the old values (G7-E4). The node's mempool judges and selects
+under the same parameters.
+
+`min_bond` is recorded with the others, but binds only genesis (§5): v1 creates no bond after
+it (G7 D3).
 
 ## 4. Blocks 🟢
 
@@ -367,7 +421,7 @@ transaction. An invalid block changes nothing.
 | 3 | a QC is present, and certifies the parent: its `block_id` is `BlockId(T)` and its `height` is `T.height` | `MissingQc`, `QcNotForParent` |
 | 4 | the causal stamp follows `T`'s: exactly one `vclock` entry, shard 0's counter plus one, and an HLC not below `T`'s (§8; G7 · S2) | `CausalRegression(StampFault)` |
 | 5 | `tx_root` is the body's (below) | `TxRootMismatch` |
-| 6 | the body's summed **computed** weight is within every block limit (§2.3) | `OverLimit(dimension)` |
+| 6 | the body's summed **computed** weight is within every block limit (§2.3), under the parameters in force: those of `T`'s state (§3.4) | `OverLimit(dimension)` |
 | 7 | every transaction is valid against the state left by those before it, and is applied in order (§2), validated in parallel (§4.1) | `Transaction { index, error }` |
 | 8 | `state_root` is the resulting state's (§1) | `StateRootMismatch` |
 
@@ -461,11 +515,17 @@ ledger holds them to its `Authority`, in this order:
 | each bond names a validator of the authority's set (with no authority, none does) | `BondForNonValidator { allocation }` |
 | no validator holds two bonds | `SecondBond { allocation }` |
 | each bond holds at least `min_bond` | `BondBelowMinimum { allocation }` |
-| each bond can pay the largest transaction's fee, `gas_price × tx_limits.scalar` (§2.3), so a slash of it can always pay its own | `BondBelowFee { allocation }` |
 | when `min_bond > 0`, every validator holds a bond | `Unbonded(validator)` |
 
-At `min_bond = 0` (the devnet parameters', until G7 · S5 moves it into state) a validator may
-hold no bond, as on every chain made before G7.
+`min_bond` is the genesis parameters' (below), else the configuration's. At `min_bond = 0` (the
+devnet configuration's) a validator may hold no bond, as on every chain made before G7. G7 · S4
+also required each bond to pay the largest transaction's fee, so that its slash could pay its
+own (`BondBelowFee`); G7 · S5 removed the rule with the slash's fee (§2.1 check 9).
+
+**Parameters** (G7 · S5). Genesis may allocate one parameters resource (§3.4); a second is
+`SecondParameters { allocation }`. As an allocation it passes check 8, so unsafe values are
+`Allocation(ParametersUnsafe { … })`. Its values govern from genesis on, the bond rules above
+included.
 
 ## 6. Determinism requirements 🟢
 

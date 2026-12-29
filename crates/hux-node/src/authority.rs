@@ -9,10 +9,14 @@
 //!
 //! Every input is the chain spec, whose id genesis commits through the chain-spec marker, so
 //! every honest node of a chain holds the same authority and gives every slash the same verdict.
+//!
+//! A quorum signer's key (G7 · S5) is the `Transaction` key the validator's registration binds,
+//! read from the same spec.
 
 use std::sync::Arc;
 
 use hux_consensus::{qc::verify_evidence, set::ValidatorSet};
+use hux_crypto::publickey::PublicKey;
 use hux_state::authority::Authority;
 use hux_types::consensus::{Evidence, Hash32, ValidatorId};
 
@@ -44,5 +48,11 @@ impl Authority for SetAuthority {
         verify_evidence(&self.set, evidence.clone())
             .map(drop)
             .map_err(|refusal| refusal.to_string())
+    }
+
+    fn transaction_key(&self, validator: &ValidatorId) -> Option<&PublicKey> {
+        self.set
+            .registration(validator)
+            .map(|registration| &registration.terms().tx_key)
     }
 }

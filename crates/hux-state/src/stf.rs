@@ -21,17 +21,17 @@
 //! |---|---|---|---|
 //! | 1 | the suite resolves to a signature scheme | [`InvalidTx::UnsupportedSuite`] | HRM §2.2 |
 //! | 2 | at least one input | [`InvalidTx::NoInputs`] | D7 |
-//! | 3 | one nullifier and one proof per input; a slash (an evidence proof) has exactly one input, no outputs and no witnesses | `NullifierCount`, `ProofCount`, `SlashShape` | HRM §2.3; G7 D4 |
+//! | 3 | one nullifier and one proof per input; a slash (an evidence proof) has exactly one input, no outputs and no witnesses; a parameter change (a quorum proof) exactly one input, one output and one witness per signer | `NullifierCount`, `ProofCount`, `SlashShape`, `QuorumShape` | HRM §2.3; G7 D4, D6 |
 //! | 4 | no repeated input, nullifier or output | `DuplicateInput`, `DuplicateNullifier`, `DuplicateOutput` | HRM §2.5, D8 |
 //! | 5 | declared weight = computed weight, within limits: `wasm_gas` as declared if the transaction has a program input, else 0 | `WeightMismatch`, `OverLimit` | HRM §2.8, D10; G4 D8 |
-//! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present), stake (an evidence proof whose offender the bond names) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness`, `SlashNotOffender` | HRM §2.4, §2.6; G4 D11; G7 D3, D4 |
+//! | 6 | each input: live, its nullifier, unspent, not code; then by its logic: signature (a signature proof, a valid owner key, its witness present), stake (an evidence proof whose offender the bond names), parameters (a quorum proof) or a program (a program proof, the program deployed) | `InputNotLive` … `MissingWitness`, `SlashNotOffender` | HRM §2.4, §2.6; G4 D11; G7 D3, D4, D6 |
 //! | 7 | *moved to 13 by G4: a program may use any witness, so use is known only after 11* | | G4 D11 |
-//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; stake: never, bonds are genesis's; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent`, `OutputBond` | D8; G4 D4, D8, D11; G7 D3 |
-//! | 9 | per label, Σ consumed = Σ created, except HUX, which may fall: by at least the fee, and the whole fall is burned | `Unbalanced`, `BalanceOverflow`, `FeeOverflow`, `Underpaid` | HRM §2.7, ADR-0024 §4; ADR-0027 §2, G7 D2 |
-//! | 10 | each signature input's witness verifies under its owner key in `tx:v1`; each slash's evidence convicts its offender under the [`Authority`] | `BadWitness`, `BadEvidence` | HRM §2.6, §3; G7 D8 |
+//! | 8 | each output: not ephemeral, the transaction's suite, storable, then by logic (signature: a valid owner key; code: canonical, a valid program; stake: never, bonds are genesis's; parameters: only as a parameter change's one output, well formed and safe; a program: deployed), fresh | `OutputEphemeral` … `OutputAlreadySpent`, `OutputBond`, `OutputParameters`, `OutputMalformedParameters`, `ParametersUnsafe` | D8; G4 D4, D8, D11; G7 D3, D6 |
+//! | 9 | per label, Σ consumed = Σ created, except HUX, which may fall: by at least the fee, and the whole fall is burned. A slash or a parameter change owes no fee | `Unbalanced`, `BalanceOverflow`, `FeeOverflow`, `Underpaid` | HRM §2.7, ADR-0024 §4; ADR-0027 §2, G7 D2; owner's decision at S5 |
+//! | 10 | each signature input's witness verifies under its owner key in `tx:v1`; each slash's evidence convicts its offender under the [`Authority`]; a quorum's signers are strictly ascending, each a validator, at least [`quorum`] of them, and witness `i` verifies under `signers[i]`'s `Transaction` key | `BadWitness`, `BadEvidence`, `QuorumUnsorted`, `QuorumDuplicateSigner`, `QuorumNonValidator`, `QuorumShort`, `QuorumBadSignature` | HRM §2.6, §3; G7 D6, D8 |
 //! | 11 | each program input's program accepts, run in input order on the declared `wasm_gas`, which they share | `ProgramRejected`, `ProgramTrapped`, `OutOfGas`, `StackExhausted` | G4 D8, D10, D11 |
 //! | 12 | the gas the programs consumed = the declared `wasm_gas` | `GasMismatch` | G4 D8 |
-//! | 13 | every witness is used: by a signature proof, or verified by a program | `UnusedWitness` | D10 (every byte is accounted for); G4 D12 |
+//! | 13 | every witness is used: by a signature proof, by a quorum, or verified by a program | `UnusedWitness` | D10 (every byte is accounted for); G4 D12 |
 //!
 //! HRM §2.9, causal validity, is a block property in v1: the frozen `TxBody` carries no causal
 //! stamp (D10, D11).
@@ -83,7 +83,7 @@ use hux_types::{
     codec::Codec,
     consensus::{
         Evidence, Hash32, LogicProof, MAX_RESOURCE_LEN, Nullifier, Resource, ResourceCommitment,
-        Transaction, TxWeight,
+        Transaction, TxWeight, ValidatorId,
     },
 };
 use hux_vm::{
@@ -91,12 +91,12 @@ use hux_vm::{
 };
 
 use crate::{
-    authority::{Authority, NoAuthority},
+    authority::{Authority, NoAuthority, quorum},
     error::StoreError,
     fee::{fee, hux_label},
     logic::{
-        bond_validator, deployed_program, is_bond, is_canonical_code, is_code, owner_key,
-        signature_logic, spender_binding,
+        bond_validator, deployed_program, is_bond, is_canonical_code, is_code, is_parameters,
+        owner_key, read_parameters, signature_logic, spender_binding,
     },
     parallel::TxMemo,
     params::{LedgerParams, WeightLimits, WeightTotals},
@@ -150,6 +150,11 @@ pub enum InvalidTx {
          witness, so the whole bond burns (G7 D4)"
     )]
     SlashShape,
+    #[error(
+        "a parameter change consumes exactly one resource, the parameters, creates exactly one, \
+         the next parameters, and carries one witness per signer (G7 D6)"
+    )]
+    QuorumShape,
     #[error("input {input} repeats an earlier input")]
     DuplicateInput { input: usize },
     #[error("nullifier {input} repeats an earlier one: a double spend within the transaction")]
@@ -205,6 +210,21 @@ pub enum InvalidTx {
         "allocation {output} is not a well-formed bond: HUX, one canonical ValidatorId (G7 D3)"
     )]
     OutputMalformedBond { output: usize },
+    #[error(
+        "output {output} is under the parameters logic: only a parameter change creates one, and \
+         only genesis the first (G7 D6)"
+    )]
+    OutputParameters { output: usize },
+    #[error(
+        "output {output} is not a well-formed parameters resource: its label, quantity 1, one \
+         canonical Parameters (G7 D6)"
+    )]
+    OutputMalformedParameters { output: usize },
+    #[error(
+        "output {output}'s block limit in {dimension:?} is below the per-transaction limit: no \
+         later change might fit in a block (G7 · S5)"
+    )]
+    ParametersUnsafe { output: usize, dimension: Dimension },
     #[error("output {output} is a code resource not in the canonical form (G4 D4)")]
     NonCanonicalCode { output: usize },
     #[error("output {output} deploys an invalid program: {reason} ({})", reason.rule())]
@@ -235,6 +255,19 @@ pub enum InvalidTx {
          (G7 D8)"
     )]
     BadEvidence { input: usize },
+    #[error("quorum signer {signer} is not after the one before it: signers ascend (G7 D6)")]
+    QuorumUnsorted { signer: usize },
+    #[error("quorum signer {signer} repeats the one before it: each validator signs once (G7 D6)")]
+    QuorumDuplicateSigner { signer: usize },
+    #[error("quorum signer {signer} is not a validator of the chain (G7 D6)")]
+    QuorumNonValidator { signer: usize },
+    #[error("{signers} quorum signers, below the {needed} a parameter change needs (G7 D6)")]
+    QuorumShort { signers: usize, needed: usize },
+    #[error(
+        "quorum signer {signer}'s witness does not verify under its registered Transaction key \
+         (G7 D6)"
+    )]
+    QuorumBadSignature { signer: usize },
     #[error("input {input}'s program rejected it, exiting with code {code}")]
     ProgramRejected { input: usize, code: u64 },
     #[error("input {input}'s program trapped: {trap} ({})", trap.name())]
@@ -408,6 +441,20 @@ pub fn validate_with(
     if slashes && (inputs != 1 || !body.created.is_empty() || !tx.witnesses.is_empty()) {
         return Err(InvalidTx::SlashShape.into());
     }
+    // A parameter change stands alone too: the parameters in, the next parameters out, and the
+    // quorum's signatures, witness i being signer i's, and nothing else (G7 D6).
+    let quorum_signers = body.proofs.iter().find_map(|proof| match proof {
+        LogicProof::Quorum { signers } => Some(signers.as_slice()),
+        _ => None,
+    });
+    if let Some(signers) = quorum_signers
+        && (inputs != 1 || body.created.len() != 1 || tx.witnesses.len() != signers.len())
+    {
+        return Err(InvalidTx::QuorumShape.into());
+    }
+    // A slash or a parameter change is authorised by its evidence or its quorum, not paid for:
+    // it owes no fee, so no price a quorum sets can stop either (owner's decision, G7 · S5).
+    let exempt = slashes || quorum_signers.is_some();
 
     // 4. No repeats.
     if let Some(input) = first_repeat(&body.consumed) {
@@ -455,6 +502,7 @@ pub fn validate_with(
         }
         let under_signature = resource.logic_ref == signature_logic();
         let under_stake = is_bond(&resource);
+        let under_parameters = is_parameters(&resource);
         match &body.proofs[input] {
             LogicProof::Signature { witness } if under_signature => {
                 let owner = owner_key(&resource)
@@ -474,7 +522,10 @@ pub fn validate_with(
                 }
                 slashed.push((input, evidence.as_ref()));
             }
-            LogicProof::Program { .. } if !under_signature && !under_stake => {
+            // The parameters are consumed only by a quorum, whose signatures are check 10's. The
+            // shape (check 3) made this the only input.
+            LogicProof::Quorum { .. } if under_parameters => {}
+            LogicProof::Program { .. } if !under_signature && !under_stake && !under_parameters => {
                 if let Entry::Vacant(entry) = programs.entry(resource.logic_ref) {
                     let program = deployed_program(view, &resource.logic_ref)?
                         .ok_or(InvalidTx::ProgramNotDeployed { input })?;
@@ -488,14 +539,20 @@ pub fn validate_with(
 
     // 7. Moved to 13 (G4 D11).
 
-    // 8. Outputs.
+    // 8. Outputs. A parameter change's one output must be the next parameters.
+    let creation = if quorum_signers.is_some() {
+        Creation::ParameterChange
+    } else {
+        Creation::Transaction
+    };
     for (output, resource) in tx.outputs.iter().enumerate() {
-        check_new_resource(params, view, body.suite, scheme, resource, false)
+        check_new_resource(params, view, body.suite, scheme, resource, creation)
             .map_err(|fault| fault.at(output))?;
     }
 
-    // 9. Balance, and the fee: HUX may fall, by at least the fee.
-    let burned = check_balance(params, &weight, &consumed, &tx.outputs)?;
+    // 9. Balance, and the fee: HUX may fall, by at least the fee, which a slash or a parameter
+    // change does not owe.
+    let burned = check_balance(params, &weight, &consumed, &tx.outputs, exempt)?;
 
     // 10. Signatures, each (witness, key) pair once.
     let mut verified: BTreeSet<(usize, Vec<u8>)> = BTreeSet::new();
@@ -525,6 +582,10 @@ pub fn validate_with(
             return Err(InvalidTx::BadEvidence { input }.into());
         }
     }
+    if let Some(signers) = quorum_signers {
+        check_quorum(params.network, authority, tx, signers)?;
+        used.extend(0..signers.len());
+    }
 
     // 11. Programs, in input order, sharing the declared gas.
     let run = match memo.and_then(TxMemo::programs) {
@@ -552,7 +613,8 @@ pub fn validate_with(
         .into());
     }
 
-    // 13. Every witness used: by a signature proof (10), or verified by a program (11).
+    // 13. Every witness used: by a signature proof or a quorum (10), or verified by a program
+    // (11).
     used.extend(run.verified_witnesses);
     if let Some(witness) = (0..tx.witnesses.len()).find(|w| !used.contains(w)) {
         return Err(InvalidTx::UnusedWitness { witness }.into());
@@ -657,6 +719,63 @@ pub fn run_programs<P: AsRef<[u8]>>(
     Ok(run)
 }
 
+/// Check 10 for a parameter change (G7 D6): `signers` strictly ascending, each a validator of
+/// `authority`, at least [`quorum`] of the validators, and witness `i` verifying under
+/// `signers[i]`'s registered `Transaction` key over the body, in `tx:v1` on `network`.
+///
+/// The cheap checks come first, so a list that could never be a quorum costs no verification:
+/// order, then membership, then the count, then the signatures. A quorum's signatures are not
+/// memoised by parallel validation: a change is rare, and the parallel phase need not know the
+/// validator set (as for evidence).
+fn check_quorum(
+    network: Network,
+    authority: &dyn Authority,
+    tx: &Transaction,
+    signers: &[ValidatorId],
+) -> Result<(), InvalidTx> {
+    for (signer, pair) in signers.windows(2).enumerate() {
+        if pair[1] == pair[0] {
+            return Err(InvalidTx::QuorumDuplicateSigner { signer: signer + 1 });
+        }
+        if pair[1] < pair[0] {
+            return Err(InvalidTx::QuorumUnsorted { signer: signer + 1 });
+        }
+    }
+    let mut keys = Vec::with_capacity(signers.len());
+    for (signer, validator) in signers.iter().enumerate() {
+        keys.push(
+            authority
+                .transaction_key(validator)
+                .ok_or(InvalidTx::QuorumNonValidator { signer })?,
+        );
+    }
+    let needed = quorum(authority.validators().len());
+    if signers.len() < needed {
+        return Err(InvalidTx::QuorumShort {
+            signers: signers.len(),
+            needed,
+        });
+    }
+    for (signer, key) in keys.into_iter().enumerate() {
+        if !matches!(tx.verify_witness(signer, key, network), Ok(true)) {
+            return Err(InvalidTx::QuorumBadSignature { signer });
+        }
+    }
+    Ok(())
+}
+
+/// What a new resource is being created by, which decides the builtin logics it may be under
+/// (check 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Creation {
+    /// A genesis allocation: a bond or the first parameters resource may be created.
+    Genesis,
+    /// A parameter change's output: it must be the next parameters resource.
+    ParameterChange,
+    /// Any other transaction's output: neither a bond nor parameters.
+    Transaction,
+}
+
 /// Why a new resource (a transaction output, or a genesis allocation) is refused, before it is
 /// given its position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -668,6 +787,9 @@ pub(crate) enum NewResourceFault {
     MalformedOwner,
     Bond,
     MalformedBond,
+    Parameters,
+    MalformedParameters,
+    UnsafeParameters(Dimension),
     NonCanonicalCode,
     InvalidProgram(Refusal),
     NotFresh,
@@ -685,6 +807,13 @@ impl NewResourceFault {
             NewResourceFault::MalformedOwner => InvalidTx::OutputMalformedOwner { output },
             NewResourceFault::Bond => InvalidTx::OutputBond { output },
             NewResourceFault::MalformedBond => InvalidTx::OutputMalformedBond { output },
+            NewResourceFault::Parameters => InvalidTx::OutputParameters { output },
+            NewResourceFault::MalformedParameters => {
+                InvalidTx::OutputMalformedParameters { output }
+            }
+            NewResourceFault::UnsafeParameters(dimension) => {
+                InvalidTx::ParametersUnsafe { output, dimension }
+            }
             NewResourceFault::NonCanonicalCode => InvalidTx::NonCanonicalCode { output },
             NewResourceFault::InvalidProgram(reason) => {
                 InvalidTx::InvalidProgram { output, reason }
@@ -704,8 +833,13 @@ impl NewResourceFault {
 /// - signature logic, with an owner key of `scheme`;
 /// - code (G4 D4), canonical and holding a valid program; the cheap form check comes before the
 ///   program's linear validation;
-/// - stake (G7 D3): only at `genesis`, and then a well-formed bond
+/// - stake (G7 D3): only at genesis, and then a well-formed bond
 ///   ([`crate::logic::bond_validator`]); outside genesis, never (`OutputBond`);
+/// - parameters (G7 D6): only at genesis or as a parameter change's output, and then a
+///   well-formed parameters resource ([`crate::logic::read_parameters`]) whose block limits are
+///   safe ([`crate::params::Parameters::unsafe_dimension`]); otherwise never
+///   (`OutputParameters`). A parameter change's output under any other logic is
+///   `OutputMalformedParameters`: the change must renew the parameters, not destroy them;
 /// - any other `logic_ref`, which names a program: it must be **live now**, a code resource in
 ///   `view` (G4 D8, D11). Every live resource then stays spendable, because a code resource is
 ///   never consumed. `view` is the state before this transaction, so a program deployed by the
@@ -717,9 +851,12 @@ pub(crate) fn check_new_resource(
     suite: AlgoSuite,
     scheme: SignatureSchemeId,
     resource: &Resource,
-    genesis: bool,
+    creation: Creation,
 ) -> Result<(), NewResourceError> {
     use NewResourceFault as F;
+    if creation == Creation::ParameterChange && !is_parameters(resource) {
+        return Err(F::MalformedParameters.into());
+    }
     if resource.ephemeral {
         return Err(F::Ephemeral.into());
     }
@@ -739,11 +876,19 @@ pub(crate) fn check_new_resource(
         }
         validate_program(&resource.data).map_err(F::InvalidProgram)?;
     } else if is_bond(resource) {
-        if !genesis {
+        if creation != Creation::Genesis {
             return Err(F::Bond.into());
         }
         if bond_validator(resource).is_none() {
             return Err(F::MalformedBond.into());
+        }
+    } else if is_parameters(resource) {
+        if creation == Creation::Transaction {
+            return Err(F::Parameters.into());
+        }
+        let parameters = read_parameters(resource).ok_or(F::MalformedParameters)?;
+        if let Some(dimension) = parameters.unsafe_dimension(params) {
+            return Err(F::UnsafeParameters(dimension).into());
         }
     } else if deployed_program(view, &resource.logic_ref)?.is_none() {
         return Err(F::ProgramUnavailable.into());
@@ -794,12 +939,14 @@ impl NewResourceError {
 /// verdict does not depend on input or output order. A label is unbalanced when its two sums
 /// differ, except that HUX consuming more than it creates is a burn, not a fault: HUX *rising*
 /// is a mint, and as unbalanced as any other label's. Only once every label is balanced is the
-/// burn held to the fee (`Underpaid`).
+/// burn held to the fee (`Underpaid`), unless the transaction is `exempt`, a slash or a parameter
+/// change (G7 · S5), whose burn may be anything, a slash's being its whole bond.
 fn check_balance(
     params: &LedgerParams,
     weight: &TxWeight,
     consumed: &[Resource],
     created: &[Resource],
+    exempt: bool,
 ) -> Result<u128, InvalidTx> {
     let hux = hux_label();
     let mut totals: BTreeMap<Hash32, (u128, u128)> = BTreeMap::new();
@@ -830,6 +977,9 @@ fn check_balance(
         });
     }
     let burned = totals.get(&hux).map_or(0, |(c, o)| c - o);
+    if exempt {
+        return Ok(burned);
+    }
     let due = fee(params, weight).ok_or(InvalidTx::FeeOverflow)?;
     if burned < due {
         return Err(InvalidTx::Underpaid { fee: due, burned });

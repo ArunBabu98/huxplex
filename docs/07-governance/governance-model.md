@@ -1,5 +1,15 @@
 # Governance Model — Hive-Mind Sovereignty
 
+> **As built in v1 (G7 · S5, 2026-12-29;
+> [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §4).** Far less than this page:
+> v1's only governance is **parameter voting by the validators**. A chain keeps its gas price,
+> `min_bond` and per-block limits in one resource in state; a transaction consuming it with the
+> signatures of `⌊2n/3⌋ + 1` distinct validators' registered `Transaction` keys replaces them, in
+> force from the next block. A change that would let a block hold less than one transaction may,
+> and so could shut governance out, is refused. There are no chambers, proposals, deliberation,
+> veto, bonds on proposals or epochs in v1 ([HRM spec §3.4](../15-specifications/03-hrm-state-transition.md);
+> [v1 scope](../15-specifications/06-v1-scope.md)). What follows is the design beyond v1.
+
 ## The model in one diagram
 
 ```mermaid

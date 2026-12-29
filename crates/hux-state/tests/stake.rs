@@ -3,11 +3,12 @@
 //! gate tests G7-E2 and G7-E3). The live half of G7-E2 is `hux-node`'s.
 //!
 //! The chain is `common::stake`'s: four validators, each bonded with 10,000,000 HUX at genesis,
-//! `min_bond` 1,000,000 and `gas_price` 1, so every slash pays a real fee from the bond it burns.
+//! `min_bond` 1,000,000 and `gas_price` 1: a real fee for every other transaction. A slash owes
+//! none (G7 · S5, owner's decision), so it burns its bond whatever the price.
 //!
 //! | Test | Property |
 //! |---|---|
-//! | `the_genesis_bond_rules_each_refuse_by_name` | an authority for another chain; a bond for a non-validator; a second bond; a bond under `min_bond`; a bond under the largest fee; an unbonded validator when `min_bond` > 0; a malformed bond; a bond without a validator set: each refused by name, and nothing committed. At `min_bond` 0 a validator may hold none |
+//! | `the_genesis_bond_rules_each_refuse_by_name` | an authority for another chain; a bond for a non-validator; a second bond; a bond under `min_bond`; an unbonded validator when `min_bond` > 0; a malformed bond; a bond without a validator set: each refused by name, and nothing committed. At `min_bond` 0 a validator may hold none; a bond below the largest fee is accepted, and slashed (S5) |
 //! | **`g7_e2_a_double_sign_is_slashed_once`** | evidence of a double-sign burns the offender's bond, all of it, through a block; HUX falls by exactly the bond; a second slash of the burned bond, forged evidence, and an honest validator's bond are each refused by name |
 //! | **`g7_e3_a_causal_regression_is_slashed_from_headers_alone`** | evidence of a causal regression, whose parent header no ledger here ever held, burns the proposer's bond; forged or misdirected, it is refused |
 //! | `a_bond_is_spent_only_by_a_slash` | a bond's owner cannot spend it: not by a signature proof, nor a program proof; evidence cannot spend a coin; a slash cannot be bundled with another input |
@@ -87,28 +88,29 @@ fn the_genesis_bond_rules_each_refuse_by_name() {
         InvalidBlock::SecondBond { allocation: 4 }
     );
 
-    // Under min_bond; at min_bond but under the largest fee (gas_price × tx_limits.scalar).
-    let largest_fee = u128::from(p.gas_price) * p.tx_limits.scalar;
-    assert!(
-        MIN_BOND < largest_fee,
-        "the fixture keeps the two rules apart"
-    );
+    // Under min_bond.
     let small = bond(suite(), validator(1), MIN_BOND - 1, 1);
     assert_eq!(
         genesis_refused(p, &with_bond(1, small)),
         InvalidBlock::BondBelowMinimum { allocation: 1 }
     );
-    let cheap = bond(suite(), validator(1), largest_fee - 1, 1);
-    assert_eq!(
-        genesis_refused(p, &with_bond(1, cheap)),
-        InvalidBlock::BondBelowFee { allocation: 1 }
+    // At min_bond, though below the largest fee (gas_price × tx_limits.scalar): accepted since
+    // S5, which removed S4's `BondBelowFee` (owner's decision): a slash owes no fee, so a bond of
+    // any size can always be slashed, whatever price a quorum later sets. Shown by slashing it.
+    let largest_fee = u128::from(p.gas_price) * p.tx_limits.scalar;
+    assert!(MIN_BOND < largest_fee, "the bond is below the largest fee");
+    let modest = bond(suite(), validator(1), MIN_BOND, 1);
+    let mut cheap = Ledger::open(MemoryStore::new(), p);
+    cheap.set_authority(Arc::new(TestAuthority::staked()));
+    cheap
+        .init_genesis(&with_bond(1, modest.clone()))
+        .expect("a bond of min_bond is enough");
+    let burn = builder::slash(NET, &modest, double_sign(1, 2)).unwrap();
+    assert!(
+        fee(&p, &burn.body.weight).unwrap() > 0,
+        "a fee an ordinary transaction would owe"
     );
-    let exact = bond(suite(), validator(1), largest_fee, 1);
-    let mut at_fee = Ledger::open(MemoryStore::new(), p);
-    at_fee.set_authority(Arc::new(TestAuthority::staked()));
-    at_fee
-        .init_genesis(&with_bond(1, exact))
-        .expect("a bond of exactly the largest fee is enough");
+    assert_eq!(commit(&mut cheap, vec![burn]).unwrap(), MIN_BOND);
 
     // A validator without a bond, while min_bond is above 0.
     let mut unbonded = staked_config(vec![]);
@@ -188,13 +190,11 @@ fn g7_e2_a_double_sign_is_slashed_once() {
     let before = hux_supply(ledger.store());
     assert_eq!(before, 4 * BOND);
 
-    // Validator 2 double-signed at height 5: its bond burns, all of it, the fee among it.
+    // Validator 2 double-signed at height 5: its bond burns, all of it. (An ordinary transaction
+    // of this weight would owe a fee; a slash owes none since S5, and burns the bond regardless.)
     let burn = slash(2, double_sign(2, 5));
     let owed = fee(&staked_params(), &burn.body.weight).unwrap();
-    assert!(
-        owed > 0 && owed < BOND,
-        "a real fee, paid from the bond: {owed}"
-    );
+    assert!(owed > 0 && owed < BOND, "a fee at this price: {owed}");
     assert_eq!(commit(&mut ledger, vec![burn]).unwrap(), BOND);
     assert_eq!(hux_supply(ledger.store()), before - BOND);
     assert!(

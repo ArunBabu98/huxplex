@@ -13,7 +13,8 @@
 > gas, and `LogicProof` kind 3 reserved, at G4 (run [50278994305](https://github.com/ArunBabu98/huxplex/actions/runs/50278994305)); 🟢 the G6 types
 > (§3.6: registrations, the chain spec, gossip, evidence, the block protocol) built at G6, each
 > pinned by a golden vector (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)); `ValidatorId` derived (§3);
-> 🟢 `LogicProof` kind 4, `Evidence`, at G7 · S4 (`transaction_slash_v1.hex`, §3.2).
+> 🟢 `LogicProof` kind 4, `Evidence`, at G7 · S4 (`transaction_slash_v1.hex`, §3.2); 🟢 kind 5,
+> `Quorum`, and the parameters resource at G7 · S5 (`transaction_parameters_v1.hex`, §3.1, §3.2).
 
 ## 1. Encoding rules (the determinism contract)
 
@@ -83,12 +84,15 @@ Nullifier          = BLAKE3-derive_key("huxplex:nullifier:v1",  Codec(Resource) 
 Its position and width are fixed here (D4), so a shielded suite can replace it with a secret key
 without changing the layout.
 
-`logic_ref` names what controls the resource. In v1 it is one of four things
+`logic_ref` names what controls the resource. In v1 it is one of five things
 ([03 §3](03-hrm-state-transition.md)): `SIGNATURE_LOGIC_V1`, the owner's key in `data`;
 `CODE_LOGIC_V1`, for a **code resource**, whose `data` is a deployed HuxVM program and which is
 never consumable; `STAKE_LOGIC_V1 = H("huxplex:builtin-logic:v1", "stake")`, for a validator's
 **bond**, HUX whose `data` is `Codec(ValidatorId)`, created only at genesis and consumed only by
-evidence (G7 · S4, [03 §3.3](03-hrm-state-transition.md)); or a **program id**, the `ResourceCommitment` of a live code resource
+evidence (G7 · S4, [03 §3.3](03-hrm-state-transition.md)); `PARAMETERS_LOGIC_V1 =
+H("huxplex:builtin-logic:v1", "parameters")`, for the chain's **parameters resource**, quantity
+1 of `PARAMETERS_LABEL` whose `data` is `Codec(Parameters)`, allocated at genesis and renewed
+only by a quorum of validators (G7 · S5, [03 §3.4](03-hrm-state-transition.md)); or a **program id**, the `ResourceCommitment` of a live code resource
 ([08 §9](08-huxvm.md), ADR-0025 §4). A program id is therefore content-addressed like every
 commitment.
 
@@ -101,6 +105,7 @@ LogicProof  = kind: u8 ‖ witness: u16 ‖ program: len ‖ bytes
               kind 1 = Signature (program empty) · kind 2 = Program (witness 0) · 0 never
               kind 3 reserved for proof-verified logic, refused (ADR-0025 §5)
               kind 4 = Evidence (witness 0, program = Codec(Evidence)) (G7 · S4, ADR-0027 §3)
+              kind 5 = Quorum (witness 0, program = Codec(Vec<ValidatorId>)) (G7 · S5, ADR-0027 §4)
 Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
             ‖ outputs: len ‖ Resource…                                   // G3, ADR-0024 §1
 TxId        = BLAKE3-derive_key("huxplex:txid:v1", Codec(TxBody))       // witnesses and outputs excluded
@@ -129,6 +134,18 @@ asserts, and its one encoding means it adds no malleability (D3's rule is that n
 the body; evidence signatures are not the transaction's witnesses). Pinned by
 `transaction_slash_v1.hex` and its `.txid`, a slash of a bond carrying `evidence_v1.hex`'s
 double-sign; the frozen `transaction_v1` is unchanged.
+
+**A quorum as a proof** (G7 · S5, [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)
+§4). A parameter change carries its signers as `LogicProof` kind 5 on the same layout: `witness`
+is 0 and `program` is the canonical encoding of the signers' `ValidatorId`s, a list of at most
+`MAX_VALIDATORS`. Witness `i` is `signers[i]`'s signature; the witness index would say nothing
+more, so a decoder MUST refuse kind 5 with a non-zero witness, or with a `program` that does not
+decode, canonically and entirely, as such a list (bounded on its bytes, `3 + 32 ×
+MAX_VALIDATORS`, before anything is decoded). Order, repeats and membership are not the wire's:
+the state transition refuses each by name ([03 §2.1](03-hrm-state-transition.md) check 10). The
+signers lie inside the body, so inside `TxId` and under every signature: none can be swapped.
+Pinned by `transaction_parameters_v1.hex` and its `.txid`, a change signed by three validators;
+signing is hedged, so the golden test rebuilds the body exactly and verifies the witnesses.
 
 ### 3.3 Block
 ```
@@ -229,6 +246,15 @@ data and nonce 0. Its commitment enters the genesis `state_root`, so two specs g
 `9633bcc19e719496ef493c9214e29cfd208c1e4358faf5296f09e3bb56275914`, pinned in
 `crates/hux-state/tests/fee.rs`. A resource's `label` field is unchanged; HUX is only the one
 label check 9 lets fall, by a burn of at least the fee ([03 §2.1](03-hrm-state-transition.md)).
+
+**The parameters resource** (G7 · S5; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)
+§4). `PARAMETERS_LOGIC_V1 = BLAKE3-derive_key("huxplex:builtin-logic:v1", "parameters")` =
+`fee060fb7022e202161b3b19f8ac02403da18d68cc6e7a6fb0b6e9f6ee6c09dd`; `PARAMETERS_LABEL =
+BLAKE3-derive_key("huxplex:label:v1", "parameters")` =
+`799727b0927d03cc5e735223f85a60e8be0dcb35d80cf63f116a8e16e40d4872`. `Parameters = gas_price: u64
+‖ min_bond: u128 ‖ block_limits: (bytes, inputs, outputs, wasm_gas, causal_complexity: u64,
+scalar: u128)`, in that order. All three are pinned in `crates/hux-state/tests/parameters.rs`, the
+layout by `tests/vectors/parameters_v1.hex` ([03 §3.4](03-hrm-state-transition.md)).
 
 ## 4. Common scalar types
 

@@ -7,9 +7,12 @@
   - the devnet is processes on one machine (§7);
   - the causal stamp is tightened in v1 (§5).
 
-  The mechanisms below were accepted as written. Amended once, 2026-12-29, without moving a
-  decision: the causal-regression evidence carries no certificate
-  ([below](#amendment--2026-12-29-the-causal-regression-evidence-carries-no-certificate)).
+  The mechanisms below were accepted as written. Amended twice, 2026-12-29:
+  - without moving a decision, the causal-regression evidence carries no certificate
+    ([below](#amendment--2026-12-29-the-causal-regression-evidence-carries-no-certificate));
+  - by the owner's two decisions at G7 · S5, a slash and a parameter change owe no fee, and a
+    parameter change must leave a block room for one transaction
+    ([below](#amendment--2026-12-29-slashes-and-parameter-changes-owe-no-fee-and-a-change-must-be-safe)).
   Amends [ADR-0024](0024-g3-ledger-foundations.md) §4 (supply changes by burn, §2) and
   [ADR-0026](0026-g6-consensus-foundations.md) (a registration gains a `Transaction` key, §6;
   slashing moves stake, §3). Answers the [v1 scope](../15-specifications/06-v1-scope.md) open
@@ -102,6 +105,7 @@ G7-T1…T5 do not reach it. The [G7 plan](../18-implementation-plan/09-g7-devnet
   checked against the registrations in the chain spec, whose keys are public.
 - **A slash pays its fee from the bond it burns.** The burn is HUX falling, so check 9 (§2) is
   met without the submitter spending HUX of its own, and a reporter needs no balance to report.
+  (*Amended at S5: a slash owes no fee at all; the bond is still burned whole.*)
 - **Kind 4 is an additive layout change.** The codec's kinds are explicit tags (data-model §1),
   so no existing encoding or golden vector moves; the new kind gains its own vector.
 
@@ -118,6 +122,7 @@ G7-T1…T5 do not reach it. The [G7 plan](../18-implementation-plan/09-g7-devnet
   the transaction is the tally.
 - **A change takes effect from the next block.** No activation height is scheduled. Every block
   is checked under the parameters in its parent's state.
+  (*Amended at S5: a change owes no fee, and its values must be safe.*)
 
 This is voting as v1 scope words it, on the keys and the set G6 built. HUX holders do not vote,
 and the multisig of the governance MVP is not built.
@@ -222,6 +227,35 @@ The layout is therefore `kind 2 = pre_prepare: Vote ‖ header: BlockHeader ‖ 
 pinned by `evidence_causal_regression_v1.hex`. The kind-1 double-sign encodes byte-for-byte as at
 G6, and its golden is unchanged. The [plan](../18-implementation-plan/09-g7-devnet.md)'s D4 and
 S2 are amended to match.
+
+## Amendment — 2026-12-29: slashes and parameter changes owe no fee, and a change must be safe
+
+G7 · S5 built §4 and found two ways the economy could lock the chain's own controls. The owner
+decided both on 2026-12-29, each the recommended option.
+
+**A slash and a parameter change owe no fee.** §3 had a slash pay its fee from the bond, and S4
+built a genesis rule to match: each bond had to cover the largest transaction's fee
+(`BondBelowFee`). With the price in state, §4 turns that guarantee into a hazard. A quorum that
+raised the price past what any bond holds would make every slash invalid. And a parameter
+change's one input is the parameters resource, with no HUX to burn: to pay a fee it would need a
+HUX input of some validator's, and a price set high enough would put every change, including the
+one lowering it, out of reach. So both are exempt from the fee (check 9), whatever the price.
+Their weight still counts against the block limits, so they cannot crowd a block for free beyond
+what those allow; a slash is still one per bond (its nullifier), and a change needs a quorum.
+`BondBelowFee` is removed; the whole bond is still burned.
+
+**A change must be safe.** A quorum could lower a per-block limit below the per-transaction
+limit of the same dimension. A block could then hold less than one transaction may, and if the
+change that would undo it is larger than the block, no later change could ever be included. A
+parameters resource whose per-block limit is below the per-transaction limit, in any dimension,
+is refused by name (`ParametersUnsafe { dimension }`), as a change's output and at genesis.
+
+**The quorum's layout, as built.** §4 described kind 5 as "the indices of witnesses". As built, its
+`program` is the canonical list of the signers' `ValidatorId`s, strictly ascending, with witness
+`i` signed by `signers[i]`, and its `witness` field 0: the ids are what the state transition
+checks membership against, and order makes one quorum one encoding. Pinned by
+`transaction_parameters_v1.hex`. The [plan](../18-implementation-plan/09-g7-devnet.md)'s D6 and S5
+are amended to match.
 
 ## Links
 

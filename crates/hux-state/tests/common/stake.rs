@@ -3,7 +3,8 @@
 //! The validator set is consensus's, which `hux-state` does not depend on, so [`TestAuthority`]
 //! stands in for `hux-node`'s: it names four validators and convicts by verifying each vote in a
 //! piece of evidence under its voter's key, exactly the signature step `verify_evidence` takes
-//! (one key per validator here, so no epochs). `hux-node`'s tests exercise the real one.
+//! (one key per validator here, so no epochs). It also names each validator's `Transaction` key,
+//! which signs its quorum votes (G7 · S5). `hux-node`'s tests exercise the real one.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -29,11 +30,13 @@ use super::{NET, config, suite};
 
 /// The validators of the staked chain.
 pub const VALIDATORS: u8 = 4;
-/// Each validator's bond: above the largest fee at [`PRICE`] (2,000,000 × 1).
+/// Each validator's bond. (Above the largest fee at [`PRICE`], 2,000,000 × 1, which S4 required
+/// and S5 no longer does: a slash owes no fee.)
 pub const BOND: u128 = 10_000_000;
 /// The staked chain's `min_bond`.
 pub const MIN_BOND: u128 = 1_000_000;
-/// The staked chain's `gas_price`, so a slash pays a real fee from its bond.
+/// The staked chain's `gas_price`: a real fee for every transaction but a slash or a parameter
+/// change, which owe none.
 pub const PRICE: u64 = 1;
 /// The chain spec id the staked chain commits.
 pub const SPEC: Hash32 = [0x5C; 32];
@@ -46,6 +49,11 @@ pub fn validator(i: u8) -> ValidatorId {
 /// Validator `i`'s vote key.
 pub fn vote_key(i: u8) -> Keypair {
     Keypair::generate(SignatureSchemeId::Dilithium2, [0x90 + i; 32]).unwrap()
+}
+
+/// Validator `i`'s `Transaction` key: its quorum votes' signer (G7 · S5).
+pub fn tx_key(i: u8) -> Keypair {
+    Keypair::generate(SignatureSchemeId::Dilithium2, [0xB0 + i; 32]).unwrap()
 }
 
 /// The suite votes are signed under.
@@ -73,6 +81,7 @@ pub struct TestAuthority {
     pub spec: Option<Hash32>,
     pub validators: Vec<ValidatorId>,
     pub keys: BTreeMap<ValidatorId, PublicKey>,
+    pub tx_keys: BTreeMap<ValidatorId, PublicKey>,
 }
 
 impl TestAuthority {
@@ -83,6 +92,9 @@ impl TestAuthority {
             validators: (0..VALIDATORS).map(validator).collect(),
             keys: (0..VALIDATORS)
                 .map(|i| (validator(i), vote_key(i).public_key().clone()))
+                .collect(),
+            tx_keys: (0..VALIDATORS)
+                .map(|i| (validator(i), tx_key(i).public_key().clone()))
                 .collect(),
         }
     }
@@ -115,6 +127,10 @@ impl Authority for TestAuthority {
             }
         }
         Ok(())
+    }
+
+    fn transaction_key(&self, validator: &ValidatorId) -> Option<&PublicKey> {
+        self.tx_keys.get(validator)
     }
 }
 

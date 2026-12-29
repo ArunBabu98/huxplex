@@ -54,14 +54,15 @@ use hux_types::{
     codec::Codec,
     consensus::{
         Evidence, Hash32, LogicProof, OutputsMismatch, Resource, Transaction, TxBody, TxWeight,
+        ValidatorId,
     },
 };
 use hux_vm::{Refusal, validate_program};
 
 use crate::{
     fee::fee,
-    logic::{program_id, spender_binding},
-    params::LedgerParams,
+    logic::{parameters_resource, program_id, spender_binding},
+    params::{LedgerParams, Parameters},
     stf::{StfError, run_programs},
 };
 
@@ -96,6 +97,8 @@ pub enum BuildError {
     FeeOverflow,
     #[error("the burn did not cover the fee in {MAX_FEE_ROUNDS} builds (G7 D2)")]
     FeeDiverged,
+    #[error("the parameters resource's nonce cannot be raised past u64::MAX (G7 D6)")]
+    NonceExhausted,
 }
 
 /// How one input of a transaction [`build`] makes is unlocked.
@@ -310,7 +313,7 @@ pub fn paying(
 /// submit it, and it is the same transaction whoever does, so the network's copies are one.
 ///
 /// Whether it is *valid* (the bond live and the evidence's offender's, the evidence convicting
-/// under the chain's validator set, the bond covering its fee) is the ledger's call.
+/// under the chain's validator set) is the ledger's call. A slash owes no fee (G7 · S5).
 pub fn slash(
     network: Network,
     bond: &Resource,
@@ -330,4 +333,42 @@ pub fn slash(
         witnesses: Vec::new(),
         outputs: Vec::new(),
     })
+}
+
+/// The parameter change that replaces `current`, the live parameters resource, with one holding
+/// `next` (G7 · S5; ADR-0027 §4), signed by each validator in `signers` with its registered
+/// `Transaction` key: the parameters its only input, a quorum its proof, the next parameters its
+/// only output, one witness per signer, its weight sealed. It owes no fee.
+///
+/// The signers are put in ascending `ValidatorId` order, as the ledger requires, each witness
+/// beside its signer's id. The next resource's nonce is `current`'s plus one, so it is always
+/// fresh, even when `next` restores values the chain held before. Whether it is *valid* (enough
+/// validators, each key its registration's, `next` safe) is the ledger's call.
+pub fn change_parameters(
+    network: Network,
+    current: &Resource,
+    next: &Parameters,
+    signers: &[(ValidatorId, &Keypair)],
+) -> Result<Transaction, BuildError> {
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|(id, _)| *id);
+    let nonce = current
+        .nonce
+        .checked_add(1)
+        .ok_or(BuildError::NonceExhausted)?;
+    let renewed = parameters_resource(current.suite, next, nonce);
+    let mut body = TxBody {
+        suite: current.suite,
+        consumed: vec![current.commitment()],
+        nullifiers: vec![current.nullifier(&spender_binding(network))],
+        created: vec![renewed.commitment()],
+        proofs: vec![LogicProof::Quorum {
+            signers: signers.iter().map(|(id, _)| *id).collect(),
+        }],
+        weight: TxWeight::default(),
+    };
+    let outputs = vec![renewed];
+    seal_weight(&mut body, &outputs, signers.len())?;
+    let keys: Vec<&Keypair> = signers.iter().map(|(_, keypair)| *keypair).collect();
+    sign(body, outputs, &keys, network)
 }

@@ -4,8 +4,8 @@
 > [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §3).** Less than the MVP row
 > below in one way and more in another. Each validator of the fixed set is bonded **at genesis**
 > with one bond of HUX under the stake logic; the genesis check refuses a bond for anyone outside
-> the set, a second bond, a bond under `min_bond` or too small to pay a slash's fee, and (when
-> `min_bond` > 0) an unbonded validator. A bond cannot be spent by its owner and never unbonds:
+> the set, a second bond, a bond under `min_bond`, and (when `min_bond` > 0) an unbonded
+> validator. A slash owes no fee (G7 · S5), so a bond need not be large enough to pay one. A bond cannot be spent by its owner and never unbonds:
 > the set is static, and an unbonding period would be a time lock, which v1 has none of. Both
 > provable faults are slashed, double-sign **and causal regression**, which the tightened stamp
 > made precise and checkable from two headers ([HRM spec §8](../15-specifications/03-hrm-state-transition.md)),

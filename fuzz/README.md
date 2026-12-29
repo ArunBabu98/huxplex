@@ -26,7 +26,7 @@ decoder has no target.
 | Target | Decoder | Seeds (the frozen golden vectors) |
 |---|---|---|
 | `decode_resource` | `hux_types::consensus::Resource` | `crates/hux-types/tests/consensus/resource_v1.hex` |
-| `decode_transaction` | `hux_types::consensus::Transaction` (a slash, `LogicProof` kind 4, G7 · S4) | `…/consensus/transaction_v1.hex`, `transaction_slash_v1.hex` |
+| `decode_transaction` | `hux_types::consensus::Transaction` (a slash, `LogicProof` kind 4, G7 · S4; a parameter change, kind 5, G7 · S5) | `…/consensus/transaction_v1.hex`, `transaction_slash_v1.hex`, `transaction_parameters_v1.hex` |
 | `decode_block_header` | `hux_types::consensus::BlockHeader` | `…/consensus/header_v1.hex` |
 | `decode_block` | `hux_types::consensus::Block` | `…/consensus/block_v1.hex`, `genesis_v1.hex` |
 | `decode_vote` | `hux_types::consensus::Vote` | `…/consensus/vote_v1.hex` |

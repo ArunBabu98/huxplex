@@ -12,6 +12,7 @@
 //! | freeze | committed golden encodings decode, verify and re-encode byte for byte |
 //! | reservation | `LogicProof` kind 3 is reserved for proof-verified logic and refused in every shape (G4 · S1, ADR-0025 §5) |
 //! | kind 4 | `LogicProof` kind 4 carries one canonical `Evidence`, witness 0, and nothing else; a slash's mutations; its golden and TxId pinned (G7 · S4, ADR-0027 §3) |
+//! | kind 5 | `LogicProof` kind 5 carries one canonical list of at most `MAX_VALIDATORS` signers, witness 0, and nothing else; a parameter change's mutations; its golden and TxId pinned, its signatures verified (G7 · S5, ADR-0027 §4) |
 
 use std::collections::BTreeMap;
 
@@ -976,6 +977,212 @@ fn write_slash_golden_when_asked() {
         .collect();
     std::fs::write(slash_golden_path("hex"), wrapped.join("\n") + "\n").unwrap();
     std::fs::write(slash_golden_path("txid"), hex::encode(tx.id().0) + "\n").unwrap();
+}
+
+// ─── Kind 5: a quorum as a proof (G7 · S5) ───────────────────────────────────────────────────
+
+/// The quorum of the parameter-change golden: validators 1, 2 and 3, ascending, each signing
+/// with `kp(i)`.
+fn quorum_signers() -> Vec<ValidatorId> {
+    (1..=3).map(|i| ValidatorId([i; 32])).collect()
+}
+
+/// A parameter change as `hux-state`'s `builder::change_parameters` makes it: the current
+/// parameters consumed, the next created and disclosed, the quorum's signers as the one proof
+/// and their signatures as the witnesses, in the same order; the weight sealed to the signed
+/// transaction's length. The resources are [`resource`]-shaped: the parameters logic and label
+/// are the state's business, not the wire's. Signing is hedged, so the witnesses differ run to
+/// run; the body, and so the TxId, do not.
+fn parameter_change() -> Transaction {
+    let current = resource(1);
+    let next = resource(2);
+    let signers = quorum_signers();
+    let mut tx = Transaction {
+        body: TxBody {
+            suite: tx_suite(),
+            consumed: vec![current.commitment()],
+            nullifiers: vec![current.nullifier(&[0x33; 32])],
+            created: vec![next.commitment()],
+            proofs: vec![LogicProof::Quorum {
+                signers: signers.clone(),
+            }],
+            weight: TxWeight {
+                bytes: 0,
+                inputs: 1,
+                outputs: 1,
+                wasm_gas: 0,
+                causal_complexity: 0,
+            },
+        },
+        witnesses: vec![],
+        outputs: vec![next],
+    };
+    // Sealed with placeholder witnesses of the scheme's fixed size, then signed: the fixed
+    // point of `builder::seal_weight`.
+    let placeholder = tx.body.witness(&kp(1), Network::Testnet).unwrap();
+    tx.witnesses = vec![placeholder; signers.len()];
+    for _ in 0..8 {
+        let len = u32::try_from(tx.encode().len()).unwrap();
+        if len == tx.body.weight.bytes {
+            tx.witnesses = (1..=3)
+                .map(|i| tx.body.witness(&kp(i), Network::Testnet).unwrap())
+                .collect();
+            return tx;
+        }
+        tx.body.weight.bytes = len;
+    }
+    unreachable!("the weight did not settle")
+}
+
+/// A kind-5 proof on the wire: `kind ‖ witness ‖ program`, the program `program` given raw.
+fn quorum_proof(witness: u8, program: &[u8]) -> Vec<u8> {
+    let mut proof = vec![LogicProof::KIND_QUORUM, witness];
+    proof.extend(hux_types::codec::to_canonical(&program.to_vec()));
+    proof
+}
+
+#[test]
+fn logic_proof_kind_5_carries_signers_and_nothing_else() {
+    // ADR-0027 §4: kind 5 reuses the frozen proof wire, witness 0 and the signers' canonical
+    // encoding as its program. Decoding admits that and only that; order, repeats and
+    // membership are the state transition's (check 10), not the wire's.
+    let signers = hux_types::codec::to_canonical(&quorum_signers());
+    let decoded = Transaction::decode(&with_proof(quorum_proof(0, &signers)))
+        .expect("control: a kind-5 proof naming three signers");
+    assert_eq!(
+        decoded.body.proofs,
+        vec![LogicProof::Quorum {
+            signers: quorum_signers()
+        }]
+    );
+    // Unsorted and repeated lists are on the wire, to be refused by name in the STF.
+    let unsorted: Vec<ValidatorId> = quorum_signers().into_iter().rev().collect();
+    let repeated = vec![ValidatorId([1; 32]); 2];
+    for list in [unsorted, repeated, vec![]] {
+        let bytes = hux_types::codec::to_canonical(&list);
+        assert!(Transaction::decode(&with_proof(quorum_proof(0, &bytes))).is_ok());
+    }
+    // The witnesses are named by position in the list: a witness index is refused, not ignored.
+    assert!(Transaction::decode(&with_proof(quorum_proof(1, &signers))).is_err());
+    // Garbage; a trailing byte; truncated; one id more than a full set.
+    let mut trailing = signers.clone();
+    trailing.push(0);
+    let too_many: Vec<ValidatorId> = (0..=hux_types::consensus::MAX_VALIDATORS)
+        .map(|i| ValidatorId([i as u8; 32]))
+        .collect();
+    for (case, program) in [
+        ("garbage", vec![0xAA; 40]),
+        ("trailing byte", trailing),
+        ("truncated", signers[..signers.len() - 1].to_vec()),
+        (
+            "above a full set",
+            hux_types::codec::to_canonical(&too_many),
+        ),
+    ] {
+        assert!(
+            Transaction::decode(&with_proof(quorum_proof(0, &program))).is_err(),
+            "{case}: decoded as a quorum"
+        );
+    }
+    // The signers are in the body, so in the TxId and under every signature: none can be
+    // swapped for another without the quorum signing again.
+    let tx = parameter_change();
+    let mut other = tx.clone();
+    other.body.proofs = vec![LogicProof::Quorum {
+        signers: vec![
+            ValidatorId([1; 32]),
+            ValidatorId([2; 32]),
+            ValidatorId([4; 32]),
+        ],
+    }];
+    assert_ne!(other.id(), tx.id(), "the signers move the TxId");
+    assert!(
+        !other
+            .verify_witness(2, kp(3).public_key(), Network::Testnet)
+            .unwrap()
+    );
+}
+
+#[test]
+fn g2_t4_mutations_of_a_parameter_change() {
+    // G2-T4's mutation sweep over the kind-5 encoding: no panic, nothing that decodes to a value
+    // that re-encodes differently.
+    let base = parameter_change().encode();
+    let mut rng = Rng(0x5EED_0000_0000_0005);
+    for _ in 0..20_000 {
+        let mut b = base.clone();
+        match rng.below(4) {
+            0 => {
+                let at = rng.below(b.len());
+                b[at] ^= 1 << rng.below(8);
+            }
+            1 => b.truncate(rng.below(b.len())),
+            2 => {
+                let at = rng.below(b.len() + 1);
+                b.insert(at, rng.next() as u8);
+            }
+            _ => {
+                let at = rng.below(b.len());
+                b.remove(at);
+            }
+        }
+        check("transaction", &b);
+    }
+}
+
+fn parameters_golden_path(extension: &str) -> String {
+    format!(
+        "{}/tests/consensus/transaction_parameters_v1.{extension}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+#[test]
+fn g7_parameter_change_golden() {
+    // New at G7 · S5. A failure means a parameter change changed shape on the wire, or its TxId
+    // did: every node must agree on the new one before any is exchanged — never a refactor.
+    let bytes = golden("transaction_parameters");
+    let tx = Transaction::decode(&bytes).unwrap();
+    assert_eq!(tx.encode(), bytes);
+    // The body is rebuilt exactly; the witnesses, hedged, are verified instead.
+    assert_eq!(tx.body, parameter_change().body, "rebuilt from its fixture");
+    assert_eq!(tx.outputs, parameter_change().outputs);
+    assert_eq!(tx.witnesses.len(), 3);
+    for i in 0..3 {
+        assert!(
+            tx.verify_witness(i, kp(i as u8 + 1).public_key(), Network::Testnet)
+                .unwrap(),
+            "witness {i} is signer {i}'s"
+        );
+    }
+    assert_eq!(tx.body.weight.bytes as usize, bytes.len());
+    assert_eq!(
+        hex::encode(tx.id().0),
+        std::fs::read_to_string(parameters_golden_path("txid"))
+            .expect("missing transaction_parameters_v1.txid")
+            .trim()
+    );
+}
+
+/// Writes the parameter-change golden files. Run once with `HUX_WRITE_GOLDEN=1`; otherwise inert.
+#[test]
+fn write_parameter_change_golden_when_asked() {
+    if std::env::var("HUX_WRITE_GOLDEN").as_deref() != Ok("1") {
+        return;
+    }
+    let tx = parameter_change();
+    let hex = hex::encode(tx.encode());
+    let wrapped: Vec<&str> = hex
+        .as_bytes()
+        .chunks(96)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    std::fs::write(parameters_golden_path("hex"), wrapped.join("\n") + "\n").unwrap();
+    std::fs::write(
+        parameters_golden_path("txid"),
+        hex::encode(tx.id().0) + "\n",
+    )
+    .unwrap();
 }
 
 // ─── The freeze ──────────────────────────────────────────────────────────────────────────────

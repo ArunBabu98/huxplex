@@ -14,7 +14,7 @@
 //! | a transaction already pooled, by `TxId` | [`Refusal::Duplicate`] |
 //! | the caps: [`Caps::transactions`] and [`Caps::bytes`] of encodings | [`Refusal::Full`] |
 //! | a nullifier or created commitment a pooled transaction already claims | [`Refusal::Conflict`] |
-//! | the STF's `validate` against the tip's state, under the ledger's authority, which checks a slash's evidence (G7 · S4) | [`Refusal::Invalid`] |
+//! | the STF's `validate` against the tip's state, under the ledger's authority, which checks a slash's evidence and a quorum (G7 · S4, S5), and under the parameters in force at the tip (S5) | [`Refusal::Invalid`] |
 //!
 //! **First seen wins.** Two transactions each valid against the tip, but spending one input or
 //! creating one resource, cannot both be in a block, so the second is refused before any
@@ -35,13 +35,21 @@
 //! validates every other one again against the new tip: one that no longer is valid (an input the
 //! block spent, an output the block created first) is evicted with its reason, and its claims are
 //! released.
+//!
+//! # The parameters
+//!
+//! The pool keeps no parameters of its own. Each step reads the parameters in force at the
+//! ledger's tip, [`Ledger::parameters`], which the next block is checked under: admission and
+//! re-validation judge under them, and selection fills a proposal to their block limits. A
+//! parameter change a block commits (G7 · S5) is therefore the pool's from that commit on, and a
+//! pool can never judge under values the chain has left.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use hux_state::{
     error::StoreError,
     ledger::Ledger,
-    params::{LedgerParams, WeightTotals},
+    params::WeightTotals,
     state::PendingState,
     stf::{StfError, check_limits, computed_weight, validate_under},
     store::StateStore,
@@ -131,7 +139,6 @@ impl Entry {
 /// The pool. See the module documentation.
 #[derive(Debug)]
 pub struct Mempool {
-    params: LedgerParams,
     caps: Caps,
     /// Arrival order.
     order: VecDeque<TxId>,
@@ -148,9 +155,10 @@ pub struct Recheck {
 }
 
 impl Mempool {
-    pub fn new(params: LedgerParams, caps: Caps) -> Self {
+    /// An empty pool within `caps`. Its parameters are always its ledger's (see the module
+    /// documentation).
+    pub fn new(caps: Caps) -> Self {
         Mempool {
-            params,
             caps,
             order: VecDeque::new(),
             entries: HashMap::new(),
@@ -213,9 +221,11 @@ impl Mempool {
         {
             return Err(Refusal::Conflict { what, by });
         }
-        let pending =
-            PendingState::open(ledger.store()).map_err(|e| Refusal::Invalid(StfError::Store(e)))?;
-        validate_under(&self.params, ledger.authority(), &pending, &entry.tx)
+        let store = |e| Refusal::Invalid(StfError::Store(e));
+        // Under the parameters the next block is checked under (G7 · S5).
+        let params = ledger.parameters().map_err(store)?;
+        let pending = PendingState::open(ledger.store()).map_err(store)?;
+        validate_under(&params, ledger.authority(), &pending, &entry.tx)
             .map_err(Refusal::Invalid)?;
         // A transaction the STF accepts has a computable weight: the STF checked it.
         let weight = computed_weight(&entry.tx).map_err(|e| Refusal::Invalid(e.into()))?;
@@ -231,8 +241,14 @@ impl Mempool {
 
     /// The transactions for a proposal: first-in first-out, each one whose weight keeps the
     /// block within its limits, skipping one that does not fit.
-    pub fn select(&self) -> Vec<Transaction> {
-        let limits = &self.params.block_limits;
+    ///
+    /// Under the block limits in force at `ledger`'s tip, which the proposal is checked under.
+    pub fn select<S: StateStore>(
+        &self,
+        ledger: &Ledger<S>,
+    ) -> Result<Vec<Transaction>, StoreError> {
+        let params = ledger.parameters()?;
+        let limits = &params.block_limits;
         let mut totals = WeightTotals::default();
         let mut chosen = Vec::new();
         for id in &self.order {
@@ -240,12 +256,12 @@ impl Mempool {
             let Some(next) = totals.checked_add(&entry.weight) else {
                 continue;
             };
-            if check_limits(&self.params, limits, &next).is_ok() {
+            if check_limits(&params, limits, &next).is_ok() {
                 totals = next;
                 chosen.push(entry.tx.clone());
             }
         }
-        chosen
+        Ok(chosen)
     }
 
     /// After `block` has been applied to `ledger`: its transactions leave the pool, and every
@@ -263,19 +279,17 @@ impl Mempool {
                 recheck.evicted.push((id, Eviction::Included));
             }
         }
+        // A parameter change the block committed is in force from the next block, so the pool
+        // is judged under it from here on (G7 · S5).
+        let params = ledger.parameters()?;
         let pending = PendingState::open(ledger.store())?;
         let stale: Vec<(TxId, StfError)> = self
             .order
             .iter()
             .filter_map(|id| {
-                validate_under(
-                    &self.params,
-                    ledger.authority(),
-                    &pending,
-                    &self.entries[id].tx,
-                )
-                .err()
-                .map(|e| (*id, e))
+                validate_under(&params, ledger.authority(), &pending, &self.entries[id].tx)
+                    .err()
+                    .map(|e| (*id, e))
             })
             .collect();
         for (id, why) in stale {

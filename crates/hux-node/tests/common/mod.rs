@@ -35,7 +35,7 @@ use hux_signer::{LocalSigner, SignerError, keygen};
 use hux_state::{
     builder,
     ledger::{GenesisConfig, Ledger},
-    logic::{bond, bond_validator, owned_resource},
+    logic::{bond, bond_validator, is_parameters, owned_resource, parameters_resource},
     params::LedgerParams,
     store::{StateStore, memory::MemoryStore},
 };
@@ -166,6 +166,12 @@ impl Keys {
     pub fn vote_key(&self, epoch: u64) -> Keypair {
         keygen::vote_keypair(&keygen::vote_seed(&self.master, 0, epoch).unwrap()).unwrap()
     }
+
+    /// The `Transaction` keypair the registration binds (`tx_key`): what the validator signs a
+    /// parameter change with (G7 · S5).
+    pub fn tx_key(&self) -> Keypair {
+        keygen::transaction_keypair(&keygen::transaction_seed(&self.master, 0).unwrap()).unwrap()
+    }
 }
 
 /// A chain of validators and its genesis.
@@ -258,6 +264,23 @@ impl Chain {
             .collect();
         chain.genesis.allocations.extend(bonds);
         chain
+    }
+
+    /// As [`Chain::new`], keeping its parameters in state from genesis, at [`params`]'s values
+    /// (G7 · S5, ADR-0027 §4): a chain whose validators can change them by a quorum. Every chain
+    /// made before, and every pinned one, keeps none.
+    pub fn governed(n: u8, name: &str) -> Chain {
+        let mut chain = Self::new(n, name);
+        chain
+            .genesis
+            .allocations
+            .push(parameters_resource(tx_suite(), &params().governed(), 0));
+        chain
+    }
+
+    /// The parameters resource genesis allocates, if the chain is governed.
+    pub fn parameters(&self) -> Option<&Resource> {
+        self.genesis.allocations.iter().find(|r| is_parameters(r))
     }
 
     /// Validator `i`'s bond, if the chain is bonded.

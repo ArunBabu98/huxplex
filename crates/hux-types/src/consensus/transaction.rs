@@ -22,7 +22,8 @@
 //! LogicProof  = kind: u8 ‖ witness: varint u16 ‖ program: len ‖ bytes
 //!               kind 1 = Signature (program empty), kind 2 = Program (witness 0); 0 never;
 //!               kind 3 reserved for proof-verified logic and refused (ADR-0025 §5);
-//!               kind 4 = Evidence (witness 0, program = Codec(Evidence)), G7 · S4
+//!               kind 4 = Evidence (witness 0, program = Codec(Evidence)), G7 · S4;
+//!               kind 5 = Quorum (witness 0, program = Codec([ValidatorId])), G7 · S5
 //! Transaction = body: TxBody ‖ witnesses: len ‖ (scheme: u16 ‖ len ‖ sig)…
 //!             ‖ outputs: len ‖ Resource…                       (G3 · S1, ADR-0024 §1)
 //! ```
@@ -54,6 +55,17 @@
 //! not the transaction's authorisation, which a slash does not need (anyone may submit one), but
 //! the proof itself, which must stay with the transaction for as long as its bond's burn is
 //! checked. Pruning witnesses leaves them in place.
+//!
+//! # A quorum as a proof (G7 · S5, [ADR-0027](../../../../docs/adr/0027-g7-economy-and-devnet-foundations.md) §4)
+//!
+//! The chain's parameters change when ⌊2n/3⌋ + 1 validators sign the change with their
+//! registered `Transaction` keys. What satisfies the parameters resource's logic is therefore a
+//! quorum: [`LogicProof::Quorum`], kind 5, on the same frozen layout, its `witness` 0 and its
+//! `program` the canonical encoding of the signers' ids. The signatures themselves stay where
+//! every signature is, in `witnesses`, outside the body and [`TxId`]: witness `i` is `signers[i]`'s.
+//! So, unlike evidence, a quorum puts no signature inside the body; it names who signed, which
+//! the signatures cover. The decoder bounds the list at [`MAX_VALIDATORS`] and leaves its order to
+//! the state transition, which refuses an unsorted list or a repeated signer by name.
 
 use hux_crypto::{
     context::{self, Network, Purpose},
@@ -66,7 +78,10 @@ use hux_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Evidence, MAX_TRANSACTION_LEN, Nullifier, Resource, ResourceCommitment, TxId};
+use super::{
+    Evidence, MAX_TRANSACTION_LEN, MAX_VALIDATORS, Nullifier, Resource, ResourceCommitment, TxId,
+    ValidatorId,
+};
 use crate::{
     codec::{Codec, CodecError, from_canonical, to_canonical},
     wire,
@@ -94,6 +109,10 @@ pub enum LogicProof {
     /// Stake logic (G7 · S4): evidence that the bond's validator misbehaved, which burns the bond
     /// (ADR-0027 §3). Boxed: evidence is far larger than either other proof.
     Evidence(Box<Evidence>),
+    /// Parameters logic (G7 · S5): the validators who signed a parameter change, witness `i`
+    /// being `signers[i]`'s signature with its registered `Transaction` key (ADR-0027 §4). At
+    /// most [`MAX_VALIDATORS`]; order and repeats are the state transition's to judge.
+    Quorum { signers: Vec<ValidatorId> },
 }
 
 impl LogicProof {
@@ -110,7 +129,15 @@ impl LogicProof {
     pub const KIND_RESERVED_PROOF_VERIFIED: u8 = 3;
     /// The wire kind of [`LogicProof::Evidence`] (G7 · S4, ADR-0027 §3).
     pub const KIND_EVIDENCE: u8 = 4;
+    /// The wire kind of [`LogicProof::Quorum`] (G7 · S5, ADR-0027 §4).
+    pub const KIND_QUORUM: u8 = 5;
 }
+
+/// The longest encoding of a quorum's signers: a length varint (3 bytes cover any count below
+/// 2²¹) and [`MAX_VALIDATORS`] ids of 32 bytes. A longer `program` cannot be one, and the bound
+/// is also the count's: one id more needs 32 bytes more, past the varint's slack, so a list of
+/// more than [`MAX_VALIDATORS`] never fits.
+const MAX_QUORUM_LEN: usize = 3 + MAX_VALIDATORS * 32;
 
 /// The explicit-tag form: kind codes are part of the layout, so reordering the enum cannot
 /// change a byte (data-model §1 rules 6 and 8).
@@ -139,6 +166,11 @@ impl From<LogicProof> for LogicProofWire {
                 witness: 0,
                 program: evidence.encode(),
             },
+            LogicProof::Quorum { signers } => LogicProofWire {
+                kind: LogicProof::KIND_QUORUM,
+                witness: 0,
+                program: to_canonical(&signers),
+            },
         }
     }
 }
@@ -156,8 +188,19 @@ impl TryFrom<LogicProofWire> for LogicProof {
             (LogicProof::KIND_EVIDENCE, 0, _) => Evidence::decode(&w.program)
                 .map(|evidence| LogicProof::Evidence(Box::new(evidence)))
                 .map_err(|e| format!("logic proof kind 4 carries no valid evidence: {e}")),
+            // A list of ids, canonical and entire, of at most a full validator set. The bound is
+            // on the bytes, checked before decoding, so a hostile length never allocates; it
+            // bounds the count too (see `MAX_QUORUM_LEN`).
+            (LogicProof::KIND_QUORUM, 0, _) => {
+                from_canonical::<Vec<ValidatorId>>(&w.program, MAX_QUORUM_LEN)
+                    .map(|signers| LogicProof::Quorum { signers })
+                    .map_err(|e| format!("logic proof kind 5 carries no list of signers: {e}"))
+            }
             (
-                LogicProof::KIND_SIGNATURE | LogicProof::KIND_PROGRAM | LogicProof::KIND_EVIDENCE,
+                LogicProof::KIND_SIGNATURE
+                | LogicProof::KIND_PROGRAM
+                | LogicProof::KIND_EVIDENCE
+                | LogicProof::KIND_QUORUM,
                 ..,
             ) => Err("logic proof carries a field its kind does not use".into()),
             // Refused whatever its fields hold: no encoding of kind 3 means anything yet.
@@ -396,5 +439,40 @@ mod tests {
         assert_eq!(LogicProof::KIND_PROGRAM, 2);
         assert_eq!(LogicProof::KIND_RESERVED_PROOF_VERIFIED, 3);
         assert_eq!(LogicProof::KIND_EVIDENCE, 4);
+        assert_eq!(LogicProof::KIND_QUORUM, 5);
+    }
+
+    /// Kind 5 takes witness 0 and a canonical list of at most [`MAX_VALIDATORS`] ids (G7 · S5).
+    #[test]
+    fn kind_5_is_a_bounded_canonical_list_of_signers() {
+        let wire = |witness: u16, program: Vec<u8>| LogicProofWire {
+            kind: LogicProof::KIND_QUORUM,
+            witness,
+            program,
+        };
+        let ids =
+            |n: usize| -> Vec<ValidatorId> { (0..n).map(|i| ValidatorId([i as u8; 32])).collect() };
+        for n in [0, 1, 3, MAX_VALIDATORS] {
+            let proof = LogicProof::try_from(wire(0, to_canonical(&ids(n)))).unwrap();
+            assert_eq!(proof, LogicProof::Quorum { signers: ids(n) });
+            // And back: one encoding.
+            assert_eq!(LogicProofWire::from(proof).program, to_canonical(&ids(n)));
+        }
+        // One id more than a full set: past the byte bound, so refused before decoding.
+        let over = to_canonical(&ids(MAX_VALIDATORS + 1));
+        assert!(over.len() > MAX_QUORUM_LEN);
+        let error = LogicProof::try_from(wire(0, over)).expect_err("a quorum above a full set");
+        assert!(error.contains("no list of signers"), "{error}");
+        let error = LogicProof::try_from(wire(1, to_canonical(&ids(3)))).unwrap_err();
+        assert!(error.contains("a field its kind does not use"), "{error}");
+        let mut trailing = to_canonical(&ids(3));
+        trailing.push(0);
+        assert!(
+            LogicProof::try_from(wire(0, trailing)).is_err(),
+            "trailing byte"
+        );
+        let mut short = to_canonical(&ids(3));
+        short.pop();
+        assert!(LogicProof::try_from(wire(0, short)).is_err(), "truncated");
     }
 }

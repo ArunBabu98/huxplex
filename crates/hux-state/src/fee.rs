@@ -16,7 +16,7 @@
 //! weight  = bytes×1 + inputs×10 + outputs×5 + wasm_gas×2 + causal_complexity×3
 //! ```
 //!
-//! `weight` is fee-model's scalar, [`WeightCoefficients::scalar`], with the genesis coefficients,
+//! `weight` is fee-model's scalar, [`WeightCoefficients::scalar`](crate::params::WeightCoefficients::scalar), with the genesis coefficients,
 //! over the [`TxWeight`] the body declares, which check 5 has already held equal to the weight
 //! the transaction has. `gas_price` is [`LedgerParams::gas_price`]: a governed parameter, set at
 //! genesis until S5 moves it into state (D6).

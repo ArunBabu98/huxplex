@@ -41,7 +41,7 @@ WIRE=crates/hux-network/tests/wire
 STATE=crates/hux-state/tests/vectors
 TARGETS=(
   "decode_resource|Resource|$CONSENSUS/resource_v1.hex"
-  "decode_transaction|Transaction|$CONSENSUS/transaction_v1.hex $CONSENSUS/transaction_slash_v1.hex"
+  "decode_transaction|Transaction|$CONSENSUS/transaction_v1.hex $CONSENSUS/transaction_slash_v1.hex $CONSENSUS/transaction_parameters_v1.hex"
   "decode_block_header|BlockHeader|$CONSENSUS/header_v1.hex"
   "decode_block|Block|$CONSENSUS/block_v1.hex $CONSENSUS/genesis_v1.hex"
   "decode_vote|Vote|$CONSENSUS/vote_v1.hex"

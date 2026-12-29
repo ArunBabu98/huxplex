@@ -10,29 +10,33 @@
 //! | checked against the tip | `an_invalid_or_chained_transaction_is_refused` |
 //! | offered first-in first-out within the block limits | `selection_is_fifo_within_the_block_limits` |
 //! | re-checked after commit; a spent input evicts its transaction | `a_commit_evicts_what_it_spent_and_what_it_included` |
+//! | judged under the parameters in force, which a committed change replaces (G7 · S5, D6) | `the_pool_follows_the_parameters_in_force` |
+//! | filled to the block limits in force, not the configuration's (G7 · S5) | `selection_fills_to_the_governed_block_limits` |
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use hux_crypto::{
     context::Network,
+    publickey::PublicKey,
     signature::Keypair,
     signaturescheme::SignatureSchemeId,
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_node::{Caps, Claim, Eviction, Mempool, Refusal};
 use hux_state::{
+    authority::Authority,
     builder,
     ledger::{GenesisConfig, Ledger, Proposal},
-    logic::owned_resource,
-    params::LedgerParams,
+    logic::{owned_resource, parameters_resource},
+    params::{LedgerParams, Parameters},
     stf::{InvalidTx, StfError, computed_weight},
     store::memory::MemoryStore,
 };
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockHeader, CausalStamp, Hash32, QuorumCertificate, Resource, Transaction,
-        ValidatorId, Vote, VotePhase,
+        Block, BlockHeader, CausalStamp, Evidence, Hash32, QuorumCertificate, Resource,
+        Transaction, ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -64,23 +68,32 @@ fn params() -> LedgerParams {
 
 /// A ledger at a genesis giving owners 1 to 3 four coins each.
 fn ledger() -> Ledger<MemoryStore> {
-    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger_with(params())
+}
+
+/// [`ledger`], under `params`.
+fn ledger_with(params: LedgerParams) -> Ledger<MemoryStore> {
+    let mut ledger = Ledger::open(MemoryStore::new(), params);
+    ledger.init_genesis(&genesis(vec![])).unwrap();
+    ledger
+}
+
+/// The genesis giving owners 1 to 3 four coins each, `extra` allocations after them.
+fn genesis(extra: Vec<Resource>) -> GenesisConfig {
     let allocations = (1..=3u8)
         .flat_map(|o| (0..4).map(move |i| coin(o, i)))
+        .chain(extra)
         .collect();
-    ledger
-        .init_genesis(&GenesisConfig {
-            suite: AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1),
-            allocations,
-            causal_stamp: CausalStamp {
-                vclock: BTreeMap::from([(0, 0)]),
-                hlc: 1_800_000_000_000,
-            },
-            timestamp: 1_800_000_000,
-            chain_spec: None,
-        })
-        .unwrap();
-    ledger
+    GenesisConfig {
+        suite: AlgoSuite::new(SigRole::QuorumCert, SuiteVersion::V1),
+        allocations,
+        causal_stamp: CausalStamp {
+            vclock: BTreeMap::from([(0, 0)]),
+            hlc: 1_800_000_000_000,
+        },
+        timestamp: 1_800_000_000,
+        chain_spec: None,
+    }
 }
 
 /// `from` spends `input` to `to`, as one output with `nonce`.
@@ -150,7 +163,7 @@ fn commit(ledger: &mut Ledger<MemoryStore>, txs: Vec<Transaction>) -> Block {
 }
 
 fn pool() -> Mempool {
-    Mempool::new(params(), Caps::DEVNET)
+    Mempool::new(Caps::DEVNET)
 }
 
 #[test]
@@ -184,13 +197,10 @@ fn a_transaction_is_held_once() {
 #[test]
 fn the_caps_refuse_the_newest() {
     let ledger = ledger();
-    let mut pool = Mempool::new(
-        params(),
-        Caps {
-            transactions: 2,
-            bytes: usize::MAX,
-        },
-    );
+    let mut pool = Mempool::new(Caps {
+        transactions: 2,
+        bytes: usize::MAX,
+    });
     let txs: Vec<Transaction> = (0..3).map(|i| pay(&coin(1, i), 1, 2, 9_000 + i)).collect();
     pool.admit(&ledger, &txs[0].encode()).unwrap();
     pool.admit(&ledger, &txs[1].encode()).unwrap();
@@ -208,13 +218,10 @@ fn the_caps_refuse_the_newest() {
     );
     // By bytes: room for one transaction's encoding, not two.
     let one = txs[0].encode().len();
-    let mut small = Mempool::new(
-        params(),
-        Caps {
-            transactions: 100,
-            bytes: one + one / 2,
-        },
-    );
+    let mut small = Mempool::new(Caps {
+        transactions: 100,
+        bytes: one + one / 2,
+    });
     small.admit(&ledger, &txs[0].encode()).unwrap();
     assert!(matches!(
         small.admit(&ledger, &txs[1].encode()),
@@ -286,26 +293,34 @@ fn an_invalid_or_chained_transaction_is_refused() {
 
 #[test]
 fn selection_is_fifo_within_the_block_limits() {
-    let ledger = ledger();
     let small_a = pay(&coin(1, 0), 1, 2, 9_000);
     let big = split(&coin(2, 0), 2, 5, 9_100);
     let small_b = pay(&coin(3, 0), 3, 1, 9_200);
     // Block limits with room for the two small transactions, not for the big one as well.
     let w = |tx: &Transaction| u64::from(computed_weight(tx).unwrap().bytes);
+    // The pool fills to its ledger's block limits (G7 · S5: it keeps no parameters of its own),
+    // so the tight limits are the chain's.
     let mut tight = params();
     tight.block_limits.bytes = w(&small_a) + w(&small_b) + w(&big) / 2;
     assert!(w(&big) > w(&small_b));
-    let mut pool = Mempool::new(tight, Caps::DEVNET);
+    let cramped = ledger_with(tight);
+    let mut pool = pool();
     for tx in [&small_a, &big, &small_b] {
-        pool.admit(&ledger, &tx.encode()).unwrap();
+        pool.admit(&cramped, &tx.encode()).unwrap();
     }
     // First in, first out; the big one does not fit after the first, so it is skipped, and the
     // third still goes in.
-    let chosen: Vec<_> = pool.select().iter().map(Transaction::id).collect();
+    let chosen: Vec<_> = pool
+        .select(&cramped)
+        .unwrap()
+        .iter()
+        .map(Transaction::id)
+        .collect();
     assert_eq!(chosen, vec![small_a.id(), small_b.id()]);
     // With the devnet limits, all three, in arrival order, and the ledger accepts them together.
+    let ledger = ledger();
     let mut roomy = pool_with(&ledger, &[&small_a, &big, &small_b]);
-    let all = roomy.select();
+    let all = roomy.select(&ledger).unwrap();
     assert_eq!(
         all.iter().map(Transaction::id).collect::<Vec<_>>(),
         vec![small_a.id(), big.id(), small_b.id()]
@@ -370,4 +385,129 @@ fn a_commit_evicts_what_it_spent_and_what_it_included() {
     // `spent`'s claims are released: the waiting transaction is admitted now.
     pool.admit(&ledger, &waiting.encode()).unwrap();
     assert_eq!(pool.len(), 2);
+}
+
+/// A chain of one validator, `ValidatorId([100; 32])`, signing quorums with `key(100)`: the
+/// least authority under which a parameter change can pass (a quorum of one is one).
+struct OneValidator {
+    ids: [ValidatorId; 1],
+    key: PublicKey,
+}
+
+impl OneValidator {
+    fn new() -> Self {
+        OneValidator {
+            ids: [ValidatorId([100; 32])],
+            key: key(100).public_key().clone(),
+        }
+    }
+}
+
+impl Authority for OneValidator {
+    fn chain_spec(&self) -> Option<Hash32> {
+        None
+    }
+
+    fn validators(&self) -> &[ValidatorId] {
+        &self.ids
+    }
+
+    fn verify_evidence(&self, _: &Evidence) -> Result<(), String> {
+        Err("no evidence here".into())
+    }
+
+    fn transaction_key(&self, validator: &ValidatorId) -> Option<&PublicKey> {
+        (*validator == self.ids[0]).then_some(&self.key)
+    }
+}
+
+#[test]
+fn the_pool_follows_the_parameters_in_force() {
+    // The chain keeps its parameters in state, at the devnet's price 0; its one validator
+    // raises the price to 1, under which every zero-fee transfer here is underpaid.
+    let current = parameters_resource(suite(), &params().governed(), 0);
+    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger.set_authority(Arc::new(OneValidator::new()));
+    ledger
+        .init_genesis(&genesis(vec![current.clone()]))
+        .unwrap();
+    let raised = Parameters {
+        gas_price: 1,
+        ..params().governed()
+    };
+    let change = builder::change_parameters(
+        NET,
+        &current,
+        &raised,
+        &[(ValidatorId([100; 32]), &key(100))],
+    )
+    .unwrap();
+
+    // Pooled under price 0, and valid there.
+    let mut pool = pool();
+    let free = pay(&coin(1, 0), 1, 2, 9_000);
+    pool.admit(&ledger, &free.encode()).unwrap();
+    // The change commits: from the next block the price is 1, so the pool, which fills the next
+    // proposal, evicts what no longer pays.
+    let block = commit(&mut ledger, vec![change]);
+    assert_eq!(ledger.parameters().unwrap().gas_price, 1);
+    let recheck = pool.committed(&ledger, &block).unwrap();
+    assert!(
+        matches!(
+            recheck.evicted.as_slice(),
+            [(id, Eviction::Invalid(StfError::Invalid(InvalidTx::Underpaid { .. })))] if *id == free.id()
+        ),
+        "{:?}",
+        recheck.evicted
+    );
+    assert!(pool.is_empty());
+    // A pool opened afresh, as an engine's is on a restart, judges under the ledger's
+    // parameters too: it has none of its own to be stale.
+    let mut fresh = Mempool::new(Caps::DEVNET);
+    let later = pay(&coin(1, 1), 1, 2, 9_001);
+    assert!(matches!(
+        fresh.admit(&ledger, &later.encode()),
+        Err(Refusal::Invalid(StfError::Invalid(
+            InvalidTx::Underpaid { .. }
+        )))
+    ));
+}
+
+#[test]
+fn selection_fills_to_the_governed_block_limits() {
+    // A chain whose parameters, from genesis, allow 256 inputs a block: one transaction's
+    // limit, the least that is safe. The configuration allows 8,192.
+    let mut governed = params().governed();
+    governed.block_limits.inputs = params().tx_limits.inputs;
+    let extra: Vec<Resource> = (0..300).map(|i| owned(&key(1), 1, 1_000 + i)).collect();
+    let mut allocations = extra.clone();
+    allocations.push(parameters_resource(suite(), &governed, 0));
+    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger.init_genesis(&genesis(allocations)).unwrap();
+    assert_eq!(ledger.parameters().unwrap().block_limits.inputs, 256);
+    // Two gatherings of owner 1's coins, 200 inputs and 100: together over the limit.
+    let owner = key(1);
+    let gather = |coins: &[Resource], nonce: u64| {
+        let owners = vec![&owner; coins.len()];
+        builder::transfer(
+            suite(),
+            NET,
+            coins,
+            &owners,
+            vec![owned(&key(1), coins.len() as u128, nonce)],
+        )
+        .unwrap()
+    };
+    let first = gather(&extra[..200], 9_000);
+    let second = gather(&extra[200..], 9_001);
+    let mut pool = pool();
+    pool.admit(&ledger, &first.encode()).unwrap();
+    pool.admit(&ledger, &second.encode()).unwrap();
+    let chosen: Vec<_> = pool
+        .select(&ledger)
+        .unwrap()
+        .iter()
+        .map(Transaction::id)
+        .collect();
+    assert_eq!(chosen, vec![first.id()], "300 inputs do not fit 256");
 }

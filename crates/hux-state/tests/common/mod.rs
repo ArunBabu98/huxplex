@@ -20,6 +20,9 @@ pub mod blocks;
 /// G7 · S4's staked chain: a validator set, bonds, and evidence against its validators.
 pub mod stake;
 
+/// G7 · S5's governed chain: the staked chain keeping its parameters in state, and changes.
+pub mod governance;
+
 use std::{
     collections::BTreeMap,
     fs,

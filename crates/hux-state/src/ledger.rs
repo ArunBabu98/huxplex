@@ -63,12 +63,28 @@
 //! | a bond names a validator | `BondForNonValidator { allocation }` |
 //! | no validator holds two bonds | `SecondBond { allocation }` |
 //! | a bond holds at least `min_bond` | `BondBelowMinimum { allocation }` |
-//! | a bond can pay the fee of the largest transaction, `gas_price × tx_limits.scalar`, so a slash of it can always pay its own fee | `BondBelowFee { allocation }` |
 //! | when `min_bond` > 0, every validator holds a bond | `Unbonded(validator)` |
 //!
 //! One bond per validator is what makes a validator slashed once: a slash consumes the bond, and
 //! its nullifier refuses the next. At `min_bond` 0 a validator may hold none, as every chain made
-//! before G7 does.
+//! before G7 does. (S4 also refused a bond below the largest fee, so a slash could always pay
+//! its own; since S5 a slash owes no fee, and the rule is gone.)
+//!
+//! # Parameters in state (G7 · S5)
+//!
+//! A chain may allocate its governed [`Parameters`] at genesis, as the parameters resource
+//! ([`crate::logic::parameters_resource`]; at most one, else `SecondParameters`). From then on
+//! **each block is checked under the parameters of its parent's state**:
+//! [`Ledger::parameters`], the configuration [`Ledger::open`] was given with the state's
+//! governed values laid over it ([`LedgerParams::governed_by`]). A parameter change committed in
+//! block `h` is therefore in force from block `h + 1`, and the block that includes it, every
+//! transaction in it, is checked under the old values (G7-E4). A chain without the resource keeps
+//! its configuration's values, as every chain made before G7 does.
+//!
+//! The parameters in force are read once from state, by a scan of the live resources the first
+//! time they are needed after [`Ledger::open`] (the one scan outside audits and snapshots), then
+//! kept in step by every commit from the block's own changes. So they need no table, index or
+//! store format of their own, and a restored snapshot carries them in its state.
 
 use hux_crypto::suite::{AlgoSuite, SigRole};
 use hux_types::consensus::{
@@ -76,14 +92,17 @@ use hux_types::consensus::{
     ShardId, StampFault, Transaction, ValidatorId,
 };
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use crate::{
     authority::{Authority, NoAuthority},
     error::StoreError,
-    logic::{bond_validator, chain_spec_marker, is_bond},
+    logic::{bond_validator, chain_spec_marker, is_bond, is_parameters, read_parameters},
     parallel::{self, TxMemo, Validation},
-    params::{LedgerParams, WeightTotals},
+    params::{LedgerParams, Parameters, WeightTotals},
     snapshot::Snapshot,
     state::PendingState,
     stf::{Dimension, InvalidTx, StfError, check_limits, computed_weight},
@@ -141,11 +160,8 @@ pub enum InvalidBlock {
     SecondBond { allocation: usize },
     #[error("genesis allocation {allocation} bonds less than min_bond (G7 D3)")]
     BondBelowMinimum { allocation: usize },
-    #[error(
-        "genesis allocation {allocation} bonds less than the largest fee, so a slash of it could \
-         not pay its own (G7 D2, D4)"
-    )]
-    BondBelowFee { allocation: usize },
+    #[error("genesis allocation {allocation} is a second parameters resource (G7 D6)")]
+    SecondParameters { allocation: usize },
     #[error("validator {} holds no bond, and min_bond is above 0 (G7 D3)", hex(&.0.0))]
     Unbonded(ValidatorId),
 }
@@ -194,7 +210,12 @@ pub struct Proposal {
 /// The single-node ledger over a store.
 pub struct Ledger<S: StateStore> {
     store: S,
+    /// The configuration the ledger was opened with: the genesis values, of which the governed
+    /// part may be overridden in state (G7 · S5).
     params: LedgerParams,
+    /// The governed parameters in the tip's state, once read: `Some(None)` for a chain that keeps
+    /// none. Filled lazily from state, replaced by every commit ([`Self::parameters`]).
+    governed: OnceLock<Option<Parameters>>,
     /// The validator set's answers: who the validators are, and whether evidence convicts
     /// (G7 · S4, D8). [`NoAuthority`] until [`Self::set_authority`].
     authority: Arc<dyn Authority>,
@@ -210,6 +231,7 @@ impl<S: StateStore> Ledger<S> {
         Ledger {
             store,
             params,
+            governed: OnceLock::new(),
             authority: Arc::new(NoAuthority),
             max_workers: None,
         }
@@ -240,9 +262,74 @@ impl<S: StateStore> Ledger<S> {
         self.max_workers.map_or(available, |max| available.min(max))
     }
 
-    /// The parameters blocks are checked against.
+    /// The configuration this ledger was opened with. On a chain that keeps its parameters in
+    /// state (G7 · S5), blocks are checked under [`Self::parameters`] instead, which may differ
+    /// in the governed values; the network, the coefficients and the per-transaction limits are
+    /// always these.
     pub fn params(&self) -> &LedgerParams {
         &self.params
+    }
+
+    /// The parameters the next block is checked under: the configuration, with the governed
+    /// values the tip's state holds, if any, laid over it (G7 · S5; see the
+    /// [module documentation](self#parameters-in-state-g7--s5)). Before genesis, the
+    /// configuration.
+    pub fn parameters(&self) -> Result<LedgerParams, StoreError> {
+        let governed = match self.governed.get() {
+            Some(governed) => *governed,
+            None => {
+                let found = self.find_parameters()?;
+                // Another thread may have filled it meanwhile, from the same state.
+                let _ = self.governed.set(found);
+                found
+            }
+        };
+        Ok(governed.map_or(self.params, |p| self.params.governed_by(&p)))
+    }
+
+    /// The governed parameters in the committed state, by one scan of the live resources: the
+    /// one well-formed parameters resource, or `None`. More than one, or a malformed one, cannot
+    /// have been committed by this ledger's rules, so either is a corrupt store.
+    fn find_parameters(&self) -> Result<Option<Parameters>, StoreError> {
+        let mut found: Option<Parameters> = None;
+        self.store.scan_resources(&mut |(commitment, resource)| {
+            if !is_parameters(&resource) {
+                return Ok(());
+            }
+            let parameters = read_parameters(&resource).ok_or_else(|| {
+                StoreError::Corrupt(format!(
+                    "live parameters resource {} is malformed",
+                    hex(&commitment.0)
+                ))
+            })?;
+            if found.replace(parameters).is_some() {
+                return Err(StoreError::Corrupt(
+                    "the state holds two parameters resources".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// Commits `changes`, then keeps [`Self::parameters`] in step: a parameters resource the
+    /// changes create is the new one. The only way to the store's commit.
+    fn commit(&mut self, changes: StateChanges) -> Result<(), StoreError> {
+        let created = changes
+            .resources
+            .values()
+            .flatten()
+            .find(|resource| is_parameters(resource))
+            .map(read_parameters);
+        self.store.commit(changes)?;
+        if let Some(parameters) = created {
+            // Check 8 created it, so it is well formed; a malformed one is the scan's to report.
+            self.governed = match parameters {
+                Some(parameters) => OnceLock::from(Some(parameters)),
+                None => OnceLock::new(),
+            };
+        }
+        Ok(())
     }
 
     /// The committed state, read-only.
@@ -304,7 +391,9 @@ impl<S: StateStore> Ledger<S> {
                 StfError::Invalid(error) => BlockError::Invalid(InvalidBlock::Allocation(error)),
                 StfError::Store(error) => BlockError::Store(error),
             })?;
-        self.check_bonds(config)?;
+        // The genesis's own parameters, if it allocates them, decide its bond rules.
+        let params = genesis_parameters(&self.params, config)?;
+        self.check_bonds(&params, config)?;
         if let Some(spec_id) = config.chain_spec {
             // A resource's descriptor is a Transaction-role one; the header's version is the
             // chain's, so the marker's is the same.
@@ -334,18 +423,17 @@ impl<S: StateStore> Ledger<S> {
     /// The genesis rules for bonds (see the [module documentation](self#bonds-and-the-authority-g7--s4)).
     /// Each allocation is already well formed (D8, and a bond's own form); these hold the bonds
     /// to the validator set and the parameters.
-    fn check_bonds(&self, config: &GenesisConfig) -> Result<(), InvalidBlock> {
+    fn check_bonds(
+        &self,
+        params: &LedgerParams,
+        config: &GenesisConfig,
+    ) -> Result<(), InvalidBlock> {
         if let Some(spec) = self.authority.chain_spec()
             && config.chain_spec != Some(spec)
         {
             return Err(InvalidBlock::AuthorityMismatch);
         }
         let validators: BTreeSet<&ValidatorId> = self.authority.validators().iter().collect();
-        let largest_fee = self
-            .params
-            .tx_limits
-            .scalar
-            .saturating_mul(u128::from(self.params.gas_price));
         let mut bonded = BTreeSet::new();
         for (allocation, resource) in config.allocations.iter().enumerate() {
             if !is_bond(resource) {
@@ -363,14 +451,11 @@ impl<S: StateStore> Ledger<S> {
             if !bonded.insert(validator) {
                 return Err(InvalidBlock::SecondBond { allocation });
             }
-            if resource.quantity < self.params.min_bond {
+            if resource.quantity < params.min_bond {
                 return Err(InvalidBlock::BondBelowMinimum { allocation });
             }
-            if resource.quantity < largest_fee {
-                return Err(InvalidBlock::BondBelowFee { allocation });
-            }
         }
-        if self.params.min_bond > 0
+        if params.min_bond > 0
             && let Some(unbonded) = validators.into_iter().find(|v| !bonded.contains(*v))
         {
             return Err(InvalidBlock::Unbonded(*unbonded));
@@ -381,7 +466,7 @@ impl<S: StateStore> Ledger<S> {
     /// Commits the genesis `config` defines. Returns its header; its `id()` names the chain.
     pub fn init_genesis(&mut self, config: &GenesisConfig) -> Result<BlockHeader, BlockError> {
         let (block, changes) = self.genesis(config)?;
-        self.store.commit(changes)?;
+        self.commit(changes)?;
         Ok(block.header)
     }
 
@@ -425,10 +510,12 @@ impl<S: StateStore> Ledger<S> {
         validation: &mut Validation,
     ) -> Result<StateChanges, BlockError> {
         let tip = self.store.tip()?.ok_or(InvalidBlock::NoGenesis)?;
+        // Under the parameters of the parent's state: a change in this block is not yet in force.
+        let params = self.parameters()?;
         // The header first, block limits included: they bound the parallel phase's work.
-        check_header(&self.params, &tip, block)?;
+        check_header(&params, &tip, block)?;
         let mut pending = PendingState::open(&self.store)?;
-        self.apply_body(&mut pending, &block.body, workers, validation)?;
+        self.apply_body(&params, &mut pending, &block.body, workers, validation)?;
         let computed = pending.state_root()?;
         if block.header.state_root != computed {
             return Err(InvalidBlock::StateRootMismatch {
@@ -459,7 +546,7 @@ impl<S: StateStore> Ledger<S> {
         let (checked, validation) = self.check_block_on(block, workers);
         let result = checked.and_then(|changes| {
             let burned = changes.burned;
-            self.store.commit(changes)?;
+            self.commit(changes)?;
             Ok(burned)
         });
         (result, validation)
@@ -476,11 +563,18 @@ impl<S: StateStore> Ledger<S> {
     /// is the same either way.
     pub fn propose(&self, txs: Vec<Transaction>, proposal: Proposal) -> Result<Block, BlockError> {
         let tip = self.store.tip()?.ok_or(InvalidBlock::NoGenesis)?;
+        let params = self.parameters()?;
         let mut pending = PendingState::open(&self.store)?;
-        let workers = check_block_weight(&self.params, &txs)
+        let workers = check_block_weight(&params, &txs)
             .is_ok()
             .then(|| self.workers());
-        self.apply_body(&mut pending, &txs, workers, &mut Validation::default())?;
+        self.apply_body(
+            &params,
+            &mut pending,
+            &txs,
+            workers,
+            &mut Validation::default(),
+        )?;
         let mut block = Block {
             header: BlockHeader {
                 suite: tip.suite,
@@ -510,6 +604,7 @@ impl<S: StateStore> Ledger<S> {
     /// computed inline, for every transaction applied or refused.
     fn apply_body(
         &self,
+        params: &LedgerParams,
         pending: &mut PendingState<'_, S>,
         txs: &[Transaction],
         workers: Option<usize>,
@@ -518,13 +613,13 @@ impl<S: StateStore> Ledger<S> {
         let Some(workers) = workers else {
             for (index, tx) in txs.iter().enumerate() {
                 pending
-                    .apply_under(&self.params, &*self.authority, tx, None)
+                    .apply_under(params, &*self.authority, tx, None)
                     .map_err(|error| in_block(index, error))?;
             }
             return Ok(());
         };
         let resolved = parallel::resolve(&*pending, txs)?;
-        let memos = parallel::compute_all(&self.params, txs, &resolved, workers);
+        let memos = parallel::compute_all(params, txs, &resolved, workers);
         for (index, tx) in txs.iter().enumerate() {
             let placed = memos.get(index).filter(|memo| memo.position() == index);
             let fallback;
@@ -535,7 +630,7 @@ impl<S: StateStore> Ledger<S> {
                     &fallback
                 }
             };
-            let result = pending.apply_under(&self.params, &*self.authority, tx, Some(memo));
+            let result = pending.apply_under(params, &*self.authority, tx, Some(memo));
             validation.inline += memo.inline();
             validation.signatures += memo.verified();
             validation.verify_time += memo.verify_time();
@@ -551,6 +646,28 @@ impl<S: StateStore> Ledger<S> {
         }
         Ok(())
     }
+}
+
+/// The parameters a genesis `config` starts its chain under: `params` with the governed values
+/// of the parameters resource it allocates, if any (G7 · S5). Allocation already held each one to
+/// its form and to safe limits (check 8); a second is refused here, at its position.
+fn genesis_parameters(
+    params: &LedgerParams,
+    config: &GenesisConfig,
+) -> Result<LedgerParams, InvalidBlock> {
+    let mut found = None;
+    for (allocation, resource) in config.allocations.iter().enumerate() {
+        if !is_parameters(resource) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(InvalidBlock::SecondParameters { allocation });
+        }
+        // `allocate` ran check 8 on every allocation first, so a parameters resource here is well
+        // formed and this is `Some`: the rule counts resources, whatever their values.
+        found = read_parameters(resource);
+    }
+    Ok(found.map_or(*params, |p| params.governed_by(&p)))
 }
 
 /// Checks 1–6 of the module table: everything about `block` that needs no state but the tip.

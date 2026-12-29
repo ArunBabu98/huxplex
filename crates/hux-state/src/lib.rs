@@ -33,6 +33,7 @@
 //! | G7 · S2 · the causal stamp follows its parent exactly | [`ledger`] (check 4) |
 //! | G7 · S3 · HUX, the fee and the burn: check 9 lets HUX fall by at least the fee; a block's burn | [`fee`], [`stf`] (check 9), [`store::StateChanges::burned`], [`builder::paying`] |
 //! | G7 · S4 · the authority, bonds and slashes: evidence as a proof, the stake logic, the genesis bond rules | [`authority`], [`logic::bond`], [`stf`] (checks 3, 6, 8, 10), [`ledger`] (genesis), [`builder::slash`] |
+//! | G7 · S5 · parameters in state, changed by a quorum of validators from the next block; slashes and changes owe no fee | [`params::Parameters`], [`logic::parameters_resource`], [`authority::quorum`], [`stf`] (checks 3, 6, 8, 9, 10), [`ledger::Ledger::parameters`], [`builder::change_parameters`] |
 //!
 //! # Layering
 //!

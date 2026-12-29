@@ -549,7 +549,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
 
         let mut engine = Engine {
             pipeline: Pipeline::new(set.clone()),
-            mempool: Mempool::new(params, caps),
+            mempool: Mempool::new(caps),
             set,
             me,
             timeouts,
@@ -1363,7 +1363,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             EngineError::Inconsistent("a value without the tip's certificate".into())
         })?;
         let proposal = self.proposal(now, commit)?;
-        let block = match self.ledger.propose(self.mempool.select(), proposal.clone()) {
+        let selected = self.mempool.select(&self.ledger)?;
+        let block = match self.ledger.propose(selected, proposal.clone()) {
             Ok(block) => block,
             Err(BlockError::Invalid(_)) => self.ledger.propose(Vec::new(), proposal)?,
             Err(error) => return Err(error.into()),

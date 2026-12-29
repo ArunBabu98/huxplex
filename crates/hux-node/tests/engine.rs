@@ -36,19 +36,31 @@
 //! | evidence received by gossip is slashed by a node that saw neither vote, once | `received_evidence_is_slashed_by_a_node_that_never_saw_the_offence` |
 //! | evidence kept before a restart is slashed again on opening | `evidence_kept_before_a_restart_is_slashed_on_opening` |
 //! | a block refused for anything else convicts no one | `a_block_refused_for_another_reason_convicts_no_one` |
+//!
+//! **G7 · S5**: parameters in state, changed by a quorum of validators
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D6; ADR-0027 §4), on chains
+//! keeping them from genesis (`Chain::governed`):
+//!
+//! | What | Test |
+//! |---|---|
+//! | a quorum signer's key is the `Transaction` key its registration binds; the state's quorum is consensus's | `the_set_authority_gives_each_validator_its_registered_transaction_key` |
+//! | **G7-E4** through consensus: a change submitted to one node is committed by all, with a payment the new price would refuse beside it; from the next block every node judges under the new price, and refuses that payment | `g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block` |
 
 mod common;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
+use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, params, payment};
 use hux_consensus::verify_qc;
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
-use hux_node::{ConsensusStore, Effect, Engine, Now, authority::SetAuthority};
+use hux_node::{ConsensusStore, Effect, Engine, Now, Refusal, authority::SetAuthority};
 use hux_state::{
-    authority::Authority,
+    authority::{Authority, quorum},
+    builder,
     ledger::{Ledger, Proposal},
+    params::Parameters,
+    stf::{InvalidTx, StfError},
     store::{StateStore, redb::RedbStore},
 };
 use hux_types::{
@@ -56,7 +68,7 @@ use hux_types::{
     consensus::{
         Block, BlockId, BlockRequest, BlockResponse, ChainSpec, CommittedBlock, ConsensusMessage,
         DoubleSign, Evidence, LogicProof, ProposalEnvelope, QuorumCertificate, Transaction, TxId,
-        Vote, VotePhase,
+        ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -1477,6 +1489,95 @@ fn a_block_refused_for_another_reason_convicts_no_one() {
     assert_eq!(verdict.engine.invalid_proposals().unwrap().len(), 1);
     assert_eq!(verdict.engine.status().evidence, 0);
     assert_eq!(verdict.engine.status().slashes, 0);
+}
+
+// ─── G7 · S5: parameters ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_set_authority_gives_each_validator_its_registered_transaction_key() {
+    let chain = Chain::governed(4, "devnet-g7-keys");
+    let authority = SetAuthority::new(chain.set.clone());
+    for keys in &chain.keys {
+        assert_eq!(
+            authority.transaction_key(&keys.id),
+            Some(keys.tx_key().public_key()),
+            "the key the registration binds, and the one the validator holds"
+        );
+        assert_ne!(
+            authority.transaction_key(&keys.id),
+            Some(keys.vote_key(0).public_key()),
+            "never a vote key"
+        );
+    }
+    assert_eq!(authority.transaction_key(&ValidatorId([0xEE; 32])), None);
+    // `hux-state` cannot depend on consensus, so it keeps its own quorum: the same one, for
+    // every set size a chain spec admits.
+    for n in 1..=hux_types::consensus::MAX_VALIDATORS {
+        assert_eq!(quorum(n), hux_consensus::set::quorum(n), "n = {n}");
+    }
+    assert_eq!(quorum(chain.n()), chain.set.quorum());
+}
+
+#[test]
+fn g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block() {
+    let chain = Arc::new(Chain::governed(4, "devnet-g7-e4"));
+    let mut harness = Harness::memory(chain.clone());
+    harness.run_to(1);
+    // Validators 0, 1 and 2, a quorum of four, raise the price from 0 to 1: every payment here,
+    // which burns nothing, is underpaid under it.
+    let raised = Parameters {
+        gas_price: 1,
+        ..params().governed()
+    };
+    let keys: Vec<_> = (0..3).map(|i| chain.keys[i].tx_key()).collect();
+    let signers: Vec<_> = (0..3).map(|i| (chain.keys[i].id, &keys[i])).collect();
+    let change =
+        builder::change_parameters(NET, chain.parameters().unwrap(), &raised, &signers).unwrap();
+    // Submitted together, so pooled together everywhere: whoever proposes next includes both,
+    // and the payment is valid there, in the block of inclusion, under the old price.
+    let free = payment(0);
+    harness.submit(0, &change);
+    harness.submit(1, &free);
+    harness.run_until(2_000_000, |h| {
+        h.engines
+            .iter()
+            .flatten()
+            .all(|e| e.ledger().parameters().unwrap().gas_price == 1)
+    });
+    let engine = harness.engine(0);
+    let included = (1..=engine.tip().height)
+        .find(|&h| {
+            let block = engine.ledger().store().block(h).unwrap().unwrap();
+            block.body.iter().any(|tx| tx.id() == change.id())
+        })
+        .expect("the change committed");
+    let block = engine.ledger().store().block(included).unwrap().unwrap();
+    assert!(
+        block.body.iter().any(|tx| tx.id() == free.id()),
+        "the payment beside the change, under the old price"
+    );
+    // From the next block on, every node judges under the new price: the same payment, from
+    // another coin, is refused by every pool, and the chain goes on without it.
+    let late = payment(1);
+    for i in 0..chain.n() {
+        assert!(
+            matches!(
+                harness.engine_mut(i).submit(late.encode()),
+                Err(Refusal::Invalid(StfError::Invalid(
+                    InvalidTx::Underpaid { .. }
+                )))
+            ),
+            "validator {i} admitted an underpaid transfer"
+        );
+    }
+    harness.run_to(included + 2);
+    assert!(agree(&harness, included + 2));
+    for engine in harness.engines.iter().flatten() {
+        assert_eq!(
+            engine.ledger().parameters().unwrap(),
+            params().governed_by(&raised)
+        );
+    }
 }
 
 // ─── D20's replay ────────────────────────────────────────────────────────────────────────────

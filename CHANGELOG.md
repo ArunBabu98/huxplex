@@ -79,8 +79,8 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     at genesis, `OutputMalformedBond` (check 8), `BadEvidence` (check 10, never memoised);
     `validate_under`, `PendingState::apply_under`.
   - Genesis holds bonds to the authority: `AuthorityMismatch`, `BondForNonValidator`,
-    `SecondBond`, `BondBelowMinimum`, `BondBelowFee`, `Unbonded`. `LedgerParams::min_bond`, 0 in
-    the devnet parameters until S5.
+    `SecondBond`, `BondBelowMinimum`, `BondBelowFee` (removed at S5), `Unbonded`.
+    `LedgerParams::min_bond`, 0 in the devnet parameters.
   - `builder::slash`. The engine slashes each new piece of evidence, its own or received, while
     the offender's bond is live (`Status::slashes`), and re-slashes kept evidence on opening. A
     proposal the ledger refuses for its stamp becomes `Evidence::CausalRegression` against its
@@ -90,6 +90,28 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     the bond burns once, whole; a second slash, forged evidence and an honest bond are refused.
     **G7-E3**: a regression's slash, from headers no ledger here held, in the ledger and in the
     engine.
+- **S5 · parameters** (D6):
+  - The parameters resource: `PARAMETERS_LOGIC_V1 = H(builtin-logic, "parameters")`,
+    `PARAMETERS_LABEL = H(label, "parameters")`, quantity 1, `data = Codec(Parameters)`
+    (`gas_price`, `min_bond`, `block_limits`), pinned by `tests/vectors/parameters_v1.hex` and
+    the two hashes (`hux_state::logic::parameters_resource`, `read_parameters`;
+    `params::Parameters`, `LedgerParams::governed`, `governed_by`).
+  - `LogicProof::Quorum` (kind 5) on the frozen proof layout: witness 0, the program the
+    signers' `ValidatorId`s, canonical and at most `MAX_VALIDATORS`; witness `i` is
+    `signers[i]`'s. Pinned by `transaction_parameters_v1.hex` and its `.txid`, and seeded into
+    the `decode_transaction` fuzz target.
+  - The STF takes parameter changes: `QuorumShape` (check 3); `OutputParameters`,
+    `OutputMalformedParameters`, `ParametersUnsafe { dimension }` (check 8); `QuorumUnsorted`,
+    `QuorumDuplicateSigner`, `QuorumNonValidator`, `QuorumShort { signers, needed }`,
+    `QuorumBadSignature` (check 10). `Authority::transaction_key`, the key a registration binds;
+    `authority::quorum`, ⌊2n/3⌋ + 1, tested equal to consensus's.
+  - `Ledger::parameters`: the parameters in force, its configuration with the state's governed
+    values over it, found by one scan on first use and kept in step on commit. Each block, and
+    the mempool, is judged under its parent state's. Genesis refuses a second parameters resource
+    (`SecondParameters`), and its own `min_bond` decides the bond rules.
+  - `builder::change_parameters`. **G7-E4** in the ledger (`hux-state/tests/parameters.rs`) and
+    through consensus in the engine harness: the block that includes a change is checked under the
+    old values, the next under the new; a lowered block limit binds the next block.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -117,6 +139,21 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   The STF test's exhaustive table counts 42 `InvalidTx` variants, the ledger's 20 `InvalidBlock`
   variants. The node test fixture's adversary and verdict ledgers open through
   `Chain::genesis_ledger`, under the set, as an engine's does.
+- **A slash and a parameter change owe no fee; a change must be safe** (G7 · S5; the owner's two
+  decisions, ADR-0027 amended). Check 9 exempts both, whatever the price; a slash still burns its
+  whole bond. `InvalidBlock::BondBelowFee` is removed with the guarantee it gave, and one
+  `tests/stake.rs` check now admits a bond below the largest fee and slashes it (justified by the
+  decision). A parameters resource whose per-block limit is below the per-transaction limit, in
+  any dimension, is refused (`ParametersUnsafe`). Chains without a parameters resource are
+  unchanged: no replay pin or golden moved. The STF test's exhaustive table counts 51 `InvalidTx`
+  variants; the ledger's still 20 `InvalidBlock` variants (`SecondParameters` in, `BondBelowFee`
+  out). The kind-5 decoder bounds the signers on their bytes alone, which also bounds their count.
+- **The mempool keeps no parameters of its own** (G7 · S5). `Mempool::new(caps)` and
+  `Mempool::select(&ledger)`: admission, re-validation after a commit and selection each read
+  `Ledger::parameters`, so a committed change is the pool's at once and a pool cannot judge under
+  stale values. `selection_is_fifo_within_the_block_limits` now puts its tight limits on the
+  ledger instead of the pool (the pool no longer has any); a new test fills a pool to governed
+  block limits.
 - **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
   encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
   its slot, `(height, round, tag, offender)`.

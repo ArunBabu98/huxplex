@@ -97,7 +97,9 @@ ChainSpec             = network: u8 ‖ chain: ChainName ‖ epoch_heights: vari
   another chain's spec. Votes name no chain, so without this a `nil` vote (the all-zero
   `BlockId` on every chain) would replay onto another chain on the same network.
 - A registration binds one **`Transaction` key** (G7 · S1; ADR-0027 §6): the validator's witness
-  on a parameter change. It may not be one of its own vote keys.
+  on a parameter change, which the ledger reads from the spec through its `Authority` (G7 · S5;
+  [03 §3.4](03-hrm-state-transition.md)). It may not be one of its own vote keys. A quorum of
+  signers there is `⌊2n/3⌋ + 1` of the set, the same quorum as a certificate's.
 - A chain spec refuses a vote key that appears twice, in one registration or across two, any key
   (vote or `Transaction`) that two validators register, and a registration whose chain or
   `epoch_heights` differs from the spec's. The network is the

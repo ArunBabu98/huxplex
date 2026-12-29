@@ -14,6 +14,7 @@
 //! | S7 · the network driver: an engine over `hux-network`'s node (D7, D11, D26) | [`node`] |
 //! | S9 · what post-quantum signatures cost: per-height records and OpenMetrics text (D17, D31) | [`metrics`] |
 //! | G7 · S4 · the chain's authority over its validator set; slashing evidence; a regressing proposal made evidence | [`authority`], [`engine`] |
+//! | G7 · S5 · a quorum signer's `Transaction` key from the set; the mempool under the parameters in force | [`authority`], [`mempool`] |
 
 pub mod authority;
 pub mod engine;

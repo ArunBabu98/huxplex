@@ -51,7 +51,7 @@ use crate::{
     parallel::TxMemo,
     params::LedgerParams,
     smt::{Batch, Change, Key, SparseMerkleSet},
-    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate_with},
+    stf::{CheckedTx, Creation, InvalidTx, StateView, StfError, check_new_resource, validate_with},
     store::{CommitmentNodes, NullifierNodes, SetRoots, StateChanges, StateStore},
 };
 
@@ -163,8 +163,15 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
                 .suite
                 .signature_scheme()
                 .map_err(|_| InvalidTx::UnsupportedSuite)?;
-            check_new_resource(params, self, resource.suite, scheme, resource, true)
-                .map_err(|error| error.at(output))?;
+            check_new_resource(
+                params,
+                self,
+                resource.suite,
+                scheme,
+                resource,
+                Creation::Genesis,
+            )
+            .map_err(|error| error.at(output))?;
             if !seen.insert(resource.commitment()) {
                 return Err(InvalidTx::DuplicateOutput { output }.into());
             }

@@ -5,7 +5,7 @@
 //!
 //! | Test | Property |
 //! |---|---|
-//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them; the fee's (G7 · S3) under a price |
+//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them; the fee's (G7 · S3) under a price; slashes' (S4) on a staked chain; parameter changes' (S5) on a chain keeping its parameters in state |
 //! | application | a valid transfer moves exactly its inputs and outputs, and the root tracks the sets |
 //! | weight | the builder's sealed weight is the computed weight, at every varint width |
 //! | genesis | allocation obeys D8 like any output, and is all-or-nothing |
@@ -25,7 +25,7 @@ use hux_crypto::{
 };
 use hux_state::{
     builder,
-    logic::{bond, code_logic, spender_binding},
+    logic::{bond, code_logic, parameters_resource, spender_binding},
     params::{LedgerParams, WeightCoefficients, WeightLimits, WeightTotals},
     smt::reference_root,
     state::PendingState,
@@ -99,6 +99,15 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::OutOfGas { .. } => "OutOfGas",
         InvalidTx::StackExhausted { .. } => "StackExhausted",
         InvalidTx::GasMismatch { .. } => "GasMismatch",
+        InvalidTx::QuorumShape => "QuorumShape",
+        InvalidTx::OutputParameters { .. } => "OutputParameters",
+        InvalidTx::OutputMalformedParameters { .. } => "OutputMalformedParameters",
+        InvalidTx::ParametersUnsafe { .. } => "ParametersUnsafe",
+        InvalidTx::QuorumUnsorted { .. } => "QuorumUnsorted",
+        InvalidTx::QuorumDuplicateSigner { .. } => "QuorumDuplicateSigner",
+        InvalidTx::QuorumNonValidator { .. } => "QuorumNonValidator",
+        InvalidTx::QuorumShort { .. } => "QuorumShort",
+        InvalidTx::QuorumBadSignature { .. } => "QuorumBadSignature",
         InvalidTx::UnusedWitness { .. } => "UnusedWitness",
     }
 }
@@ -625,6 +634,105 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         InvalidTx::BadEvidence { input: 0 },
     );
 
+    // G7 · S5: parameter changes, on the governed chain (the staked chain with its parameters in
+    // state). The control is a valid change, by validators 0, 1 and 2: three of four, a quorum.
+    let governed = governance::governed_ledger(vec![alice_coin.clone()]);
+    let gview = PendingState::open(governed.store()).unwrap();
+    let gunder = |tx: &hux_types::consensus::Transaction| -> InvalidTx {
+        match validate_under(&sp, governed.authority(), &gview, tx) {
+            Err(StfError::Invalid(e)) => e,
+            other => panic!("not a verdict of invalidity: {other:?}"),
+        }
+    };
+    let current = governance::parameters_at_genesis();
+    let next = governance::priced(2);
+    validate_under(
+        &sp,
+        governed.authority(),
+        &gview,
+        &governance::change(&current, &next, &[0, 1, 2]),
+    )
+    .unwrap();
+    // 3. A change carrying a witness no signer made: it must stand alone, one witness a signer.
+    let mut padded = governance::change(&current, &next, &[0, 1, 2]);
+    padded.witnesses.push(signed_witness(alice));
+    expect(gunder(&padded), InvalidTx::QuorumShape);
+    // 8. A transfer creating a parameters resource: only a change renews them.
+    expect(
+        gunder(&transfer(
+            std::slice::from_ref(&alice_coin),
+            &[alice],
+            vec![parameters_resource(suite(), &next, 9)],
+        )),
+        InvalidTx::OutputParameters { output: 0 },
+    );
+    // 8, at genesis: parameters of quantity 2 are not the parameters.
+    let doubled = Resource {
+        quantity: 2,
+        ..governance::parameters_at_genesis()
+    };
+    let mut fresh = PendingState::open(&empty).unwrap();
+    match fresh.allocate(&sp, &[doubled]) {
+        Err(StfError::Invalid(e)) => expect(e, InvalidTx::OutputMalformedParameters { output: 0 }),
+        other => panic!("malformed parameters allocated: {other:?}"),
+    }
+    // 8. Block limits one byte below a transaction's: governance could be shut out.
+    let mut cramped = governance::genesis_parameters();
+    cramped.block_limits.bytes = sp.tx_limits.bytes - 1;
+    expect(
+        gunder(&governance::change(&current, &cramped, &[0, 1, 2])),
+        InvalidTx::ParametersUnsafe {
+            output: 0,
+            dimension: Dimension::Bytes,
+        },
+    );
+    // 10. Signers out of order; one twice; one who is no validator; too few; a forged signature.
+    use governance::{change_as_given, signer};
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(1), signer(0), signer(2)],
+        )),
+        InvalidTx::QuorumUnsorted { signer: 1 },
+    );
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(0), signer(1), signer(2)],
+        )),
+        InvalidTx::QuorumDuplicateSigner { signer: 1 },
+    );
+    let outsider = (
+        hux_types::consensus::ValidatorId([0xEE; 32]),
+        stake::tx_key(9),
+    );
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(1), signer(2), outsider],
+        )),
+        InvalidTx::QuorumNonValidator { signer: 3 },
+    );
+    expect(
+        gunder(&governance::change(&current, &next, &[0, 1])),
+        InvalidTx::QuorumShort {
+            signers: 2,
+            needed: 3,
+        },
+    );
+    let forged = (stake::validator(2), stake::tx_key(3));
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(1), forged],
+        )),
+        InvalidTx::QuorumBadSignature { signer: 2 },
+    );
+
     // Every variant but one has been produced. UnsupportedSuite cannot be reached while suite v1
     // is the only version and resolves for every role; it is reachable the day a second version
     // registers a row this build does not implement.
@@ -637,9 +745,9 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
     }
     produced.insert("UnsupportedSuite");
 
-    // 42 since G7 · S4 added the five above (37 at G7 · S3, which added `FeeOverflow` and
-    // `Underpaid`; 35 at G4 · S7).
-    assert_eq!(produced.len(), 42, "variants produced: {produced:?}");
+    // 51 since G7 · S5 added the nine above (42 at G7 · S4, which added five; 37 at G7 · S3,
+    // which added `FeeOverflow` and `Underpaid`; 35 at G4 · S7).
+    assert_eq!(produced.len(), 51, "variants produced: {produced:?}");
 }
 
 #[test]

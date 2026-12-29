@@ -10,11 +10,27 @@
 //! ```
 //!
 //! Every node of a network must run with the same `LedgerParams`, or they compute different
-//! validity verdicts. Where they live on-chain is a governance question for later (v1 scope §2,
-//! *basic governance parameter voting*). Until then they are part of the genesis configuration.
+//! validity verdicts.
+//!
+//! # Governed parameters (G7 · S5)
+//!
+//! Three of them are **governed**: `gas_price`, `min_bond` and the block limits, together
+//! [`Parameters`] (ADR-0027 §4; G7 plan D6). A chain may keep them in state, in one resource under
+//! the parameters logic ([`crate::logic::parameters_resource`]), allocated at genesis and changed
+//! by a transaction a quorum of validators signs. Each block is then checked under the parameters
+//! of its parent's state: [`LedgerParams::governed_by`] lays them over the genesis configuration,
+//! whose other fields (the network, the coefficients, the per-transaction limits) never change.
+//! A chain without the resource, as every chain made before G7, keeps its genesis values.
+//!
+//! A governed value may not leave governance stuck (owner's decision, 2026-12-29): a block limit
+//! below the per-transaction limit, in any dimension, could exclude the very transaction that
+//! would raise it again, so [`Parameters::unsafe_dimension`] names it and the ledger refuses it.
 
 use hux_crypto::context::Network;
 use hux_types::consensus::{MAX_TRANSACTION_LEN, TxWeight};
+use serde::{Deserialize, Serialize};
+
+use crate::stf::Dimension;
 
 /// Per-dimension weight coefficients. Data-model §3.4 gives the genesis values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +99,10 @@ impl From<TxWeight> for WeightTotals {
 
 /// An upper bound on each weight dimension and on the scalar weight. Applied per transaction and
 /// (summed over the body) per block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Since G7 · S5 the block limits are part of [`Parameters`], encoded in state: **the field order
+/// is the byte layout**, frozen with the parameters' golden vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightLimits {
     pub bytes: u64,
     pub inputs: u64,
@@ -91,6 +110,44 @@ pub struct WeightLimits {
     pub wasm_gas: u64,
     pub causal_complexity: u64,
     pub scalar: u128,
+}
+
+/// The governed parameters (G7 · S5; ADR-0027 §4): what a quorum of validators may change, held
+/// in state as `Codec(Parameters)` in the parameters resource's `data`. **The field order is the
+/// byte layout**, pinned by `tests/vectors/parameters_v1.hex`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parameters {
+    /// HUX per unit of scalar weight ([`LedgerParams::gas_price`]).
+    pub gas_price: u64,
+    /// The least HUX a bond may hold ([`LedgerParams::min_bond`]). Bonds are created only at
+    /// genesis (G7 D3), so a later value binds nothing in v1; it is kept with the others for the
+    /// chain to record what it requires, and for a later design that admits validators.
+    pub min_bond: u128,
+    /// Per-block capacity ([`LedgerParams::block_limits`]).
+    pub block_limits: WeightLimits,
+}
+
+impl Parameters {
+    /// The first dimension in which these block limits fall below `base`'s per-transaction
+    /// limits, or `None` if they are safe to adopt. A block that cannot hold the largest valid
+    /// transaction could not hold every parameter change either, and a quorum could then vote the
+    /// chain into parameters no quorum can leave.
+    pub fn unsafe_dimension(&self, base: &LedgerParams) -> Option<Dimension> {
+        let (block, tx) = (&self.block_limits, &base.tx_limits);
+        [
+            (block.bytes < tx.bytes, Dimension::Bytes),
+            (block.inputs < tx.inputs, Dimension::Inputs),
+            (block.outputs < tx.outputs, Dimension::Outputs),
+            (block.wasm_gas < tx.wasm_gas, Dimension::WasmGas),
+            (
+                block.causal_complexity < tx.causal_complexity,
+                Dimension::CausalComplexity,
+            ),
+            (block.scalar < tx.scalar, Dimension::Scalar),
+        ]
+        .into_iter()
+        .find_map(|(below, dimension)| below.then_some(dimension))
+    }
 }
 
 /// Everything a node needs, beyond the state itself, to decide whether a transaction or a block
@@ -102,12 +159,11 @@ pub struct LedgerParams {
     pub coefficients: WeightCoefficients,
     /// HUX per unit of scalar weight: a transaction must burn at least
     /// `gas_price × coefficients.scalar(weight)` HUX (G7 · S3; ADR-0027 §2; [`crate::fee`]).
-    /// A governed parameter, fixed at genesis until G7 · S5 moves it into state (plan D6). At 0
-    /// the fee is 0, and check 9 is G3's for every label but HUX.
+    /// Governed ([`Parameters`]): in state, on a chain that keeps its parameters there (G7 · S5).
+    /// At 0 the fee is 0, and check 9 is G3's for every label but HUX.
     pub gas_price: u64,
     /// The least HUX a validator's bond may hold (G7 · S4; ADR-0027 §3; plan D3), checked at
-    /// genesis. A governed parameter, fixed at genesis until G7 · S5 moves it into state. At 0
-    /// a validator need hold no bond, which keeps every chain made before G7 valid; such a
+    /// genesis. Governed ([`Parameters`]). At 0 a validator need hold no bond, which keeps every chain made before G7 valid; such a
     /// validator cannot be slashed.
     pub min_bond: u128,
     pub tx_limits: WeightLimits,
@@ -115,6 +171,26 @@ pub struct LedgerParams {
 }
 
 impl LedgerParams {
+    /// The governed part of these parameters ([`Parameters`]).
+    pub fn governed(&self) -> Parameters {
+        Parameters {
+            gas_price: self.gas_price,
+            min_bond: self.min_bond,
+            block_limits: self.block_limits,
+        }
+    }
+
+    /// These parameters with `governed` laid over their governed part: what a block is checked
+    /// under when its parent's state holds `governed` (G7 · S5).
+    pub fn governed_by(&self, governed: &Parameters) -> LedgerParams {
+        LedgerParams {
+            gas_price: governed.gas_price,
+            min_bond: governed.min_bond,
+            block_limits: governed.block_limits,
+            ..*self
+        }
+    }
+
     /// The v1 devnet genesis values.
     ///
     /// Per transaction, `bytes` is the codec's own bound, and 256 inputs or outputs keeps one
