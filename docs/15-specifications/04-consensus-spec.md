@@ -15,6 +15,11 @@
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). **What is not built** is in
 > [§13](#13-what-v1-does-not-build), and nowhere else is it implied.
+>
+> **Amended by [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)** (accepted
+> 2026-12-29): a registration binds a `Transaction` key; causal regression becomes evidence,
+> checkable from two headers; evidence is carried in a slashing transaction that burns bonds.
+> Where this text and ADR-0027 differ, ADR-0027 governs until G7 rewrites the sections as built.
 
 | Part | Where |
 |---|---|

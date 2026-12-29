@@ -7,6 +7,12 @@
 >
 > Keywords per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 >
+> **Amended by [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)** (accepted
+> 2026-12-29): check 9 lets HUX fall by a burn of at least each transaction's fee; bonds, slashes
+> and parameters are built-in logics with `LogicProof` kinds 4 and 5; §8's stamp is exactly one
+> `vclock` entry, shard 0, the parent's plus one. Where this text and ADR-0027 differ, ADR-0027
+> governs until G7 rewrites the sections as built.
+>
 > **Status (2026-12-18).** 🟢 **Built for a single shard** at G3 (signature logic) and G4
 > (program logic, parallel validation), in `crates/hux-state` and `crates/hux-vm`. G3's five gate
 > tests are green in CI on the three-architecture matrix (run

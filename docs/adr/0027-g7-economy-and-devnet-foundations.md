@@ -1,0 +1,202 @@
+# ADR-0027: G7 foundations — the economy first, HUX burned as fees, stake bonded at genesis and burned by evidence, validators voting parameters, a tightened causal stamp, a signer of its own, a devnet of processes
+
+- Status: **Accepted** by the owner, 2026-12-29, as proposed (proposed the same day). Its four
+  framing choices are the owner's own, made on 2026-12-29, each the recommended option:
+  - one G7, with the economy built first (§1);
+  - validators vote on parameters (§4);
+  - the devnet is processes on one machine (§7);
+  - the causal stamp is tightened in v1 (§5).
+
+  The mechanisms below were accepted as written.
+  Amends [ADR-0024](0024-g3-ledger-foundations.md) §4 (supply changes by burn, §2) and
+  [ADR-0026](0026-g6-consensus-foundations.md) (a registration gains a `Transaction` key, §6;
+  slashing moves stake, §3). Answers the [v1 scope](../15-specifications/06-v1-scope.md) open
+  question on splitting v1 (it is not split) and HRM spec §8's frontier
+  ([open item 6](../20-completion/01-outstanding-work.md#open-items)).
+- Date: 2026-12-29
+- Deciders: Founding architect, protocol, economics, operations
+
+## Context
+
+G7 is v1's exit gate. Its exit is the whole of [v1 scope](../15-specifications/06-v1-scope.md) §2
+checked, the report published, and G7-T5 in CI
+([action plan §G7](../16-action-plan.md#g7--devnet---the-v1-exit-gate)). After G6, §2 stands at
+13 of 21. Its five gate tests (soak, sync, snapshot equivalence, report, dependency audit) cover
+the devnet and the research output. They do not cover the economy section, which the exit also
+requires:
+- basic staking with HUX, with slashing wired to the consensus conditions;
+- burn-based fee accounting.
+Nor do they cover parameter voting, or full validator key custody.
+
+Each of those touches something frozen or decided:
+- **Supply.** v1 has no mint or burn: every transaction balances exactly per label (HRM §2.7,
+  check 9; ADR-0024 §4, which left fee burn to "the economy work as its own decision").
+- **The validator set is static** (ADR-0026, D6): it changes only with a new chain spec.
+- **A block carries no evidence.** `Block` is a header, a body of transactions and a QC, frozen
+  at G2b. Evidence is gossiped and kept by each node (ADR-0026 §5), and no stake moves.
+- **No time locks in v1** (the owner's decision).
+- **Causal regression** is an invalid proposal, recorded locally, which no other node can check
+  without the parent state (consensus spec §10).
+- **The project's documents disagree on governance.**
+  - v1 scope §2 asks for basic parameter voting.
+  - [governance-model](../07-governance/governance-model.md)'s MVP has a foundation multisig set
+    parameters.
+  - [phase 1](../09-roadmap/phase1-testnet.md) leaves on-chain governance out.
+
+So the economy needs decisions before code, as G3, G4 and G6 did.
+
+## Decision
+
+### 1. One G7, the economy first (the owner's choice)
+
+G7 has two parts in one plan:
+- **Part A** builds the economy, and the consensus rules it needs, on the ledger and the node.
+- **Part B** builds the devnet, the operator tooling, the served metrics, sync and snapshots. It
+  ends with the 24-hour soak and the report.
+
+The soak runs last, on the code that ships. v1 is not split, and the scope contract does not
+change. The economy gains gate tests of its own, **G7-E1…E4**, because the action plan's
+G7-T1…T5 do not reach it. The [G7 plan](../18-implementation-plan/09-g7-devnet.md) names them.
+
+### 2. HUX, fees and the burn
+
+- **HUX is a label**: `HUX_LABEL = H("huxplex:label:v1", "HUX")`, under a new hash domain. Its
+  supply is created at genesis, as every label's is. **The only way any supply changes in v1 is
+  a burn of HUX.** There is no mint, so there are no block rewards in v1; neither v1 scope §2 nor
+  its exit asks for them.
+- **The fee** is `gas_price × weight(tx)`. `weight` is the scalar of
+  [fee-model](../06-tokenomics/fee-model.md), over the five `TxWeight` dimensions the
+  transaction already declares: `bytes×1 + inputs×10 + outputs×5 + wasm_gas×2 +
+  causal_complexity×3`. `gas_price` is a governed parameter (§4).
+- **A transaction pays by imbalance.** Its HUX inputs exceed its HUX outputs by **at least** the
+  fee, and the whole difference is burned. Every other label still balances exactly. Check 9
+  becomes per-label conservation, except that HUX may fall, and must fall by at least the fee.
+  `TxBody` needs no new field.
+- **A genesis `gas_price` of 0 keeps the rule vacuous**, so every existing chain, replay pin and
+  test keeps its meaning. Each block's burned HUX is metered: it is the research instrument the
+  box names.
+
+### 3. Stake: bonded at genesis, burned by evidence
+
+- **A bond is a HUX resource under a new built-in logic**, `STAKE_LOGIC_V1 = H(builtin-logic,
+  "stake")`, with `data = Codec(ValidatorId)`. Bonds are created only at genesis. The genesis
+  check refuses a chain spec whose validators do not each hold at least `min_bond`, a governed
+  parameter.
+- **A bond cannot be spent by its owner in v1.** The validator set is static (ADR-0026, D6), so
+  there is nothing to unbond into, and no unbonding period, which would be a time lock. A
+  validator leaves with a new chain spec, as before. Stake does not weight votes: one validator,
+  one vote, as G6 built it. That is the "basic" in "basic staking".
+- **A slash is a transaction that consumes the offender's bonds and burns them.** It creates
+  nothing for the offender. Its proof is a new `LogicProof` kind, **4, `Evidence`**, carrying
+  canonical evidence:
+  - **`DoubleSign`**, G6's evidence: two signed votes for one slot.
+  - **`CausalRegression`**, new: the offender's signed `PrePrepare`, the proposed header, the
+    parent header and the parent's `Commit` QC. Under §5's rule, a stamp can be checked from the
+    two headers alone, so a causal regression becomes provable by anyone with the validator set.
+- **Anyone may submit a slash, and none needs a witness.** A bond burns once: its nullifier makes
+  a second slash for the same bond invalid. Evidence about any height is accepted, because it is
+  checked against the registrations in the chain spec, whose keys are public.
+- **A slash pays its fee from the bond it burns.** The burn is HUX falling, so check 9 (§2) is
+  met without the submitter spending HUX of its own, and a reporter needs no balance to report.
+- **Kind 4 is an additive layout change.** The codec's kinds are explicit tags (data-model §1),
+  so no existing encoding or golden vector moves; the new kind gains its own vector.
+
+### 4. Parameters, changed by a quorum of validators (the owner's choice)
+
+- **The governed parameters in v1** are `gas_price`, `min_bond` and the block limits.
+- **They live in state**, in one resource under a new built-in logic, `PARAMS_LOGIC_V1 =
+  H(builtin-logic, "parameters")`, with `data = Codec(Parameters)` and a label of its own. Its
+  quantity is 1 and it cannot be split. It is created at genesis.
+- **A change is a transaction that consumes the current parameters resource and creates the
+  next.** Its proof is a new `LogicProof` kind, **5, `Quorum`**: the indices of witnesses from at
+  least ⌊2n/3⌋ + 1 distinct registered validators, each signing the transaction body with the
+  `Transaction` key its registration binds (§6). The validators gather the signatures off-chain;
+  the transaction is the tally.
+- **A change takes effect from the next block.** No activation height is scheduled. Every block
+  is checked under the parameters in its parent's state.
+
+This is voting as v1 scope words it, on the keys and the set G6 built. HUX holders do not vote,
+and the multisig of the governance MVP is not built.
+
+### 5. The causal stamp, tightened (the owner's choice)
+
+- **Single shard, so a valid block's `vclock` holds exactly one entry:** shard 0, the parent's
+  counter plus one.
+- **The HLC keeps its rule:** never below the parent's (time is advisory, G6 plan D8).
+- A stamp claiming another shard, a skipped count, or anything a proposer cannot have observed is
+  an invalid block.
+
+That builds HRM spec §8's frontier for v1's one shard, and closes open item 6. Honest proposers
+already stamp this way, as does every chain the tests build, so no replay pin moves.
+Multi-shard frontiers remain HRM §9's.
+
+### 6. Key custody: the signer in a process of its own
+
+- **The vote keys and the guard leave the node.** A `hux-signer` process holds them and answers
+  signing requests over a local Unix-domain socket, so a compromised node binary still cannot
+  make a validator equivocate: ADR-0014 rule 3, with its "ideally" taken.
+- **The master seed and the identity key never reach a validator host** (ADR-0014 rule 4).
+  Offline tooling derives each epoch's vote keys from the seed and exports only those, and makes
+  the registration with the cold identity key.
+- **The identity key gets its HD path** (open item 3): a 48-byte SLH-DSA seed derived from the
+  master seed, at a path the cryptography spec will fix.
+- **A registration binds one `Transaction` key** (open item 1). That key signs parameter votes
+  (§4) and the validator's DHT records.
+  - This adds a registration field, so the registration's layout and golden vector change, and
+    so does every chain-spec hash built on it. The devnet's chain is new, so nothing deployed
+    moves.
+
+### 7. The devnet: processes on one machine (the owner's choice)
+
+- **A `hux-node` binary**, with subcommands for keys, registration, genesis and running a node,
+  and a configuration file.
+- **A launcher** starts 4 validators and their 4 signers as separate OS processes on localhost.
+  It injects faults (crash and restart), scrapes each node's metrics and keeps them as data.
+- **The 24-hour soak (G7-T1) runs locally**, because CI cannot hold a job for 24 hours. CI keeps
+  G6's 5-minute in-process soak and gains short process-level runs.
+- **No containers and no new infrastructure.** That matches v1 scope's "local devnet" and keeps
+  Docker out of the trusted tooling.
+
+## Consequences
+
+- ➕ The scope contract is met as written: one exit and one soak, on the code that ships.
+- ➕ No frozen layout moves except the registration (§6). Kinds 4 and 5 are additive, check 9 is
+  amended, and a `gas_price` of 0 keeps every existing pin.
+- ➕ Causal regression becomes slashable from headers alone (§3, §5): the half the G6 box could
+  not reach.
+- ➕ Custody is met in full: no vote key in the node, and no seed or identity key on a host.
+- ➕ Parameter changes need no new message type, topic or context: a quorum transaction is a
+  transaction.
+- ➖ Two new `LogicProof` kinds and three built-in logics enter the consensus path, each one more
+  rule to get right. They are mitigated by gate tests G7-E1…E4, the fuzz targets and the named
+  mutants.
+- ➖ The ledger must check evidence and quorums. That needs the validator set, which `hux-state`
+  does not know. The [plan](../18-implementation-plan/09-g7-devnet.md)'s D8 injects it, as the
+  ledger already takes finality from its caller.
+- ➖ The registration's golden vector and chain-spec hashes are re-pinned (§6).
+- ⚠️ Stake is locked for a chain's life. That is acceptable for a devnet, and staking's unbonding
+  (a time lock) is a post-v1 decision.
+- ⚠️ No block rewards. A validator earns nothing in v1, and supply only falls. The research
+  report says so; it is a property of the instrument, not a model of HUX.
+
+## Alternatives not taken
+
+- **Split v1 into chain and economy** (the scope contract's own question): the owner chose not
+  to.
+- **Stake-weighted voting, or a foundation multisig**, for governance: the owner chose
+  validators.
+- **Slashing by a field in the block:** it would change the frozen `Block` layout. A transaction
+  carries evidence without that.
+- **A fee field in `TxBody`:** a layout change for what an imbalance already expresses.
+- **Moving the frontier out of v1**: the owner chose to tighten the stamp instead.
+- **Containers or several machines** for the devnet: the owner chose processes on one machine.
+
+## Links
+
+- [G7 plan](../18-implementation-plan/09-g7-devnet.md): tasks, decisions D1–D16, gate tests
+- [v1 scope](../15-specifications/06-v1-scope.md) §2, §4;
+  [action plan §G7](../16-action-plan.md#g7--devnet---the-v1-exit-gate)
+- [ADR-0014](0014-validator-key-management.md), [ADR-0024](0024-g3-ledger-foundations.md) §4,
+  [ADR-0026](0026-g6-consensus-foundations.md)
+- [fee-model](../06-tokenomics/fee-model.md), [staking](../06-tokenomics/staking.md),
+  [governance-model](../07-governance/governance-model.md)

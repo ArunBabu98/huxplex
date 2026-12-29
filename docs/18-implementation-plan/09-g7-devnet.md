@@ -1,0 +1,184 @@
+# 09 — G7 · Devnet, the v1 exit gate (the economy, separate processes, the 24-hour soak, the report)
+
+> **Entry:** G6 (closed 2026-12-29). Its PR #34 is not merged, so this branch is stacked on it,
+> and through it on G4's #31. **Unblocks:** G8 and G9, everything in the action plan's Part II.
+> This gate **is** the [v1 scope contract](../15-specifications/06-v1-scope.md): its §2 checked,
+> each box backed by tests in CI, the §4 exit criteria met, and G7-T5 enforced in CI from then on
+> ([action plan §G7](../16-action-plan.md#g7--devnet---the-v1-exit-gate)).
+>
+> The foundations are **[ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md)**,
+> **accepted** by the owner 2026-12-29, as proposed. Its four framing choices are the owner's,
+> made the same day:
+> - one G7, with the economy built first;
+> - validators vote on parameters;
+> - the devnet is processes on one machine;
+> - the causal stamp is tightened in v1.
+>
+> The mechanisms it decides:
+> - HUX burned as fees;
+> - stake bonded at genesis and burned by evidence;
+> - parameters changed by a quorum transaction;
+> - the signer in a process of its own.
+>
+> This file is the *how*: which file, in what order, proven by which test.
+>
+> **Status: 🟡 in progress.** Plan written and ADR-0027 accepted 2026-12-29; S1 started the same
+> day.
+
+## Why this gate is load-bearing
+
+Every earlier gate built a part. This one makes them a chain that others could run, and proves it
+for a day. Its failures are of three kinds:
+- **A devnet that runs only in one test process** proves less than it seems. Process
+  boundaries, real configuration, restarts from disk and a node joining from nothing are where
+  integration bugs live (G7-T2, G7-T3).
+- **An economy bolted on after the soak** is unsoaked. Fees, slashing and parameter changes enter
+  the consensus path, and a bug there is a fork. So they come first, and the 24 hours run on them
+  (G7-T1).
+- **v1's deliverable is data.** If the metrics cannot be served, gathered and written up, v1
+  produced nothing (G7-T4).
+
+G7-T5 keeps the agent economy off the critical path for good, as a CI check rather than a
+promise.
+
+## What G7 must deliver
+
+v1 scope §2, the 8 boxes still open after G6, and §4's exit criteria:
+
+| What | Where in this plan |
+|---|---|
+| Signer guard + slashing for double-sign and causal regression (half-met at G6) | D3–D5, S2, S4; G7-E2, G7-E3 |
+| 3–5 nodes produce and finalize blocks on a local devnet (half-met: in-process at G6) | D9, D14, S8, S13; G7-T1 |
+| Basic staking with HUX; slashing wired | D3, D4, S4; G7-E2 |
+| Burn-based fee accounting | D1, D2, S3; G7-E1 |
+| Soulbound merit (SNTNC) *MAY* exist, off the critical path | **Not built**: it is permitted, not required, and building it would only add surface. G7-T5 keeps any future one off the critical path |
+| Validator key custody per ADR-0014 (half-met at G6) | D7, S1, S7 |
+| Metrics export: PQ overhead, block time, parallel speedup, state growth | D11, S9; G7-T4 |
+| Basic governance parameter voting | D6, S5; G7-E4 |
+| §4.1 a 3–5 node devnet for ≥ 24 h without a safety fault | S13; G7-T1 |
+| §4.2 every §2 box backed by tests in CI | S12 |
+| §4.3 a research report from the exported metrics | D12, S14; G7-T4 |
+| §4.4 a security self-review of the consensus and crypto path | D16, S14 |
+
+## The shape to build
+
+```
+crates/hux-types/src/consensus/validator.rs   # the registration binds a Transaction key (D7)      (S1)
+crates/hux-crypto/src/hd.rs                   # the identity key's HD path, SLH-DSA (D7)            (S1)
+crates/hux-types/src/consensus/evidence.rs    # Evidence::CausalRegression (D4)                     (S2)
+crates/hux-state/src/ledger.rs                # the tightened stamp (D5); check 9 with the burn (D2) (S2, S3)
+crates/hux-state/src/fee.rs                   # NEW — weight scalar, fee, burn (D2)                 (S3)
+crates/hux-types/src/consensus/transaction.rs # LogicProof kinds 4 Evidence, 5 Quorum (D4, D6)      (S4, S5)
+crates/hux-state/src/{authority,stake}.rs     # NEW — the injected authority (D8); bonds, slashes   (S4)
+crates/hux-state/src/params.rs                # parameters read from state (D6)                     (S5)
+crates/hux-signer/src/{server,client}.rs      # NEW — the signer as a process, a Unix socket (D7)   (S7)
+crates/hux-node/src/{main,config,http}.rs     # NEW — the binary, its config, /metrics (D9, D11)    (S8, S9)
+crates/hux-node/src/tool/                     # NEW — keys, registration, genesis (D7, D9)          (S8)
+scripts/devnet.sh                             # NEW — the launcher: 4 validators, 4 signers (D9)     (S8)
+scripts/g7-gate.sh                            # NEW — the gate suite, as g6-gate.sh (D13)           (S12)
+scripts/check-critical-path.sh                # NEW — G7-T5, the dependency audit (D13)             (S12)
+docs/11-research/v1-report.md                 # NEW — the research report (D12)                     (S14)
+docs/08-security/v1-self-review.md            # NEW — the self-review (D16)                         (S14)
+```
+
+Layering is unchanged: `hux-node → {hux-network, hux-state, hux-signer, hux-consensus} →
+hux-types → hux-crypto`. `hux-state` stays below `hux-consensus`. What it needs of the validator
+set it is handed (D8).
+
+## Decisions
+
+Part A, the economy:
+
+| ID | Question | Proposed answer | Why |
+|---|---|---|---|
+| **D1** | What is HUX? | A label, `H("huxplex:label:v1", "HUX")` under a new hash domain, created at genesis as every label is. The only supply change in v1 is a burn of HUX: no mint, so no block rewards (ADR-0027 §2) | v1 scope asks for a burn instrument, not an emission model; a mint is a monetary policy v1 does not need |
+| **D2** | How is a fee paid and burned? | `fee = gas_price × (bytes×1 + inputs×10 + outputs×5 + wasm_gas×2 + causal_complexity×3)`, over the `TxWeight` the body declares. HUX inputs exceed HUX outputs by at least the fee; the whole difference is burned. Check 9 becomes per-label conservation except HUX, which must fall by at least the fee. Burned HUX is metered per block | No layout change (the imbalance is the fee); fee-model's own scalar; a genesis `gas_price` of 0 keeps every existing chain and pin |
+| **D3** | What is a bond? | A HUX resource under `STAKE_LOGIC_V1 = H(builtin-logic, "stake")`, `data = Codec(ValidatorId)`, created only at genesis; each validator holds at least `min_bond` or the genesis check refuses the chain. **Not spendable by its owner in v1**; votes are not stake-weighted | The set is static (ADR-0026, D6), so there is nothing to unbond into and no unbonding period, which would be a time lock (owner's decision: none in v1) |
+| **D4** | How is a validator slashed? | A transaction consumes its bonds and burns them; its proof is **`LogicProof` kind 4, `Evidence`**: `DoubleSign` (G6) or the new **`CausalRegression`** (the signed `PrePrepare`, the proposed header, the parent header, the parent's `Commit` QC). Anyone may submit; no witness; a bond burns once (its nullifier) | A transaction carries evidence without changing the frozen `Block`; under D5 a stamp is judged from two headers, so causal regression becomes provable |
+| **D5** | What is a valid causal stamp? | Exactly one `vclock` entry, shard 0, the parent's plus one; the HLC never below the parent's (D8 of G6) | The owner's choice: HRM §8's frontier for one shard; honest proposers and every test chain already stamp this way |
+| **D6** | How are parameters voted? | `gas_price`, `min_bond` and the block limits live in one state resource under `PARAMS_LOGIC_V1 = H(builtin-logic, "parameters")`, quantity 1. A change consumes it and creates the next; its proof is **`LogicProof` kind 5, `Quorum`**: witnesses by ⌊2n/3⌋ + 1 distinct validators' registered `Transaction` keys over the body. In force from the next block: each block is checked under its parent state's parameters | The owner's choice: validators vote. A transaction is the tally, so no message type, topic or context is new, and no activation height is scheduled |
+| **D7** | How are keys held? | **The signer becomes a process**, answering over a Unix-domain socket; the node holds no vote key. Offline tooling derives each epoch's vote keys from the master seed and makes the registration with the cold identity key. **The identity key's HD path** is fixed (open item 3). **A registration binds a `Transaction` key** (open item 1): a new field, so the registration's golden vector and chain-spec hashes are re-pinned | ADR-0014 rules 3 and 4 in full; open items 1 and 3 were due by G7 |
+| **D8** | How does the ledger check evidence and quorums without knowing consensus? | `Ledger` takes an **`Authority`** from its caller: verify a piece of evidence, verify a quorum of witnesses, name a validator's bonds. `hux-node` builds it from the chain spec, whose hash genesis pins, so it is a pure function of the chain | Keeps `hux-state` below `hux-consensus` (layering); the ledger already takes finality from its caller (G3 D12) |
+
+Part B, the devnet:
+
+| ID | Question | Proposed answer | Why |
+|---|---|---|---|
+| **D9** | What is the devnet? | A `hux-node` binary (`keys`, `register`, `genesis`, `run`) with one configuration file; `scripts/devnet.sh` starts 4 validators and 4 signers as processes on localhost, injects crash-restarts and scrapes metrics. Arguments parsed by hand; the configuration in TOML (one new dependency, reviewed and pinned) | The owner's choice: processes on one machine. A configuration file is what an operator edits; a hand-rolled argument parser keeps `clap` out |
+| **D10** | How does a node join, and from what? | **G7-T2:** a fresh node syncs from genesis over the block protocol from archival peers (devnet nodes do not prune unless configured to). **G7-T3:** a node restored from a pruned snapshot file computes the same roots as one replaying the full history | G3 built pruning and snapshots locally; this proves them across processes and the network |
+| **D11** | How are metrics served? | `GET /metrics` on a localhost port: G6's OpenMetrics text plus state growth per height (state size on disk, live resources, nullifiers), burned HUX, slashes, parameter changes, and parallel validation time and workers per block. A minimal HTTP/1.1 responder on tokio, no HTTP crate | Serving is all G6 left; one read-only route does not justify an HTTP stack in the trusted base |
+| **D12** | What makes the report publishable? | The launcher scrapes every node every 10 s into CSV during the 24-hour soak. A script outside the trusted base plots it. `docs/11-research/v1-report.md` states the method, the machine, the numbers and their limits: PQ signature overhead (bytes and verify time, per block and per message), block time, parallel speedup (G4-T5's figures and the devnet's validation times), state growth with and without pruning, the burn. Answers v1 scope's open question on what the report contains | The exit names the metrics; the report says how each was measured |
+| **D13** | How is G7 checked in CI? | `scripts/g7-gate.sh` runs G7-E1…E4, G7-T2, G7-T3 and a short process devnet by name, rows held to `fn g7_` counts as `g6-gate.sh`. **G7-T5**, `scripts/check-critical-path.sh`, reads `cargo metadata` and fails if a package whose name contains `identity`, `visa`, `agent`, `intent` or `connector` is reachable from `hux-consensus`, `hux-state`, `hux-vm` or `hux-node`; a step of the static-gates job, from then on | §4.2 and the action plan's "enforced in CI from this point forward" |
+| **D14** | What is the 24-hour soak? | Four validators and four signers as processes, transactions flowing (payments, programs, fees), a crash-restart every few minutes in rotation, a slash and a parameter change during the run, a fifth node joining from genesis and one from a snapshot. Pass: no two tips disagree, the chain advances every interval, RSS and state size bounded, every node's roots equal at the end | G7-T1 verbatim, on the code that ships |
+| **D15** | Do the G6 follow-ups enter v1? | **Yes, two:** re-broadcast resends the current round only, and a node's `Commit` votes of the height below (D42 showed resending every round amplifies an overload); the mempool topic is judged as the consensus topic is (D40). Each a decision of its own with a test, in S11 | A 24-hour soak on processes is where an overload or a gossip storm would show |
+| **D16** | What is the security self-review? | `docs/08-security/v1-self-review.md`: the consensus and crypto path read against its specs and threats, each finding fixed or recorded. It includes the Quint and Tendermint TLA+ specifications read against the core, which G6 could not fetch (to be retried through the web-fetch agent) | §4.4; the G6 risk table's open item |
+
+## Tasks
+
+| Task | What | Done when |
+|---|---|---|
+| **S1** | **Keys** (D7): the identity key's HD path (crypto spec); the `Transaction` key in the registration; ADR-0026's amendment; golden vectors re-pinned | Registration v2 golden; identity keys derived reproducibly from a seed; a registration whose `Transaction` key does not verify is refused by name |
+| **S2** | **The stamp** (D5): the ledger refuses any stamp but shard 0's counter plus one; `Evidence::CausalRegression`, checkable from headers | Every refusal by name; every existing replay pin unchanged; causal-regression evidence verified and refused by name (wrong parent, uncertified parent, valid stamp) |
+| **S3** | **HUX, fees, burn** (D1, D2): `fee.rs`, check 9 amended, burn metered | **G7-E1** green; G3's and G4's gates and pins unchanged at `gas_price` 0 |
+| **S4** | **Authority, bonds, slashes** (D3, D4, D8): `Authority`, kind 4, the stake logic, the genesis bond check | **G7-E2**, **G7-E3** green; kind 4's golden vector; a slash without evidence, with forged or foreign evidence, or for a burned bond refused by name |
+| **S5** | **Parameters** (D6): the parameters resource, kind 5, the ledger reading its parent's parameters | **G7-E4** green; kind 5's golden vector; a short quorum, a duplicate signer and a non-validator refused by name |
+| **S6** | **The node and the economy**: the mempool and the builder price fees; the engine submits slashes for evidence it holds; the fuzz targets cover kinds 4 and 5 | The live cluster pays fees, slashes a two-faced validator and changes a parameter, in a test |
+| **S7** | **The signer as a process** (D7) | G6-T3's guard tests against the process: a node SIGKILLed mid-request, the signer SIGKILLed mid-write; never two signatures for one slot |
+| **S8** | **The binary and the launcher** (D9): `hux-node` subcommands, configuration, `scripts/devnet.sh` | A 4-validator devnet of processes started from nothing by the launcher finalizes blocks with transactions |
+| **S9** | **Metrics served** (D11) | `/metrics` read by a test and checked against the node's own report; state-growth series present |
+| **S10** | **Joining** (D10): **G7-T2**, **G7-T3** | Both green across processes |
+| **S11** | **The G6 follow-ups** (D15) | Each with its test; the loaded gate runs no worse than before |
+| **S12** | **Gate suite and CI** (D13): `g7-gate.sh`, `check-critical-path.sh`, the CI steps | Green on the three-architecture matrix; G7-T5 fails on a seeded violation |
+| **S13** | **The 24-hour soak** (D14): **G7-T1** | One 24-hour run green, its data kept |
+| **S14** | **The report, the self-review, the specs, the close** (D12, D16): **G7-T4**; every §2 box ticked with its evidence | The report published; the self-review done; v1 scope 21 of 21 |
+
+## 🎯 Gate tests
+
+The action plan's five, and four for the economy they do not reach:
+
+| ID | Property | Shape that matters |
+|---|---|---|
+| **G7-T1** | **24-hour soak**: 3–5 nodes produce and finalize blocks for ≥ 24 h with zero safety faults and no unbounded memory or state growth | Processes, not tasks (D14); faults, fees, a slash and a parameter change during the run |
+| **G7-T2** | **A new node syncs from genesis** to the head and reaches an identical `state_root` | Across processes, while the devnet keeps producing |
+| **G7-T3** | **Restart-from-snapshot equivalence**: a node restored from a pruned snapshot produces the same roots as one replaying full history | The snapshot from a running devnet node, the restored node joining it |
+| **G7-T4** | **The research report is publishable**: PQ signature overhead, block time, state growth and execution speedup exported, plotted and written up | From the 24-hour soak's data (D12) |
+| **G7-T5** | **Zero agent-economy code on the consensus-critical path**: a dependency audit, in CI | Fails on a seeded violation (D13) |
+| **G7-E1** | **Fees burn, and nothing else changes supply**: every label balances exactly except HUX, which falls by at least each transaction's fee; a block's burn equals the sum of its transactions' | Property test over random transactions and prices; refusals (underpaid, burned non-HUX) by name |
+| **G7-E2** | **A double-sign is slashed, once**: evidence of a double-sign burns the offender's bonds; a second slash, a forged piece of evidence and an honest validator's bonds are refused | In the ledger and in the live cluster, from G6's two-faced validator |
+| **G7-E3** | **A causal regression is slashed from headers alone** | Evidence built from a regressing proposal and checked by a node that never held the parent's state |
+| **G7-E4** | **A parameter changes only with a quorum, from the next block** | ⌊2n/3⌋ + 1 distinct validators' `Transaction` keys; one short, a duplicate, a non-validator each refused; the block after inclusion checked under the new value, the block of inclusion under the old |
+
+**Exit** (action plan): all of v1 scope §2 checked; the report published; G7-T5 enforced in CI
+from this point forward. Green in CI on the three-architecture matrix (standing rule #1); the
+24-hour soak locally, its data kept.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| The economy's rules are consensus rules: a bug in a fee, a slash or a parameter change forks the chain | Each in the STF with its refusals by name; G7-E1…E4; kinds 4 and 5 in the fuzz targets; named mutants; the 24-hour soak runs on them |
+| Re-pinning the registration (D7) silently moves a hash something depends on | One commit for the re-pin, every moved vector listed in it; chain-spec hashes are devnet-only |
+| A 24-hour run fails at hour 20 and costs a day per attempt | The launcher keeps data and stall reports; process-level runs of an hour first; the faults that broke G6's 1-hour soak are already fixed |
+| The process devnet races where the in-process one did not (G5's and G6's lesson) | Wait on conditions; ≥ 15 runs locally; loaded runs beside CPU burners (D42); mutation-checked |
+| The report is thin because a metric was never collected | D12's list fixed before S13; the launcher scrapes every metric from the first hour |
+| A dependency for TOML enters the trusted base | One crate, pinned, under `cargo deny`; the argument parser hand-rolled |
+| The scope grows during the gate | v1 scope §5: anything not in §2 is out by definition; SNTNC is not built |
+
+## Open for the owner
+
+1. ~~**Accept ADR-0027**~~: **accepted by the owner 2026-12-29, as proposed**:
+   - (a) HUX burned as fees, no mint, no block rewards;
+   - (b) stake bonded at genesis, never unbonded in v1, burned by evidence carried in a
+     transaction;
+   - (c) parameters changed by a quorum transaction signed with registered `Transaction` keys,
+     in force from the next block;
+   - (d) the tightened stamp;
+   - (e) the signer as its own process, with offline keys;
+   - (f) the devnet as processes, launched by a script.
+
+   S1 started the same day.
+2. ~~**D8–D16**~~: taken as written on 2026-12-29, under the owner's standing delegation of
+   review choices. Any that a task finds wrong is amended in this file, in the commit that finds
+   it, and flagged.
+3. **No time lock is needed** by this plan: bonds are never unbonded in v1 (D3), and parameter
+   changes take effect at the next block (D6). If either changes, it comes back to the owner.

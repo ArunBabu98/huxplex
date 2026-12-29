@@ -9,6 +9,8 @@
   item 2 (how `ValidatorId` is derived). Leaves [ADR-0020](README.md) (erasure-coded block
   propagation) reserved. G6 closed in CI on 2026-12-29 (run
   [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398)).
+  Amended by [ADR-0027](0027-g7-economy-and-devnet-foundations.md) (2026-12-29): a registration
+  binds a `Transaction` key, and slashing moves stake (bonds burned by evidence in a transaction).
 - Date: 2026-12-18
 - Deciders: Founding architect, distributed systems, security
 

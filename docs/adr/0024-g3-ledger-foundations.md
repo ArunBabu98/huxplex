@@ -1,6 +1,7 @@
 # ADR-0024: Ledger foundations for G3 — output disclosure, redb, an owned sparse Merkle tree, transparent v1 semantics
 
-- Status: Accepted
+- Status: Accepted; amended by [ADR-0027](0027-g7-economy-and-devnet-foundations.md) (2026-12-29):
+  §4's deferred fee burn is decided: HUX may fall by a burn, by at least each transaction's fee
 - Date: 2026-12-15
 - Deciders: Founding architect, protocol, storage
 

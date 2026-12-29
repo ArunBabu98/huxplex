@@ -10,6 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G7 — Devnet, the v1 exit gate, in progress
+Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-plan/09-g7-devnet.md).
+
+#### Added
+- **ADR-0027** (accepted 2026-12-29, as proposed; its four framing choices the owner's):
+  - One G7, the economy first: HUX, fees, stake, slashing and parameters are built before the
+    devnet, so the 24-hour soak runs on them. v1 is not split.
+  - HUX is a label created at genesis. A fee is `gas_price` times fee-model's weight scalar, paid
+    as a HUX imbalance and burned whole; no mint, no block rewards. It amends ADR-0024 §4.
+  - Bonds are HUX under a stake logic, created at genesis and never unbonded in v1. A slash is a
+    transaction carrying evidence (`LogicProof` kind 4): a double-sign, or a causal regression,
+    provable from two headers.
+  - Parameters (`gas_price`, `min_bond`, block limits) live in state and change by a transaction
+    witnessed by ⌊2n/3⌋ + 1 validators (`LogicProof` kind 5), from the next block.
+  - The causal stamp is exactly one `vclock` entry, shard 0, the parent's plus one.
+  - The signer runs as its own process; the seed and identity key stay offline; the identity key
+    gets its HD path; a registration binds a `Transaction` key. It amends ADR-0026.
+  - The devnet is processes on one machine; the 24-hour soak runs locally.
+
 ### G6 — Q-BFT consensus, closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
 All five gate tests, both replay pins and the 5-minute adversarial soak green on `x86_64`,
 `aarch64` and `arm64`; closed by the owner 2026-12-29.
