@@ -266,6 +266,10 @@ Plan: [`docs/18-implementation-plan/08-g6-qbft-consensus.md`](docs/18-implementa
       the vote's own (the genesis vote). G6-T5's observer counts it at the height it names, and
       the two disagreed. A published message is now counted at the height it names, unless
       that is past the next.
+    - **S9's lone-validator test** (`hux-node`): it waited for height 5 and then read the
+      metrics, but its payment's block fell anywhere from height 2 to 13 (locally), so the read
+      could come before the payment's witness was checked; it failed on the closing commit's
+      x86_64 re-run. It now waits from the height the payment was admitted at, as S7's test does.
   - CI: the macOS test job is pinned to `macos-15` (arm64). GitHub's `macos-latest` pool
     (`macos-26-arm64`) refused the job four times for capacity on 2026-12-27, each after a
     15-minute queue. The matrix still covers `x86_64`, `aarch64` and `arm64` Darwin; the pin is

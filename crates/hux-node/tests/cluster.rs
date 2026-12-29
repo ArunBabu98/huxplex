@@ -125,7 +125,13 @@ async fn g6_s9_a_validator_alone_counts_nothing_as_published() {
     let dir = TempDir::new("alone-s9");
     let node = start(&chain, 0, &dir, None, Vec::new()).await;
     node.submit(payment(0).encode()).await.unwrap().unwrap();
-    reach(&node, 5, Duration::from_secs(60)).await;
+    // Admitted at this tip, so in the next block (as S7 asserts). A lone validator decides a
+    // height every `timeout_commit`, so it may already be several heights on when the payment
+    // is admitted (locally its block was anywhere from height 2 to 13). The wait runs from the
+    // admission: waiting for height 5 alone could read the metrics before the payment's block,
+    // and its witness, were checked (found by the CI matrix, 2026-12-29).
+    let admitted = node.status().borrow().tip.height;
+    reach(&node, (admitted + 1).max(5), Duration::from_secs(60)).await;
     let report = node.metrics().await.unwrap();
     node.stop().await.unwrap();
 
