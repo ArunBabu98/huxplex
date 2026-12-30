@@ -281,10 +281,8 @@ async fn answer(request: Request, service: &Service) -> Answer {
             Ok(report) => Answer::new(200, report.text),
             Err(fault) => Answer::new(503, format!("the node: {fault}\n")),
         },
-        (("GET", "/metrics"), Service::Follower(client)) => match client.metrics().await {
-            Some(report) => Answer::new(200, report.text),
-            None => Answer::new(503, "the follower has stopped\n"),
-        },
+        // Published by the follower, not asked of it: served at once (G7 plan D24).
+        (("GET", "/metrics"), Service::Follower(client)) => Answer::new(200, client.metrics().text),
         (("GET", "/snapshot"), Service::Validator(client)) => match client.snapshot().await {
             Ok(Some(snapshot)) => Answer::binary(snapshot.encode()),
             Ok(None) => Answer::new(

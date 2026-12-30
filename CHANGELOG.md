@@ -269,6 +269,33 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     refused a record it could not publish and its own found through the DHT, a follower's
     open (genesis, a restored tip, never another chain's), every certified-snapshot refusal,
     the role in the configuration, and the HTTP bounds. Each live and process suite 15 of 15, and 15 of 15 beside eight CPU burners; 25 mutants, 23 caught, the two survivors accepted (a fetched record filed under another key, which needs a raw Kademlia peer to reach; the follower's dial, which Kademlia's discovery makes redundant up to 32 peers).
+- **S11 · the G6 follow-ups** (D15, D22, D23, the owner's three decisions; D24, proposed and accepted):
+  - **A re-broadcast resends the current round** (D22): `Engine::rebroadcast` filters what it
+    resends to the current round's votes and proposal, earlier precommits for a block, and the
+    tip's `Commit` votes; see *Changed*.
+  - **The mempool topic is judged** (D23): the driver holds each transaction's envelope until
+    `Engine::on_transaction` answers `Forward` (the pool admitted it) or `Withhold`; the author
+    of junk or a failed signature is penalised (`engine::transaction_offence`); see *Changed*.
+  - **A follower publishes its metrics** (D24, proposed and accepted by the owner; found by
+    this step's repeats): see *Changed*.
+  - **Tests.** D22, deterministic: a validator leads a round, proposes, precommits its block, and
+    is skipped on twice; each re-broadcast carries exactly the current round, the precommit for
+    its block, and the tip's votes. D23: every refusal the pool really makes, mapped to its
+    penalty or none (`tests/mempool.rs`); the engine's answer and penalties (`tests/engine.rs`);
+    live, a sender reaching an observer only through a validator: its admitted payment crosses,
+    its junk and forged payments never do, and the validator bans it (`tests/cluster.rs`). D24,
+    in process: a node with validator 0's identity takes the follower's block request and never
+    answers; the status and metrics are served at once while the catch-up waits (it failed on
+    S10's code every time).
+  - **Evidence**, the owner's choice: the gate's eight live tests on S10 (`bf90c5d`) and on S11,
+    alternating run by run. Beside 8 CPU burners 15 of 15 each, mean 50 s both; beside 20, 3 of
+    3 each, mean 78 s and 79 s. No worse, and no better: the gate's chains rarely fail rounds,
+    where D22 saves traffic.
+  - **Repeats:** cluster 15 of 15 and 15 of 15 beside 8 burners; the gate 15 of 15; devnet 15 of
+    15, and 14 of 15 beside 8 burners, the one failure G7-T2's scrape of the follower, which D24
+    fixes; with D24, devnet 15 of 15, and 15 of 15 beside 8 burners, and the follower suite 15 of 15 beside them. Mutation: 18 runs of 16 faults, one at a time, all caught (one
+    by the compiler); five on D22's filter, ten on D23, one on D24 (the report never published
+    after a catch-up, caught by G7-T2). Workspace: 848 passed · 0 failed · 64 ignored locally.
 
 #### Changed
 - **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
@@ -286,6 +313,14 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   change's quorum). The evidence is added beyond the owner's wording, because a forged slash is
   fee-exempt and outside the caps. `Engine::on_transaction` takes the author and returns a
   `Propagation`, not the pool's answer; `engine::transaction_offence` is public.
+- **A follower's metrics are published, not asked of its task** (G7 · S11, D24; proposed, and
+  accepted by the owner). The follower publishes the meter's report when it starts and after
+  every catch-up, as it published its status; `FollowerClient::metrics` is no longer `async` and
+  returns the last `Report`, not an `Option`, and a follower's `GET /metrics` no longer answers
+  503. Before, a scrape waited for the follower's task, which waits on the network: a catch-up
+  asking a validator killed without closing its connection waits out the 5 s request timeout,
+  and the scrape could pass the HTTP client's 10 s. A validator's report is still asked of its
+  driver, which waits only during a catch-up of its own (left open in D24).
 - **The HTTP routes serve a follower as well as a validator** (G7 · S10): `http::serve` takes
   anything that is a `Service` (a validator's `Client` or a follower's `FollowerClient`);
   `Answer`'s body is bytes with a content type; reading a request stays bounded at 10 s and an

@@ -28,6 +28,16 @@
 //! certificate to serve. Its HTTP routes serve its status and metrics, and refuse transactions
 //! ([`crate::http`]).
 //!
+//! # Reports
+//!
+//! The status and the meter's report are published after every catch-up and lookup, and a route
+//! reads the last published, never asking the follower's task (G7 · S11, plan D24). That task
+//! waits on the network: a catch-up asking a validator that went away without closing its
+//! connection waits out [`FollowTiming::request`]. A report asked of the task would wait with
+//! it, and an operator's scrape time out, though nothing is wrong with the follower. A report
+//! therefore says where the follower stood after its last catch-up: the same moment as its
+//! ledger then, as of a stopped follower its stopped ledger.
+//!
 //! # Opening
 //!
 //! An empty ledger is given the chain's genesis. A ledger holding genesis must hold this chain's.
@@ -53,7 +63,7 @@ use hux_state::{
 };
 use hux_types::consensus::{BlockResponse, ValidatorId};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 use zeroize::Zeroizing;
@@ -136,8 +146,9 @@ pub enum FollowerFault {
     Lost,
 }
 
+/// What the follower's task is asked. Its reports are not asked of it: they are published
+/// (the module documentation's *Reports*).
 enum Command {
-    Metrics(oneshot::Sender<Report>),
     Stop,
 }
 
@@ -148,14 +159,15 @@ pub struct Follower<S: StateStore> {
     node: NodeHandle,
     commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<FollowerStatus>,
+    report: watch::Receiver<Report>,
     task: JoinHandle<Result<Ledger<S>, FollowerFault>>,
 }
 
 /// A cloneable handle on a running follower's reports, for its HTTP routes.
 #[derive(Clone)]
 pub struct FollowerClient {
-    commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<FollowerStatus>,
+    report: watch::Receiver<Report>,
 }
 
 impl FollowerClient {
@@ -164,11 +176,11 @@ impl FollowerClient {
         self.status.borrow().clone()
     }
 
-    /// The meter's report: what the follower applied and the state's growth.
-    pub async fn metrics(&self) -> Option<Report> {
-        let (tx, rx) = oneshot::channel();
-        self.commands.send(Command::Metrics(tx)).ok()?;
-        rx.await.ok()
+    /// The meter's report as of the last catch-up: what the follower applied and the state's
+    /// growth. Served at once, whatever the follower's task is waiting on (D24); after the
+    /// follower stops, its last.
+    pub fn metrics(&self) -> Report {
+        self.report.borrow().clone()
     }
 }
 
@@ -234,6 +246,7 @@ impl<S: StateStore + Send + 'static> Follower<S> {
             applied: 0,
         };
         let (status_tx, status) = watch::channel(first.clone());
+        let (report_tx, report) = watch::channel(meter.report());
         let (commands, command_rx) = mpsc::unbounded_channel();
         let driver = Driver {
             ledger,
@@ -245,6 +258,7 @@ impl<S: StateStore + Send + 'static> Follower<S> {
             turn: 0,
             status: first,
             status_tx,
+            report_tx,
         };
         let task = tokio::spawn(driver.run(events, command_rx));
         Ok(Follower {
@@ -253,6 +267,7 @@ impl<S: StateStore + Send + 'static> Follower<S> {
             node: handle,
             commands,
             status,
+            report,
             task,
         })
     }
@@ -275,8 +290,8 @@ impl<S: StateStore + Send + 'static> Follower<S> {
     /// A handle for its HTTP routes.
     pub fn client(&self) -> FollowerClient {
         FollowerClient {
-            commands: self.commands.clone(),
             status: self.status.clone(),
+            report: self.report.clone(),
         }
     }
 
@@ -301,6 +316,8 @@ struct Driver<S: StateStore> {
     turn: usize,
     status: FollowerStatus,
     status_tx: watch::Sender<FollowerStatus>,
+    /// Where the meter's report is published, after each catch-up (D24).
+    report_tx: watch::Sender<Report>,
 }
 
 impl<S: StateStore> Driver<S> {
@@ -314,9 +331,6 @@ impl<S: StateStore> Driver<S> {
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(Command::Metrics(reply)) => {
-                        let _ = reply.send(self.meter.report());
-                    }
                     Some(Command::Stop) | None => break,
                 },
                 event = events.recv() => match event {
@@ -332,7 +346,11 @@ impl<S: StateStore> Driver<S> {
                     None => return Err(NodeError::Stopped.into()),
                 },
                 _ = discover.tick() => self.discover().await?,
-                _ = poll.tick() => self.follow().await?,
+                _ = poll.tick() => {
+                    self.follow().await?;
+                    // Only a catch-up moves the meter: published once it returns (D24).
+                    self.report_tx.send_replace(self.meter.report());
+                }
             }
             self.status_tx.send_replace(self.status.clone());
         }
