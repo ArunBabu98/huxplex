@@ -15,7 +15,7 @@
 
 [package]
 name = "hux-fuzz"
-description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8), the HuxVM and parallel-validation oracles (G4 · S10) and the consensus core (G6 · S10). Not published."
+description = "Huxplex — libFuzzer targets for every canonical decoder (G2b · E8), the HuxVM and parallel-validation oracles (G4 · S10), the consensus core (G6 · S10), the economy (G7 · S6) and the node's text parsers (G7 · S8). Not published."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -47,6 +47,14 @@ hux-vm = { path = "../crates/hux-vm" }
 hux-crypto = { path = "../crates/hux-crypto" }
 # The consensus target (G6 · S10): the simulator's cores, keys and verification.
 hux-consensus = { path = "../crates/hux-consensus" }
+# The node binary's text parsers (G7 · S8): the configuration subset and the HTTP request head.
+hux-node = { path = "../crates/hux-node" }
+# The configuration target's oracle: a full TOML parser, against which the subset is held
+# (whatever it accepts, `toml` must read to the same values). A dependency of this crate only:
+# nothing that ships parses TOML with it (plan D19), so `scripts/fuzz.sh check` lists it and its
+# own dependencies among the packages only this lockfile may hold. `serde` for `toml::Table` and
+# `toml::Value`, the values compared; serde itself is already in the shipped lockfile.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [lints.rust]
 # The workspace forbids `unsafe_code` (principle 8). The harness library keeps that rule with a
@@ -199,6 +207,20 @@ bench = false
 [[bin]]
 name = "consensus_sim"
 path = "fuzz_targets/consensus_sim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_config"
+path = "fuzz_targets/parse_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_http"
+path = "fuzz_targets/parse_http.rs"
 test = false
 doc = false
 bench = false

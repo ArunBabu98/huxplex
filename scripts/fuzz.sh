@@ -64,7 +64,8 @@ TARGETS=(
 # the canary's label
 #
 # The seeds are hex like the decoders' (globs are expanded). A canary seed must reach the target's
-# comparison: a program accepted, a program run to its exit, a valid block validated both ways.
+# comparison: a program accepted, a program run to its exit, a valid block validated both ways,
+# a configuration accepted, a request read whole.
 VM_VECTORS="crates/hux-vm/tests/conformance/vectors/rv64ui/*.hex crates/hux-vm/tests/conformance/vectors/rv64um/*.hex crates/hux-vm/tests/vectors/*.hxrv.hex"
 VM_CANARY="crates/hux-vm/tests/vectors/hashlock-rust-v1.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64ui/add.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64um/mulw.hxrv.hex"
 ORACLES=(
@@ -73,11 +74,15 @@ ORACLES=(
   "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
   "economy_block|economy::block|fuzz/seeds/economy_block/*.hex|fuzz/seeds/economy_block/*.hex|economy_block:valid"
   "consensus_sim|consensus::sim|fuzz/seeds/consensus_sim/*.hex|fuzz/seeds/consensus_sim/*.hex|consensus_sim:decided"
+  "parse_config|node::config|fuzz/seeds/parse_config/*.hex|fuzz/seeds/parse_config/*.hex|parse_config:accepted"
+  "parse_http|node::request|fuzz/seeds/parse_http/*.hex|fuzz/seeds/parse_http/*.hex|parse_http:complete"
 )
 
-# Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and
-# libFuzzer's binding. Anything else new is a dependency nobody reviewed — `check` refuses it.
-FUZZ_ONLY_PACKAGES=(hux-fuzz libfuzzer-sys arbitrary)
+# Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness,
+# libFuzzer's binding, and the `toml` crate with its own dependencies, the oracle the node's
+# configuration subset is held to (G7 · S8, plan D19; no shipped crate parses TOML with it).
+# Anything else new is a dependency nobody reviewed — `check` refuses it.
+FUZZ_ONLY_PACKAGES=(hux-fuzz libfuzzer-sys arbitrary toml toml_parser toml_datetime winnow serde_spanned)
 
 # Must match `CANARY_MARKER` in fuzz/src/lib.rs.
 CANARY_MARKER='HUX-FUZZ-CANARY'

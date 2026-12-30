@@ -12,6 +12,7 @@
 //! | a malformed, oversized or out-of-order frame ends that connection and spares the signer | `a_broken_conversation_ends_the_connection_not_the_signer` |
 //! | a stopped signer is `Unavailable`; restarted, it is found again, and the vote asked again is the stored one | `an_unreachable_signer_is_found_again_and_resends` |
 //! | a signer that does not answer in time is `Unavailable` within the timeout | `a_silent_signer_is_unavailable_within_the_timeout` |
+//! | a client made before its signer exists (`RemoteSigner::new`, what a node starts with): `Unavailable` until the signer is served, then it signs | `a_client_made_before_its_signer_finds_it_later` |
 //! | a signer whose answer is not what was asked (another validator, slot or block; another height's votes) is `Corrupt`, and its connection dropped | `a_signer_answering_what_was_not_asked_is_corrupt` |
 
 mod common;
@@ -493,4 +494,26 @@ fn a_signer_answering_what_was_not_asked_is_corrupt() {
     // The first connection, then a new one after each of the seven corrupt answers but the
     // last (after which the client asked nothing more).
     assert_eq!(liar.join().unwrap(), 7);
+}
+
+#[test]
+fn a_client_made_before_its_signer_finds_it_later() {
+    // A node starts with a client that has not connected: its signer may not be up yet.
+    let dir = TempDir::new("later");
+    let mut remote = RemoteSigner::new(socket_path(&dir.path().join("s")), NET, voter(), TIMEOUT);
+    let at = slot(1, 0, VotePhase::Prepare);
+    assert!(matches!(
+        remote.signed_at(1),
+        Err(SignerError::Unavailable(_))
+    ));
+    assert!(matches!(
+        remote.sign(at, BlockId([1; 32])),
+        Err(SignerError::Unavailable(_))
+    ));
+    // Served: the same client connects on its next request, and signs.
+    let serving = Serving::start(dir.path(), signer_with(dir.path(), 0..1));
+    let vote = remote.sign(at, BlockId([1; 32])).unwrap();
+    assert_eq!(remote.signed_at(1).unwrap(), vec![vote]);
+    drop(remote);
+    serving.stop();
 }

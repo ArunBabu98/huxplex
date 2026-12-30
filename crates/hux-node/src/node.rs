@@ -210,13 +210,18 @@ where
         self.status.clone()
     }
 
+    /// A handle that submits transactions and reads the status and metrics, for a task that
+    /// does not own the validator: the binary's HTTP routes (G7 · S8, D19). It cannot stop it.
+    pub fn client(&self) -> Client {
+        Client {
+            commands: self.commands.clone(),
+            status: self.status.clone(),
+        }
+    }
+
     /// Submits a transaction: admitted to the mempool, then published.
     pub async fn submit(&self, bytes: Vec<u8>) -> Result<Result<TxId, Refusal>, NodeFault> {
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Submit(bytes, tx))
-            .map_err(|_| NodeFault::Lost)?;
-        rx.await.map_err(|_| NodeFault::Lost)
+        self.client().submit(bytes).await
     }
 
     /// The evidence the validator keeps.
@@ -245,11 +250,7 @@ where
     /// What verifying has cost this validator: the OpenMetrics text and the per-height records
     /// (S9, D31).
     pub async fn metrics(&self) -> Result<Report, NodeFault> {
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Metrics(tx))
-            .map_err(|_| NodeFault::Lost)?;
-        rx.await.map_err(|_| NodeFault::Lost)
+        self.client().metrics().await
     }
 
     /// The parameters in force at the validator's tip: those its next block is checked under,
@@ -294,6 +295,42 @@ where
         let stopped = self.task.await;
         self.node.shutdown().await;
         stopped.map_err(|_| NodeFault::Lost)?
+    }
+}
+
+/// What a task beside a running validator may ask of it ([`Validator::client`]): submit a
+/// transaction, read its status and its metrics. Cloned freely; it holds no part of the
+/// validator, so the validator stops whatever clients remain, and their requests then fail with
+/// [`NodeFault::Lost`].
+#[derive(Clone)]
+pub struct Client {
+    commands: mpsc::UnboundedSender<Command>,
+    status: watch::Receiver<Status>,
+}
+
+impl Client {
+    /// The engine's status as last reported.
+    pub fn status(&self) -> Status {
+        self.status.borrow().clone()
+    }
+
+    /// Submits a transaction: admitted to the mempool, then published.
+    pub async fn submit(&self, bytes: Vec<u8>) -> Result<Result<TxId, Refusal>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Submit(bytes, tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await.map_err(|_| NodeFault::Lost)
+    }
+
+    /// What verifying has cost the validator: the OpenMetrics text and the per-height records
+    /// (G6 · S9, D31).
+    pub async fn metrics(&self) -> Result<Report, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Metrics(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await.map_err(|_| NodeFault::Lost)
     }
 }
 

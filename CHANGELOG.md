@@ -160,6 +160,52 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     and comes back; the node never faults, and the same log signs again. In the engine tests, a
     lone validator's chain stalls while its signer is away and resumes within two retries, and a
     signer for another validator stops the engine at open.
+- **S8 · the binary and the launcher** (D9, D19, the owner's three decisions):
+  - **The `hux-node` binary.**
+    - `keys new`, `peer`, `vote` and `load`, `register`, and `genesis` are offline tools
+      ([`hux_node::tool`]). They make a validator's key directory, the signer's vote seeds,
+      registrations, and a devnet's chain spec and genesis file.
+    - `run` runs a validator from one TOML file. Its signer is reached through the socket; the
+      node starts whether or not the signer is up, and stops gracefully on SIGTERM.
+    - `load` posts payments of the genesis load coins.
+  - **The configuration** (`hux_node::config`): a strict subset of TOML, read by about 170
+    lines of our own (`config::subset`) and no dependency: flat keys whose values are strings,
+    integers and single-line lists of strings. Every file it accepts is valid TOML. Unknown keys
+    are refused by name and line, and relative paths are taken from the file's directory.
+  - **The HTTP routes** (`hux_node::http`): `GET /status`, `POST /transactions` and
+    `GET /metrics`, on loopback only. A responder of our own on tokio: bounded head and body, one
+    request per connection, a 10 s limit. A small blocking client is used by `load` and the
+    tests.
+  - **The devnet genesis** (`tool::genesis`) carries the economy: every validator bonded, the
+    parameters in state pricing gas, and the load coins. The genesis file is `GenesisConfig`'s
+    canonical encoding.
+  - `hux_crypto::entropy::fresh_secret`: the one door for new secret bytes, for keys made
+    offline.
+  - `Validator::client`, a `Client` that submits and reads status and metrics.
+    `RemoteSigner::new`, a client that connects on its first request.
+  - **`scripts/devnet.sh`**: `init`, `start`, `stop`, `kill`, `restart`, `status`. Guide:
+    `docs/10-development/devnet.md`.
+  - **The acceptance test**,
+    `g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transactions`
+    (`hux-node/tests/devnet.rs`). Four validators and four signers start from nothing and
+    commit 16 payments, each once. A node is SIGKILLed and catches up; a signer is SIGKILLed,
+    and its node keeps running and is served again on restart. After a graceful stop, every
+    ledger agrees. The tools' own tests are in `hux-node/tests/tool.rs`, among them that no
+    tool overwrites a file, and that at gas price 0 no payment recreates the coin it spends.
+    The devnet test passed 15 of 15 runs, and 15 of 15 beside eight CPU burners; 19 mutants
+    were all caught.
+  - **Two parser bounds, tightened while testing.** The subset refuses a CR that ends the file,
+    as TOML does. The HTTP parser looks for the head's end only within its first 8 KiB, so a
+    head refused as too long is never read a byte later; it also refuses a repeated
+    `Content-Length`.
+  - **Two fuzz targets for the node's text parsers**, a sixth and seventh oracle.
+    `parse_config` holds the configuration subset to the `toml` crate: whatever ours accepts,
+    `toml` must read to the same values. `toml` is a dependency of the fuzz crate only, listed in
+    `scripts/fuzz.sh`'s fuzz-only packages; nothing that ships parses TOML with it.
+    `parse_http` holds the HTTP request parser to its own contract: once it answers for a prefix
+    of the input, every longer prefix gets the same answer, and a body stays within its bound.
+    Seeds: a devnet node's configuration and one using every escape; a `POST /transactions`, a
+    `GET /status` and a `GET /metrics`.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -209,6 +255,12 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   any other. Every other admission step applies, so at most one slash per validator and one
   change are pooled. `Refusal::Full` reports the capped transactions and bytes. **The fee is a
   floor, not a priority** (the owner's other decision): the pool stays first-in first-out.
+- **The node's HTTP responder serves more than metrics** (G7 · S8, D19; the owner's decision,
+  amending D11's "one read-only route"): `GET /status` and `POST /transactions` too, on loopback
+  only. Submitting grants nothing gossip does not. `hux-node` gains tokio's `net`, `io-util` and
+  `signal` features (the last brings `signal-hook-registry`), serde and hex. Nothing is added
+  for the configuration: basic-toml, first chosen, was found unmaintained by `cargo deny`
+  (RUSTSEC-2026-0374), and the owner chose a subset of our own instead.
 - **A signer for another validator stops the engine** (G7 · S7, D18). `SignerError::WrongStore`
   from `sign` was counted as an unsigned vote; it is now an engine error, as `Backend` and
   `Corrupt` are, since it is a misconfiguration and not an absence. `Slot` and `SignRefusal`

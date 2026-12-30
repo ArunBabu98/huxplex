@@ -163,6 +163,8 @@ Multi-shard frontiers remain HRM §9's.
   and a configuration file.
 - **A launcher** starts 4 validators and their 4 signers as separate OS processes on localhost.
   It injects faults (crash and restart), scrapes each node's metrics and keeps them as data.
+  (*Built at S8 as written; how transactions enter, the configuration's format and where the
+  checks live are the plan's D19, the owner's three decisions.*)
 - **The 24-hour soak (G7-T1) runs locally**, because CI cannot hold a job for 24 hours. CI keeps
   G6's 5-minute in-process soak and gains short process-level runs.
 - **No containers and no new infrastructure.** That matches v1 scope's "local devnet" and keeps

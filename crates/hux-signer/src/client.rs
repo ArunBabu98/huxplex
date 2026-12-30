@@ -58,6 +58,26 @@ pub struct RemoteSigner {
 }
 
 impl RemoteSigner {
+    /// A client of the signer at `socket`, for `voter` on `network`, that has not connected yet:
+    /// it connects and greets on its first request, as it reconnects after a lost connection.
+    /// What a node starts with, so that it starts whether or not its signer is up yet (D18: an
+    /// absent signer costs time, never the node). A signer for another validator is still found
+    /// at that first request, and stops the engine then ([`SignerError::WrongStore`]).
+    pub fn new(
+        socket: impl Into<PathBuf>,
+        network: Network,
+        voter: ValidatorId,
+        timeout: Duration,
+    ) -> RemoteSigner {
+        RemoteSigner {
+            socket: socket.into(),
+            network,
+            voter,
+            timeout,
+            stream: RefCell::new(None),
+        }
+    }
+
     /// Connects to the signer at `socket` and greets it, expecting it to sign for `voter` on
     /// `network`; each later call waits at most `timeout`. Fails now, rather than at the first
     /// vote, if the signer is unreachable ([`SignerError::Unavailable`]) or signs for another
@@ -68,13 +88,7 @@ impl RemoteSigner {
         voter: ValidatorId,
         timeout: Duration,
     ) -> Result<RemoteSigner, SignerError> {
-        let signer = RemoteSigner {
-            socket: socket.into(),
-            network,
-            voter,
-            timeout,
-            stream: RefCell::new(None),
-        };
+        let signer = RemoteSigner::new(socket, network, voter, timeout);
         let stream = signer.open()?;
         *signer.stream.borrow_mut() = Some(stream);
         Ok(signer)

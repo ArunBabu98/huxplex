@@ -53,14 +53,16 @@ decoder has no target.
 Semantic validity is out of scope: balances, quorum size and signature validity belong to G3 and
 G6. Decoding verifies no signatures, so the targets need no keys.
 
-## The oracle targets (G4 · S10, G6 · S10, G7 · S6)
+## The oracle targets (G4 · S10, G6 · S10, G7 · S6, G7 · S8)
 
 A decoder has one property, so one harness checks them all. Consensus code beyond the decoders
 is checked a different way: against an independent implementation of the same rule, which must
 agree on every input. The first three are G4's answers to three rows of its risk table; the
 fourth is G6's: its "against" is a set of invariants rather than a second implementation. The
 fifth is G7's answer to its first risk, that the economy's rules are consensus rules: G4's
-oracle, held to fees, slashes and parameter changes.
+oracle, held to fees, slashes and parameter changes. The last two are G7's for the node binary
+(S8, plan D19), whose two text parsers read bytes from outside the node: the configuration
+subset, held to a full TOML parser, and the HTTP request head, held to its own contract.
 
 | Target | Checks | Against | Seeds |
 |---|---|---|---|
@@ -69,9 +71,11 @@ oracle, held to fees, slashes and parameter changes.
 | `parallel_block` | `Ledger::check_block_on` at 1–8 workers, and `propose`, on blocks assembled from G4-T4's signed transactions in any order: chains cut or reordered, repeats, deploys and uses swapped, faults interleaved | `check_block_sequential` (the G3 path, D18's oracle): the same changes or the same first error, every check answered by the memo; a proposal equal to sequential application | [`seeds/parallel_block/`](seeds/parallel_block): three valid blocks, whole even cases of G4-T4 |
 | `economy_block` | `Ledger::check_block_on` at 1–8 workers, and `propose`, on blocks assembled from a pool of signed fee-paying payments, slashes and parameter changes (G7 · S6), on a governed chain at genesis (price 1) or one block after a committed change (price 2): fees paid under one price and judged under the other, a bond slashed twice, two changes of one resource, forged evidence, short, repeated and foreign quorums, unsafe limits, each between valid transactions | `check_block_sequential`, as for `parallel_block`; a proposal equal to sequential application under the chain's authority and the parameters in force | [`seeds/economy_block/`](seeds/economy_block): three valid blocks, each holding a slash and a change, on both states |
 | `consensus_sim` | four real `hux-consensus` cores in `hux-consensus`'s simulator (G6 · S4) for two heights, with the Byzantine strategy, its position, the time the network turns synchronous, the drop and duplicate rates, a partition until then (one node cut off, or two against two), and every delay and reordering taken from the input | the simulator's invariants, checked after every event: agreement; only valid blocks decided, each with a certificate `verify_qc` passes; no honest core asks for two votes at one slot, or votes for a block the ledger refuses; after GST, rounds synchronise and every height decides within its bound | [`seeds/consensus_sim/`](seeds/consensus_sim): one per strategy and none, most with a partition, each deciding both heights |
+| `parse_config` | `hux_node::config::subset::parse`, the node's configuration language, on any UTF-8 text: no panic; whatever it accepts | the `toml` crate (1.x, `parse` and `serde` only; a dependency of this crate alone, listed among `scripts/fuzz.sh`'s fuzz-only packages): it accepts the text too, with the same keys and the same values | [`seeds/parse_config/`](seeds/parse_config): a devnet node's configuration as `scripts/devnet.sh` writes it, and one with CRLF lines, both escapes, a comment after a value, an empty list and the largest integer |
+| `parse_http` | `hux_node::http::parse` on every prefix of the input: no panic; a request read whole has a body within `MAX_BODY` | its own contract: once it answers `Complete` or `Refused` for a prefix, every longer prefix gets the same answer (the connection loop acts on the first verdict, so a later byte that changed it would be a request misread) | [`seeds/parse_http/`](seeds/parse_http): a `POST /transactions` with a body, a `GET /status` in HTTP/1.0 and a `GET /metrics` |
 
 Their harness is in [`src/vm.rs`](src/vm.rs), [`src/parallel.rs`](src/parallel.rs),
-[`src/economy.rs`](src/economy.rs) and [`src/consensus.rs`](src/consensus.rs). The fixtures are the tests' own, included by path:
+[`src/economy.rs`](src/economy.rs), [`src/consensus.rs`](src/consensus.rs) and [`src/node.rs`](src/node.rs). The fixtures are the tests' own, included by path:
 `hux-vm`'s fixture transaction, `hux-state`'s test fixtures with G4-T4's chain and block generator
 (`tests/common/blocks.rs`), and `hux-consensus`'s simulator (`tests/sim/mod.rs`), whose random
 choices read the input's bytes while they last (its `Config::choices`). The parallel
