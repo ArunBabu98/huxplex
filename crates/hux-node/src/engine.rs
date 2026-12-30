@@ -603,6 +603,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             // Below the tip: the ledger moved on without it (a lost store); the certificate is
             // assembled again.
         }
+        // The state the node starts on, sized once: the first sample of its growth (S9, D20).
+        meter.sized(ledger.store().sizes()?);
 
         let mut engine = Engine {
             pipeline: Pipeline::new(set.clone()),
@@ -1165,6 +1167,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.meter.checked(decided.block.id(), &validation);
         let burned = applied?;
         self.meter.committed(&decided.block, by_core, burned);
+        // The state's growth, one sample per committed height (S9, D20): two counts the store
+        // keeps and a file's length, so cheap enough for every block.
+        self.meter.sized(self.ledger.store().sizes()?);
         self.mempool.committed(&self.ledger, &decided.block)?;
         self.tip = decided.block.header;
         self.tip_commit = Some(decided.commit);

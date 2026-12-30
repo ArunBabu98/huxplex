@@ -486,11 +486,13 @@ impl<S: StateStore> Ledger<S> {
         block: &Block,
         workers: usize,
     ) -> (Result<StateChanges, BlockError>, Validation) {
+        let start = std::time::Instant::now();
         let mut validation = Validation {
             workers,
             ..Validation::default()
         };
         let result = self.check_block_with(block, Some(workers), &mut validation);
+        validation.time = start.elapsed();
         (result, validation)
     }
 

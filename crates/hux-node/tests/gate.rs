@@ -4,7 +4,7 @@
 //! | Gate test | The fault | What must hold | Test |
 //! |---|---|---|---|
 //! | G6-T1 | one validator of four two-faced: block to one half, `nil` to the other; two blocks as leader | agreement; the chain moves; every honest node keeps evidence naming it, and only it, and records no invalid proposal (D34) | `g6_t1_a_two_faced_validator_cannot_split_the_chain` |
-//! | G7 · S6 | G6-T1's two-faced validator, on a chain bonded at genesis whose parameters price gas at 1 | payments pay and burn their fees; the adversary's bond burns; the three honest validators, a quorum, raise the price to 2, in force on every node from the next block; then a payment at the old price is refused everywhere and payments at the new one commit; every ledger agrees, each payment paid the price in force at its height, and the burn is the bond and the fees, exactly | `g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter` |
+//! | G7 · S6 | G6-T1's two-faced validator, on a chain bonded at genesis whose parameters price gas at 1 | payments pay and burn their fees; the adversary's bond burns; the three honest validators, a quorum, raise the price to 2, in force on every node from the next block; then a payment at the old price is refused everywhere and payments at the new one commit; every ledger agrees, each payment paid the price in force at its height, and the burn is the bond and the fees, exactly; **G7 · S9**: `/metrics`, read over HTTP from every node, serves that burn, the one slash and the one change, and the live resources and spent nullifiers its ledger and its own report hold | `g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter` |
 //! | G6-T2 | a 2 \| 2 partition | no tip moves while it lasts; after it heals the chain goes on and agrees | `g6_t2_a_partition_stalls_the_chain_and_healing_resumes_it` |
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
@@ -36,7 +36,7 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::PeerState};
-use hux_node::{HeightCost, Parts, Refusal, Site, Timeouts, Validator};
+use hux_node::{HeightCost, Parts, Refusal, Site, Timeouts, Validator, http};
 use hux_signer::{LocalSigner, RemoteSigner, VoteSigner};
 use hux_state::{
     builder,
@@ -205,6 +205,29 @@ async fn burned(node: &Node) -> u128 {
         .unwrap_or(0)
 }
 
+/// The value of the sample `name` (no labels) in OpenMetrics `text`, if there is one.
+fn sample(text: &str, name: &str) -> Option<u128> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .map(|value| value.trim().parse().unwrap())
+}
+
+/// `GET /metrics` from `node`, over HTTP on a loopback port, as the launcher and an operator
+/// read it (G7 · S9): the routes served for the one request, then stopped.
+async fn scrape(node: &Node) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = tokio::spawn(http::serve(listener, node.client()));
+    let (code, text) =
+        tokio::task::spawn_blocking(move || http::request(address, "GET", "/metrics", &[]))
+            .await
+            .unwrap()
+            .unwrap();
+    routes.abort();
+    assert_eq!(code, 200, "{text}");
+    text
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g7_e2_a_two_faced_validator_loses_its_bond() {
     // G6-T1's adversary on a chain bonded at genesis: its double votes become evidence, the
@@ -369,7 +392,17 @@ async fn g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter() {
     }
     adversary.stop().await;
 
-    // 4. On every ledger, recounted from its blocks: one slash of the adversary's bond and none
+    // 4. `/metrics` over HTTP (G7 · S9), with the node's own report taken just after: nothing is
+    //    left to commit but empty blocks, so the state both describe is the one each ledger
+    //    holds when stopped, below.
+    let mut scraped = Vec::new();
+    for node in &nodes {
+        let text = scrape(node).await;
+        let report = node.metrics().await.unwrap();
+        scraped.push((text, report));
+    }
+
+    // 5. On every ledger, recounted from its blocks: one slash of the adversary's bond and none
     //    of an honest one; the one change, the price it set in force; every payment committed
     //    once, each having paid at least the fee at the price in force at its height, 1 up to
     //    and including the change's block, 2 after it (G7-E4).
@@ -425,6 +458,42 @@ async fn g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter() {
         }
         assert_eq!(seen, payments, "every payment committed");
         assert!(!committed.iter().any(|(_, tx)| tx.id() == stale.id()));
+    }
+
+    // 6. What each node served over HTTP is what its ledger holds: the burn, the one slash and
+    //    the one change; the live resources and spent nullifiers, which its own report's
+    //    latest sample also gives; its block checks, on the ledger's workers. The ledgers are in
+    //    memory here, so no disk size is served (a redb ledger's is checked in
+    //    `tests/metrics.rs` and, across processes, in `tests/devnet.rs`).
+    for (ledger, (text, report)) in ledgers.iter().zip(&scraped) {
+        let sizes = ledger.store().sizes().unwrap();
+        assert_eq!(
+            sample(text, "hux_burned_total"),
+            Some(BOND + paid_before + paid_after)
+        );
+        assert_eq!(sample(text, "hux_slashes_total"), Some(1), "{text}");
+        assert_eq!(sample(text, "hux_parameter_changes_total"), Some(1));
+        assert_eq!(
+            sample(text, "hux_state_resources"),
+            Some(u128::from(sizes.resources))
+        );
+        assert_eq!(
+            sample(text, "hux_state_nullifiers"),
+            Some(u128::from(sizes.spent))
+        );
+        assert_eq!(sample(text, "hux_state_disk_bytes"), None);
+        let latest = report.heights.iter().rev().find_map(|r| r.state).unwrap();
+        assert_eq!(
+            (latest.resources, latest.spent),
+            (sizes.resources, sizes.spent),
+            "the report's latest sample"
+        );
+        assert!(sample(text, "hux_block_checks_total").unwrap() > 0);
+        assert_eq!(
+            sample(text, "hux_block_check_workers"),
+            Some(ledger.workers() as u128)
+        );
+        assert!(text.ends_with("# EOF\n"));
     }
 }
 

@@ -109,6 +109,21 @@ pub struct StateChanges {
     pub burned: u128,
 }
 
+/// How big a store's committed state is: what [`StateStore::sizes`] answers. A meter, read by
+/// the node's metrics after each commit (G7 · S9, plan D20); nothing on the block path reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreSizes {
+    /// Live resources: the CommitmentSet's members.
+    pub resources: u64,
+    /// Spent nullifiers: the NullifierSet's members. Never falls (storage.md: nullifiers cannot
+    /// be pruned).
+    pub spent: u64,
+    /// The store's size on disk, as the filesystem reports it, free pages included: what an
+    /// operator pays for. `None` for a store that keeps nothing on disk, or when the filesystem
+    /// does not answer.
+    pub disk_bytes: Option<u64>,
+}
+
 /// One of the two sets, where a method serves either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SetKind {
@@ -164,6 +179,11 @@ pub trait StateStore {
     /// The height at or below which every stored block has had its witnesses pruned, `None` if
     /// none has.
     fn pruned_through(&self) -> Result<Option<u64>, StoreError>;
+
+    /// How big the committed state is ([`StoreSizes`]). Cheap: both counts are kept by the
+    /// backend (a redb table's length is in its B-tree header; a map's is its length), so a node
+    /// may ask after every block. A meter, never part of validation (G7 · S9, plan D20).
+    fn sizes(&self) -> Result<StoreSizes, StoreError>;
 
     /// Drops the witnesses of every stored block at or below `through`, **atomically**, and
     /// records `through` as [`Self::pruned_through`]. Headers, transaction bodies, outputs and

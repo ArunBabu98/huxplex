@@ -48,6 +48,24 @@
 //! its record and summed into `hux_burned_total`. It is the research instrument the fee exists
 //! for; a block's burn is the sum of its transactions', each at least its fee.
 //!
+//! **The economy's other two rules** (G7 · S9; plan D11): each committed block's slashes (its
+//! transactions carrying evidence) and parameter changes (those carrying a quorum), kept in its
+//! record and summed into `hux_slashes_total` and `hux_parameter_changes_total`. A committed
+//! block is valid, so each such claim is a real slash or change (check 3 holds them to their
+//! shapes).
+//!
+//! **Parallel validation** (G7 · S9; plan D11): every ledger check of a block, its wall time and
+//! the workers it ran on, as [`Validation`] reports them: judging a proposal, applying a decided
+//! block, checking a catch-up's. Summed into `hux_block_checks_total` and
+//! `hux_block_check_seconds_total`; the latest check's workers are `hux_block_check_workers`.
+//! A decided block's own checks are kept in its record.
+//!
+//! **State growth** (G7 · S9; plan D11, D20, the owner's decisions): after every commit, and
+//! once at start, the ledger's [`StoreSizes`]: live resources, spent nullifiers, and the
+//! store's size on disk as the filesystem reports it. Kept in the tip's record, so a report has
+//! one sample per height, and served as the gauges `hux_state_resources`,
+//! `hux_state_nullifiers` and `hux_state_disk_bytes`.
+//!
 //! The clock read here is `std::time::Instant`, not the engine's [`crate::Now`]: measuring never
 //! changes what is decided.
 
@@ -62,10 +80,11 @@ use hux_network::{message::GossipMessage, topic::GossipTopic};
 use hux_state::{
     logic::{owner_key, signature_logic},
     parallel::Validation,
+    store::StoreSizes,
 };
 use hux_types::{
     codec::Codec,
-    consensus::{Block, BlockId, ConsensusMessage, Vote},
+    consensus::{Block, BlockId, ConsensusMessage, LogicProof, Vote},
 };
 
 /// How many heights' records a [`Meter`] keeps: the oldest is dropped past this.
@@ -248,6 +267,29 @@ pub struct BlockCost {
     pub certificate: Verifications,
     /// The HUX it burned (G7 · S3).
     pub burned: u128,
+    /// Its slashes: transactions carrying evidence (G7 · S9).
+    pub slashes: u32,
+    /// Its parameter changes: transactions carrying a quorum (G7 · S9).
+    pub changes: u32,
+    /// The wall time of all its checks here ([`Validation::time`]).
+    pub check_time: Duration,
+    /// The workers its last check ran on: the one that applied it.
+    pub workers: usize,
+}
+
+/// A committed block's slashes and parameter changes, by the proofs its transactions carry.
+pub fn economy_of(block: &Block) -> (u32, u32) {
+    let carrying = |is: fn(&LogicProof) -> bool| {
+        block
+            .body
+            .iter()
+            .filter(|tx| tx.body.proofs.iter().any(is))
+            .count() as u32
+    };
+    (
+        carrying(|p| matches!(p, LogicProof::Evidence(_))),
+        carrying(|p| matches!(p, LogicProof::Quorum { .. })),
+    )
 }
 
 /// What one height cost this node.
@@ -266,6 +308,9 @@ pub struct HeightCost {
     /// From the moment the node moved to this height to its decision; `None` for a height the
     /// node did not decide itself (applied from a catch-up, or on recovery).
     pub wall: Option<Duration>,
+    /// The ledger's sizes once this height's block was committed (or at start, for the tip the
+    /// node started on); `None` for a height not yet committed (G7 · S9).
+    pub state: Option<StoreSizes>,
 }
 
 impl HeightCost {
@@ -292,6 +337,8 @@ struct Checks {
     judged: u32,
     witness: Verifications,
     certificate: Verifications,
+    time: Duration,
+    workers: usize,
 }
 
 /// Running totals since the node started; they do not drop with the records.
@@ -306,6 +353,14 @@ struct Totals {
     wall: Duration,
     /// HUX burned by the committed blocks; saturates, which no real supply reaches.
     burned: u128,
+    slashes: u64,
+    changes: u64,
+    /// Every block check: how many, their wall time, and the latest one's workers.
+    checks: u64,
+    check_time: Duration,
+    workers: Option<usize>,
+    /// The latest [`Meter::sized`].
+    state: Option<StoreSizes>,
 }
 
 /// A node's cost records. See the module documentation.
@@ -408,12 +463,18 @@ impl Meter {
         self.verified(Site::Certificate, made);
     }
 
-    /// `block` checked by the ledger, as `validation` reports.
+    /// `block` checked by the ledger, as `validation` reports: its witness verifications, its
+    /// wall time and its workers.
     pub fn checked(&mut self, block: BlockId, validation: &Validation) {
         let made = Verifications::from(validation);
         let checks = self.checks.entry(block).or_default();
         checks.checks += 1;
         checks.witness += made;
+        checks.time += validation.time;
+        checks.workers = validation.workers;
+        self.totals.checks += 1;
+        self.totals.check_time += validation.time;
+        self.totals.workers = Some(validation.workers);
         self.verified(Site::Witness, made);
     }
 
@@ -425,6 +486,7 @@ impl Meter {
         let id = block.id();
         let checks = self.checks.remove(&id).unwrap_or_default();
         let bytes = block_bytes(block);
+        let (slashes, changes) = economy_of(block);
         let wall = decided.then(|| self.since.elapsed());
         let record = self.record(height);
         record.block = Some(BlockCost {
@@ -435,10 +497,16 @@ impl Meter {
             witness: checks.witness,
             certificate: checks.certificate,
             burned,
+            slashes,
+            changes,
+            check_time: checks.time,
+            workers: checks.workers,
         });
         record.wall = wall;
         self.totals.block += bytes;
         self.totals.burned = self.totals.burned.saturating_add(burned);
+        self.totals.slashes += u64::from(slashes);
+        self.totals.changes += u64::from(changes);
         match wall {
             Some(wall) => {
                 self.totals.decided += 1;
@@ -449,6 +517,15 @@ impl Meter {
         self.current = height + 1;
         self.since = Instant::now();
         self.checks.clear();
+        self.prune();
+    }
+
+    /// The ledger's sizes now, after the tip was committed or as the node starts: kept in the
+    /// tip's record (the height before the current one) and served as the state gauges.
+    pub fn sized(&mut self, sizes: StoreSizes) {
+        let tip = self.current.saturating_sub(1);
+        self.record_at(tip).state = Some(sizes);
+        self.totals.state = Some(sizes);
         self.prune();
     }
 
@@ -502,6 +579,76 @@ impl Meter {
                 "HUX burned by the committed blocks: each transaction's burn, at least its fee (G7).",
             )
             .sample(&[], Value::Quantity(t.burned));
+        registry
+            .family(
+                "hux_slashes",
+                Kind::Counter,
+                None,
+                "Slashes committed: transactions carrying evidence, each burning a bond (G7).",
+            )
+            .sample(&[], Value::Int(t.slashes));
+        registry
+            .family(
+                "hux_parameter_changes",
+                Kind::Counter,
+                None,
+                "Parameter changes committed: transactions carrying a quorum of validators (G7).",
+            )
+            .sample(&[], Value::Int(t.changes));
+        registry
+            .family(
+                "hux_block_checks",
+                Kind::Counter,
+                None,
+                "Ledger checks of blocks: judging a proposal, applying a decided block, checking a catch-up's.",
+            )
+            .sample(&[], Value::Int(t.checks));
+        registry
+            .family(
+                "hux_block_check_seconds",
+                Kind::Counter,
+                Some("seconds"),
+                "Wall time of the ledger's block checks, validated in parallel; commits left out.",
+            )
+            .sample(&[], Value::Seconds(t.check_time));
+        if let Some(workers) = t.workers {
+            registry
+                .family(
+                    "hux_block_check_workers",
+                    Kind::Gauge,
+                    None,
+                    "The workers the latest block check ran on.",
+                )
+                .sample(&[], Value::Int(workers as u64));
+        }
+        if let Some(state) = t.state {
+            registry
+                .family(
+                    "hux_state_resources",
+                    Kind::Gauge,
+                    None,
+                    "Live resources in the committed state: the CommitmentSet's members.",
+                )
+                .sample(&[], Value::Int(state.resources));
+            registry
+                .family(
+                    "hux_state_nullifiers",
+                    Kind::Gauge,
+                    None,
+                    "Spent nullifiers in the committed state: the NullifierSet's members; never falls.",
+                )
+                .sample(&[], Value::Int(state.spent));
+            if let Some(disk) = state.disk_bytes {
+                registry
+                    .family(
+                        "hux_state_disk_bytes",
+                        Kind::Gauge,
+                        Some("bytes"),
+                        "The ledger store's size on disk, as the filesystem reports it, free pages included.",
+                    )
+                    .sample(&[], Value::Int(disk));
+            }
+        }
         let series: [(&str, Bytes); 3] = [
             ("block", t.block),
             ("received", t.received),

@@ -69,7 +69,7 @@ rule 4, ADR-0027 §6). From a master seed the tools derive:
 |---|---|
 | `GET /status` | `key value` lines: `height`, `block`, `state_root`, `round`, `mempool`, `evidence`, `slashes`, `refused`, `unsigned`, `signer_unreachable`, `catching_up`, `catch_ups` |
 | `POST /transactions` | the body is a transaction's canonical bytes: `200` and its id, or `422` and the refusal |
-| `GET /metrics` | OpenMetrics text |
+| `GET /metrics` | OpenMetrics text: signature costs, block bytes and checks, the burn, slashes and parameter changes, and the state's growth (`hux_state_resources`, `hux_state_nullifiers`, `hux_state_disk_bytes`) |
 
 ## The configuration file
 

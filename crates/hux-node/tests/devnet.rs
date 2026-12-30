@@ -4,7 +4,7 @@
 //!
 //! | What must hold | Test |
 //! |---|---|
-//! | from nothing (keys, registrations, genesis, signer logs, configurations), 4 validators and 4 signers as processes finalize blocks; payments posted to their HTTP routes by `hux-node load` commit, each once; a node SIGKILLed and restarted from its files catches up; a signer SIGKILLed costs its node votes, never the node, and serves again when restarted; stopped gracefully, every ledger agrees block by block | `g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transactions` |
+//! | from nothing (keys, registrations, genesis, signer logs, configurations), 4 validators and 4 signers as processes finalize blocks; payments posted to their HTTP routes by `hux-node load` commit, each once; a node SIGKILLed and restarted from its files catches up; a signer SIGKILLed costs its node votes, never the node, and serves again when restarted; stopped gracefully, every ledger agrees block by block; **G7 · S9**: each node's `/metrics` serves the state's growth (live resources and spent nullifiers equal to its ledger's, its file's size on disk), the payments' burn, and its block checks | `g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transactions` |
 //!
 //! The test drives the launcher as an operator would, and checks through what the nodes serve
 //! (`GET /status`) and, once they are stopped, their ledgers on disk. It needs both binaries:
@@ -27,7 +27,11 @@ use common::{
 };
 use hux_crypto::context::Network;
 use hux_node::http;
-use hux_state::{ledger::Ledger, params::LedgerParams, store::redb::RedbStore};
+use hux_state::{
+    ledger::Ledger,
+    params::LedgerParams,
+    store::{StateStore, redb::RedbStore},
+};
 
 /// Validators in the devnet.
 const N: usize = 4;
@@ -117,6 +121,18 @@ impl Devnet {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         )
+    }
+
+    /// Node `i`'s `GET /metrics`: each sample without labels, by name (G7 · S9).
+    fn metrics(&self, i: usize) -> BTreeMap<String, u128> {
+        let (code, body) = http::request(self.http(i), "GET", "/metrics", b"").unwrap();
+        assert_eq!(code, 200, "node {i}: {body}");
+        assert!(body.ends_with("# EOF\n"), "node {i}: {body}");
+        body.lines()
+            .filter(|line| !line.starts_with('#') && !line.contains('{'))
+            .filter_map(|line| line.split_once(' '))
+            .filter_map(|(name, value)| Some((name.to_string(), value.parse().ok()?)))
+            .collect()
     }
 
     /// A number from node `i`'s status, if it answers.
@@ -261,7 +277,12 @@ fn g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transa
         "node 1's signer is still not answering: {unanswered} then {later}"
     );
 
-    // 5. Stopped gracefully: every node says so, and every ledger agrees block by block. Every
+    // 5. What each node serves at `/metrics` (G7 · S9): the state's growth, its disk size among
+    //    it (these ledgers are redb files), and the burn of the payments. Every payment has
+    //    committed, so only empty blocks follow and the counts are the stopped ledgers', below.
+    let scraped: Vec<_> = all.iter().map(|&i| devnet.metrics(i)).collect();
+
+    // 6. Stopped gracefully: every node says so, and every ledger agrees block by block. Every
     //    payment is in the chain exactly once.
     devnet.run("stop", &[]);
     for i in all.iter() {
@@ -299,5 +320,41 @@ fn g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transa
     assert_eq!(
         unique, submitted,
         "the chain holds the payments, and only them"
+    );
+
+    // 7. The served metrics, against the ledgers: live resources and spent nullifiers exactly;
+    //    the disk size a positive number no larger than the file now (a store file only grows,
+    //    and empty blocks were committed after the scrape); a burn on the node that saw every
+    //    payment committed (node 0; node 2's meter restarted with its process), and no slash.
+    for ((i, ledger), served) in all.iter().zip(&ledgers).zip(&scraped) {
+        let sizes = ledger.store().sizes().unwrap();
+        let file = std::fs::metadata(dir.join(format!("v{i}/data/ledger.redb")))
+            .unwrap()
+            .len();
+        assert_eq!(
+            served.get("hux_state_resources"),
+            Some(&u128::from(sizes.resources)),
+            "node {i}"
+        );
+        assert_eq!(
+            served.get("hux_state_nullifiers"),
+            Some(&u128::from(sizes.spent)),
+            "node {i}"
+        );
+        assert!(
+            sizes.spent >= PAYMENTS as u64,
+            "node {i}: every payment spent"
+        );
+        let disk = served["hux_state_disk_bytes"];
+        assert!(
+            disk > 0 && disk <= u128::from(file),
+            "node {i}: {disk} of {file}"
+        );
+        assert_eq!(served.get("hux_slashes_total"), Some(&0), "node {i}");
+        assert!(served["hux_block_checks_total"] > 0, "node {i}");
+    }
+    assert!(
+        scraped[0]["hux_burned_total"] > 0,
+        "the payments burned their fees"
     );
 }

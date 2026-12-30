@@ -11,6 +11,9 @@
 //! | a block applied on recovery or from a catch-up is reported, with its checks and no wall time | `blocks_applied_without_deciding_them_are_reported_too` |
 //! | a gossip envelope's signatures are counted in each kind of message: a vote, a re-proposal with its proof-of-lock, evidence | `every_signature_in_each_kind_of_envelope_is_counted` |
 //! | each committed block's burn is kept in its record and summed into `hux_burned_total` (G7 · S3); a chain at price 0 whose payments hold no HUX burns nothing | `each_blocks_burn_is_recorded_and_summed`, and `every_decided_block_and_every_check_of_it_is_reported` |
+//! | **state growth** (G7 · S9, D20): every height from genesis to the tip carries the ledger's sizes once it was committed, each equal to a recount from the blocks (live resources up by each output and down by each input consumed, spent nullifiers up by each spent), the tip's equal to the store's own; a memory store reports no disk size, a redb store its file's, and the gauges say the same | `state_growth_is_reported_at_every_height`, and `blocks_applied_without_deciding_them_are_reported_too` |
+//! | **parallel validation** (G7 · S9, D11): each decided block's checks have a wall time and ran on the ledger's workers; `hux_block_checks_total` counts at least the decided blocks' checks, and `hux_block_check_workers` is the ledger's worker count | `state_growth_is_reported_at_every_height` |
+//! | the slashes and parameter changes of committed blocks | `tests/engine.rs`: `g7_e2_…` and `g7_e4_…` |
 
 mod common;
 
@@ -196,6 +199,75 @@ fn each_blocks_burn_is_recorded_and_summed() {
     assert!(text.contains("# TYPE hux_burned counter\n"));
 }
 
+/// The gauge `name`'s value in `text`, if the family is there.
+fn gauge(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .map(|value| value.parse().unwrap())
+}
+
+#[test]
+fn state_growth_is_reported_at_every_height() {
+    let chain = Arc::new(Chain::new(4, "devnet-s9-growth"));
+    let mut harness = Harness::memory(chain);
+    for height in 1..=6u64 {
+        harness.submit(height as usize % 4, &payment(height));
+        harness.run_to(height);
+    }
+    harness.run_to(8);
+    for engine in harness.engines.iter().flatten() {
+        let tip = engine.tip().height;
+        let records = engine.meter().records();
+        let state_at = |height: u64| {
+            records
+                .iter()
+                .find(|r| r.height == height)
+                .and_then(|r| r.state)
+                .unwrap_or_else(|| panic!("height {height} has no state reported"))
+        };
+        // From genesis, sized as the node started, each height follows from the one before by
+        // what its block created, consumed and spent.
+        let mut expected = state_at(0);
+        assert!(expected.resources > 0, "genesis holds the coins");
+        for height in 1..=tip {
+            let block = engine.ledger().store().block(height).unwrap().unwrap();
+            for tx in &block.body {
+                expected.resources += tx.outputs.len() as u64;
+                expected.resources -= tx.body.consumed.len() as u64;
+                expected.spent += tx.body.nullifiers.len() as u64;
+            }
+            assert_eq!(state_at(height), expected, "height {height}");
+        }
+        assert!(expected.spent >= 6, "every payment spent its coin");
+        assert_eq!(expected, engine.ledger().store().sizes().unwrap());
+        assert_eq!(expected.disk_bytes, None, "a memory store is on no disk");
+
+        let text = engine.meter().render();
+        assert_eq!(
+            gauge(&text, "hux_state_resources"),
+            Some(expected.resources)
+        );
+        assert_eq!(gauge(&text, "hux_state_nullifiers"), Some(expected.spent));
+        assert_eq!(gauge(&text, "hux_state_disk_bytes"), None);
+
+        // Every decided block's checks took time, on the ledger's workers; the total counts
+        // them and any other block judged.
+        let workers = engine.ledger().workers();
+        let mut checks = 0;
+        for cost in records.iter().filter_map(|r| r.block.as_ref()) {
+            assert!(cost.check_time > std::time::Duration::ZERO);
+            assert_eq!(cost.workers, workers);
+            checks += u64::from(cost.checks);
+        }
+        assert!(gauge(&text, "hux_block_checks_total").unwrap() >= checks);
+        assert_eq!(
+            gauge(&text, "hux_block_check_workers"),
+            Some(workers as u64)
+        );
+        assert!(text.contains("# TYPE hux_block_check_seconds counter\n"));
+    }
+}
+
 /// Validators on disk, as in `tests/engine.rs`.
 fn disk(chain: Arc<Chain>) -> Harness<RedbStore> {
     let n = chain.n();
@@ -286,6 +358,18 @@ fn blocks_applied_without_deciding_them_are_reported_too() {
     for record in records.iter().filter(|r| r.height > 10 && r.height <= 14) {
         assert_block_reported(engine, record);
     }
+    // On disk, the state's size is the ledger file's (G7 · S9, D20): sampled after the last
+    // commit, the last write to that file.
+    let file = std::fs::metadata(harness.dir(0).join("ledger.redb"))
+        .unwrap()
+        .len();
+    let latest = records.iter().rev().find_map(|r| r.state).unwrap();
+    assert_eq!(latest, engine.ledger().store().sizes().unwrap());
+    assert_eq!(latest.disk_bytes, Some(file));
+    assert_eq!(
+        gauge(&engine.meter().render(), "hux_state_disk_bytes"),
+        Some(file)
+    );
 }
 
 #[test]

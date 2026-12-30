@@ -49,17 +49,17 @@
 //! is a migration, not a fork. The consensus encodings it embeds are the [`Codec`]'s, so a
 //! stored block re-encodes to the bytes that were hashed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hux_types::{
     codec::Codec,
     consensus::{Block, BlockHeader, Nullifier, Resource, ResourceCommitment},
 };
-use redb::{Database, Durability, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use super::{
-    Pruned, SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends, check_prune,
-    check_restore, strip_witnesses,
+    Pruned, SetKind, SetRoots, StateChanges, StateStore, StoreSizes, Visit, check_extends,
+    check_prune, check_restore, strip_witnesses,
 };
 use crate::{
     error::StoreError,
@@ -100,6 +100,8 @@ const META_PRUNED_THROUGH: &str = "pruned_through";
 /// Committed ledger state in a redb file.
 pub struct RedbStore {
     db: Database,
+    /// Where the file is: for [`StateStore::sizes`]'s disk size.
+    path: PathBuf,
     /// The committed roots, as stored under `meta["roots"]`.
     roots: SetRoots,
     /// The committed tip, as stored under `meta["tip"]`.
@@ -171,6 +173,7 @@ impl RedbStore {
         };
         Ok(RedbStore {
             db,
+            path: path.to_path_buf(),
             roots,
             tip,
             pruned_through,
@@ -328,6 +331,20 @@ impl StateStore for RedbStore {
 
     fn pruned_through(&self) -> Result<Option<u64>, StoreError> {
         Ok(self.pruned_through)
+    }
+
+    /// The two set tables' lengths, read in one transaction (redb keeps each in the table's
+    /// B-tree header, so neither is a scan), and the file's length. A file the filesystem cannot
+    /// stat gives `disk_bytes: None` rather than an error: a meter must not stop the node.
+    fn sizes(&self) -> Result<StoreSizes, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let resources = txn.open_table(RESOURCES).map_err(backend)?;
+        let spent = txn.open_table(SPENT).map_err(backend)?;
+        Ok(StoreSizes {
+            resources: resources.len().map_err(backend)?,
+            spent: spent.len().map_err(backend)?,
+            disk_bytes: std::fs::metadata(&self.path).ok().map(|m| m.len()),
+        })
     }
 
     fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError> {

@@ -206,8 +206,34 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     of the input, every longer prefix gets the same answer, and a body stays within its bound.
     Seeds: a devnet node's configuration and one using every escape; a `POST /transactions`, a
     `GET /status` and a `GET /metrics`.
+- **S9 · metrics served** (D11, D20, the owner's three decisions):
+  - **State growth.** After every commit, and once at start, the engine samples the ledger's
+    sizes: live resources, spent nullifiers, and the store's size on disk. Each sample is kept
+    in that height's record (`HeightCost::state`), and the latest is served as the gauges
+    `hux_state_resources`, `hux_state_nullifiers` and `hux_state_disk_bytes`. The disk size is
+    the ledger file's length as the filesystem reports it, free pages included.
+  - **The economy's other two rules.** Each committed block's slashes and parameter changes are
+    kept in its record (`BlockCost::slashes`, `changes`) and summed into `hux_slashes_total` and
+    `hux_parameter_changes_total`, beside S3's `hux_burned_total`.
+  - **Parallel validation.** Every ledger check of a block: its wall time, kept per block
+    (`BlockCost::check_time`, `workers`) and summed into `hux_block_check_seconds_total`, with
+    `hux_block_checks_total` and the latest check's `hux_block_check_workers`.
+  - `StateStore::sizes()` and `StoreSizes` in `hux-state`, for redb and the memory store. Both
+    counts are kept by the backend, so neither is a scan. `Validation::time`, the wall time of
+    `Ledger::check_block_on`, the commit that may follow left out.
+  - **Tests.** A store's sizes count exactly what a scan finds, after every block, on both
+    stores, and redb's disk size is its file's (`hux-state/tests/redb.rs`). Every height's
+    sample is recounted from the blocks, and the tip's is the store's own
+    (`state_growth_is_reported_at_every_height`). The in-process slash and change tests check
+    that the counters report them. Live, `/metrics` is read over HTTP from every node of the
+    S6 cluster and matches its ledger and its own report. Across processes, each devnet node's
+    `/metrics` serves its ledger's counts and its file's size. Each run 15 of 15, and 15 of 15
+    beside eight CPU burners; 12 mutants, all caught.
 
 #### Changed
+- **`StateStore` gains a required method, `sizes`** (G7 · S9, D20): a store outside this
+  repository must now say how many live resources and spent nullifiers it holds. `Validation`
+  gains `time`.
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
   New fields `tx_suite` and `tx_key` follow `transport`. A malformed key, or one that is also a
   vote key, is refused by name. A chain spec refuses any key two validators register, whatever the

@@ -30,7 +30,7 @@
 //! | What | Test |
 //! |---|---|
 //! | the engine's authority is its validator set: the chain it names, its members, evidence verified under their keys | `the_set_authority_names_the_chain_and_verifies_evidence_under_the_set` |
-//! | **G7-E2**, deterministically: a double vote becomes a slash at once; it is gossiped, committed once, burns the offender's bond on every ledger and no honest one; later evidence against it is kept but slashes nothing | `g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once` |
+//! | **G7-E2**, deterministically: a double vote becomes a slash at once; it is gossiped, committed once, burns the offender's bond on every ledger and no honest one; later evidence against it is kept but slashes nothing; every meter reports the one slash, at its height and in `hux_slashes_total` (G7 · S9) | `g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once` |
 //! | on an unbonded chain evidence is kept and published as before, and nothing slashed | `evidence_on_an_unbonded_chain_slashes_nothing` |
 //! | **G7-E3**: a block the ledger refuses for its causal stamp becomes evidence against its proposer, from the `PrePrepare`, its header and the tip's header, and a slash of its bond | `g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed` |
 //! | evidence received by gossip is slashed by a node that saw neither vote, once | `received_evidence_is_slashed_by_a_node_that_never_saw_the_offence` |
@@ -44,7 +44,7 @@
 //! | What | Test |
 //! |---|---|
 //! | a quorum signer's key is the `Transaction` key its registration binds; the state's quorum is consensus's | `the_set_authority_gives_each_validator_its_registered_transaction_key` |
-//! | **G7-E4** through consensus: a change submitted to one node is committed by all, with a payment the new price would refuse beside it; from the next block every node judges under the new price, and refuses that payment | `g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block` |
+//! | **G7-E4** through consensus: a change submitted to one node is committed by all, with a payment the new price would refuse beside it; from the next block every node judges under the new price, and refuses that payment; every meter reports the one change, at its height and in `hux_parameter_changes_total` (G7 · S9) | `g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block` |
 //!
 //! **G7 · S7**: the signer in a process of its own, which may not answer
 //! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D18):
@@ -1224,6 +1224,45 @@ fn slashes_committed<S: StateStore>(
         .collect()
 }
 
+/// Asserts that `engine`'s meter reports the slashes and parameter changes its ledger holds
+/// (G7 · S9): each at the height of its block, and in `hux_slashes_total` and
+/// `hux_parameter_changes_total`. Recounted here from the blocks, by each transaction's one
+/// proof, and expected to be `(slashes, changes)`.
+fn assert_economy_metered<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+    expected: (u32, u32),
+) {
+    let records = engine.meter().records();
+    let mut totals = (0, 0);
+    for height in 1..=engine.tip().height {
+        let block = engine.ledger().store().block(height).unwrap().unwrap();
+        let recount = |is: fn(&[LogicProof]) -> bool| {
+            block.body.iter().filter(|tx| is(&tx.body.proofs)).count() as u32
+        };
+        let here = (
+            recount(|p| matches!(p, [LogicProof::Evidence(_)])),
+            recount(|p| matches!(p, [LogicProof::Quorum { .. }])),
+        );
+        let cost = records
+            .iter()
+            .find(|r| r.height == height)
+            .and_then(|r| r.block.as_ref())
+            .unwrap_or_else(|| panic!("height {height} is not reported"));
+        assert_eq!((cost.slashes, cost.changes), here, "height {height}");
+        totals = (totals.0 + here.0, totals.1 + here.1);
+    }
+    assert_eq!(totals, expected);
+    let text = engine.meter().render();
+    assert!(
+        text.contains(&format!("hux_slashes_total {}\n", expected.0)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("hux_parameter_changes_total {}\n", expected.1)),
+        "{text}"
+    );
+}
+
 #[test]
 fn g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once() {
     let chain = Arc::new(Chain::bonded(4, "devnet-g7-e2"));
@@ -1294,6 +1333,9 @@ fn g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once() {
     assert_eq!(harness.engine(0).status().slashes, 1);
     harness.run_to(tip + 2);
     assert!(agree(&harness, tip + 2));
+    for engine in harness.engines.iter().flatten() {
+        assert_economy_metered(engine, (1, 0));
+    }
 }
 
 #[test]
@@ -1587,6 +1629,7 @@ fn g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block() {
             engine.ledger().parameters().unwrap(),
             params().governed_by(&raised)
         );
+        assert_economy_metered(engine, (0, 1));
     }
 }
 
