@@ -116,12 +116,14 @@
 //!
 //! # Gossip and a node behind (D26, D11)
 //!
-//! Every `rebroadcast` interval the engine re-publishes its own messages at the current height
-//! and its `Commit` votes at the height below, the genesis vote included, so a peer that missed
-//! them still gets them. On verified messages from `f + 1` validators at the next height, or a
-//! message refused above the pipeline's window, it asks its driver to catch up with the peer that
-//! delivered it ([`Effect::CatchUp`]); the driver applies the committed blocks through
-//! [`Engine::apply_committed`] and resumes the engine with [`Engine::caught_up`].
+//! Every `rebroadcast` interval the engine re-publishes its own messages of the current round,
+//! its `Commit` votes for a block of earlier rounds (G7 D22), and its `Commit` votes at the
+//! height below, the genesis vote included, so a peer that missed them still gets them; a peer
+//! rounds behind catches up by the round skip. On verified messages from `f + 1` validators at
+//! the next height, or a message refused above the pipeline's window, it asks its driver to
+//! catch up with the peer that delivered it ([`Effect::CatchUp`]); the driver applies the
+//! committed blocks through [`Engine::apply_committed`] and resumes the engine with
+//! [`Engine::caught_up`].
 //!
 //! A catch-up can end with nothing: the peer may be Byzantine and answer with no blocks, or be
 //! out of reach. While `f + 1` validators are still known to be ahead, the engine asks again
@@ -1783,8 +1785,22 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
     }
 
-    /// Re-publishes own messages at the current height and own `Commit` votes at the tip's,
-    /// and asks again for bodies still missing (D26) whose last fetch has ended (D39).
+    /// Re-publishes own `Commit` votes at the tip's height, own messages of the core's current
+    /// round (its votes and its proposal), and own `Commit` votes for a block, not `nil`, of
+    /// any earlier round at the height (G7 D22); and asks again for bodies still missing (D26)
+    /// whose last fetch has ended (D39).
+    ///
+    /// The rest of earlier rounds is not re-sent: re-sending every round grew each interval's
+    /// burst with every failed round, while the chain was already struggling (G6 D42). A peer
+    /// behind by rounds reaches this one by the round skip (`f + 1` messages from a later
+    /// round), and a lock from an earlier round travels inside the proposal that names it, as
+    /// its proof (G6 D1). A precommit for a block is kept because a decision is a quorum of
+    /// precommits at *any* round (Algorithm 1, line 49): validators that precommitted a block in
+    /// one round, each missing the others' precommits before moving on, would otherwise never
+    /// learn that round decided, and with one of them gone ahead and `f` silent, no later round
+    /// could reach a quorum either. A validator precommits a block only on a quorum of prevotes
+    /// for it, so these are few. With no core (between a commit and the next height's start, or
+    /// while the signer does not answer) nothing at the height is re-sent.
     fn rebroadcast(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
         let below = self.signed_or_skip(self.tip.height)?;
@@ -1793,19 +1809,27 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 ConsensusMessage::Vote(vote).encode(),
             ));
         }
+        // Asked even with no core, so a signer that stopped answering is counted (D18).
         let current = self.signed_or_skip(height)?;
-        for vote in current
-            .into_iter()
-            .filter(|v| v.phase != VotePhase::PrePrepare)
-        {
-            self.effects.push(Effect::PublishConsensus(
-                ConsensusMessage::Vote(vote).encode(),
-            ));
-        }
-        for envelope in self.store.proposals(height)? {
-            self.effects.push(Effect::PublishConsensus(
-                ConsensusMessage::Proposal(envelope).encode(),
-            ));
+        if let Some(round) = self.core.as_ref().map(Core::round) {
+            for vote in current
+                .into_iter()
+                .filter(|v| v.phase != VotePhase::PrePrepare)
+                .filter(|v| {
+                    v.round == round || (v.phase == VotePhase::Commit && v.block_id != BlockId::NIL)
+                })
+            {
+                self.effects.push(Effect::PublishConsensus(
+                    ConsensusMessage::Vote(vote).encode(),
+                ));
+            }
+            for envelope in self.store.proposals(height)? {
+                if envelope.pre_prepare().round == round {
+                    self.effects.push(Effect::PublishConsensus(
+                        ConsensusMessage::Proposal(envelope).encode(),
+                    ));
+                }
+            }
         }
         for id in self.awaiting.clone() {
             self.fetch(now, id);

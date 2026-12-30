@@ -215,10 +215,10 @@ G6-T4 tests them one by one:
   ahead. Forgetting costs a replayed message one verification, as any new message costs.
 - So is a message **kept and then let go** (D41): a voter's messages at a future round, replaced
   when its higher future round arrives (§5.4). The core reports them (`Output::Dropped`) and the
-  node forgets them. A re-broadcast resends a voter's messages of every round of the height in
-  round order, so a node a round or two behind receives its round `r + 1` and then its round
-  `r + 2`; remembered, the first would be refused for good once the node reaches `r + 1`, where it
-  may be the vote the round needs.
+  node forgets them. Such a message can come again: its voter's re-broadcast while the voter is
+  still in that round, and a precommit for a block at every re-broadcast for the rest of the
+  height (§9.3). Remembered, it would be refused for good once the node reaches that round,
+  where it may be the vote the round needs.
 - A **conflicting** vote (same voter and slot, another block) is not a duplicate: it is verified
   and passed on, so the core reports the pair as evidence and counts the first conflict (§5.4).
 
@@ -473,10 +473,23 @@ where an adversary that never votes makes every honest vote necessary.
 
 ### 9.3 Re-broadcast
 
-Every re-broadcast interval a validator re-publishes its own messages at the current height and
-its `Commit` votes at the height below, the genesis vote included, and asks again for bodies
-still missing (D26). This makes the paper's gossip assumption true on a network whose GossipSub
-does not redeliver. Messages for the next height are buffered (at most 4,096,
+Every re-broadcast interval a validator re-publishes its own messages of its current round (its
+votes and its proposal), its own `Commit` votes for a block, not `nil`, of earlier rounds at the
+height, and its `Commit` votes at the height below, the genesis vote included, and asks again
+for bodies still missing (D26). This makes the paper's gossip assumption true, for every message
+liveness needs, on a network whose GossipSub does not redeliver.
+
+*Amended at G7 · S11 ([G7 plan](../18-implementation-plan/09-g7-devnet.md) D22), by the owner's
+decision of 2026-12-30, refined as built:* until then every round of the height was resent, and
+each failed round added its `nil` votes and a proposal to every later burst, so an overload fed
+itself (D42). A peer behind by rounds needs only the current one: it skips there on `f + 1`
+messages (§5), and a lock from an earlier round travels inside the proposal that names it, as
+its proof. Only a precommit for a block matters after its round, since a decision is a quorum of
+precommits at any round (Algorithm 1, line 49): validators that precommitted one block in a
+round, each missing the others' precommits before moving on, would otherwise never learn that
+the round decided, and with one of them gone ahead and `f` silent, no later round could reach a
+quorum. With no core (between a commit and the next height's start, or while the signer does
+not answer) nothing at the height is resent. Messages for the next height are buffered (at most 4,096,
 `MAX_BUFFERED`) and replayed into the next core.
 
 ### 9.4 Catch-up

@@ -14,6 +14,7 @@
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
+//! | a re-broadcast re-sends own messages of the current round and own precommits for a block of earlier rounds, with own `Commit` votes at the tip; no earlier proposal, prevote or `nil` precommit (G7 D22) | `d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block` |
 //! | a consensus message is forwarded when new, a copy only when its signer re-sends it, nothing refused (D40) | `d40_a_copy_is_forwarded_only_when_its_signer_sends_it` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a vote the keeper let go for its voter's higher round is counted when it comes again (D41) | `d41_a_vote_replaced_by_a_higher_round_is_counted_when_it_comes_again` |
@@ -687,6 +688,156 @@ fn d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time() {
     let status = verdict.engine.status();
     assert_eq!(status.awaiting, 0, "the body is held");
     assert_eq!(status.proposal_verdict, Some((block.id(), Some(true))));
+}
+
+/// What `effects` publish on the consensus topic: votes as `(height, round, phase)`, and the
+/// rounds of proposals.
+fn rebroadcast_of(effects: &[Effect]) -> (Vec<(u64, u32, VotePhase)>, Vec<u32>) {
+    let (mut votes, mut proposals) = (Vec::new(), Vec::new());
+    for effect in effects {
+        if let Effect::PublishConsensus(bytes) = effect {
+            match ConsensusMessage::decode(bytes).unwrap() {
+                ConsensusMessage::Vote(vote) => votes.push((vote.height, vote.round, vote.phase)),
+                ConsensusMessage::Proposal(envelope) => {
+                    proposals.push(envelope.pre_prepare().round);
+                }
+                ConsensusMessage::Evidence(_) => {}
+            }
+        }
+    }
+    (votes, proposals)
+}
+
+/// G7 D22: a re-broadcast re-sends own messages of the core's current round, own `Commit`
+/// votes for a block from earlier rounds of the height (a decision is a quorum of precommits
+/// at any round), and own `Commit` votes at the tip's height; nothing else of the rounds the
+/// height has left behind. Here a validator leads a round, proposes, and precommits its block
+/// on a quorum of prevotes for it; skipped on by `f + 1` later votes, it votes `nil` in the next
+/// round, and then in the one after. Each re-broadcast carries the current round's votes, the
+/// precommit for the block and the genesis vote: never the led round's proposal or prevote,
+/// nor a `nil` precommit of a round gone by.
+#[test]
+fn d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block() {
+    use VotePhase::{Commit, Prepare};
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let me = (verdict.leader + 1) % 4;
+    let others: Vec<usize> = (0..4).filter(|&v| v != me).collect();
+    let at = |ms: u64| Now {
+        mono: Duration::from_millis(ms),
+        wall_ms: NOW.wall_ms + ms,
+    };
+    let vote = |verdict: &mut Verdict, ms: u64, v: usize, round, phase, block| {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 1, round, phase, block);
+        verdict
+            .engine
+            .on_consensus(at(ms), peer, peer, &bytes)
+            .unwrap();
+    };
+    // What one tick publishes, the votes sorted by height, round and phase.
+    let tick = |verdict: &mut Verdict, ms: u64| {
+        verdict.engine.tick(at(ms)).unwrap();
+        let (mut votes, proposals) = rebroadcast_of(&verdict.engine.take_effects());
+        votes.sort_by_key(|&(h, r, phase)| (h, r, phase == Commit));
+        (votes, proposals)
+    };
+    // Two more genesis votes complete genesis's certificate, so the validator can propose.
+    let genesis = verdict.ledger.tip().unwrap().unwrap().id();
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 0, 0, Commit, genesis);
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    // The first round of height 1 this validator leads.
+    let led = (0..8)
+        .find(|&r| chain.set.leader(1, r) == chain.keys[me].id)
+        .expect("round-robin reaches every validator");
+    assert!(led > 0, "the fixture's validator does not lead round 0");
+
+    // 1. `f + 1` messages from round `led` skip it there before any round-0 timeout, and it
+    //    proposes. Two prevotes for its block, with its own, are a quorum: it precommits the
+    //    block. One precommit besides its own is no quorum, so the round lasts.
+    vote(&mut verdict, 10, others[0], led, Prepare, BlockId::NIL);
+    vote(&mut verdict, 10, others[2], led, Commit, BlockId::NIL);
+    assert_eq!(verdict.engine.status().round, Some(led));
+    let proposed: Vec<BlockId> = verdict
+        .engine
+        .take_effects()
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(bytes) {
+                Ok(ConsensusMessage::Proposal(envelope)) => Some(envelope.pre_prepare().block_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let [block] = proposed[..] else {
+        panic!("one proposal in the round it leads: {proposed:?}");
+    };
+    vote(&mut verdict, 20, others[1], led, Prepare, block);
+    vote(&mut verdict, 20, others[2], led, Prepare, block);
+    let (votes, _) = rebroadcast_of(&verdict.engine.take_effects());
+    assert_eq!(votes, vec![(1, led, Commit)], "it precommits its block");
+    let rebroadcast = common::FAST.rebroadcast.as_millis() as u64;
+    let (votes, proposals) = tick(&mut verdict, rebroadcast);
+    assert_eq!(
+        proposals,
+        vec![led],
+        "its proposal of the current round, re-sent"
+    );
+    assert_eq!(
+        votes,
+        vec![(0, 0, Commit), (1, led, Prepare), (1, led, Commit)],
+        "the genesis vote and the current round's votes"
+    );
+
+    // 2. Skipped on to the next round, where no one proposes: once the propose timeout fires
+    //    it prevotes `nil` (it is locked on its block), and with the two `nil` prevotes that
+    //    skipped it, a quorum, precommits `nil`. The next re-broadcast, alone, keeps the
+    //    precommit for the block, and drops the proposal and prevote of the round it led.
+    let propose_all = 10 * common::FAST.propose.as_millis() as u64;
+    let mut ms = rebroadcast + 10;
+    for round in [led + 1, led + 2] {
+        for &v in &others[..2] {
+            vote(&mut verdict, ms, v, round, Prepare, BlockId::NIL);
+        }
+        assert_eq!(verdict.engine.status().round, Some(round));
+        ms += propose_all;
+        let (votes, _) = tick(&mut verdict, ms);
+        assert!(
+            votes.contains(&(1, round, Prepare)) && votes.contains(&(1, round, Commit)),
+            "its nil votes of round {round}: {votes:?}"
+        );
+        assert_eq!(
+            verdict.engine.status().round,
+            Some(round),
+            "no quorum of precommits: still there"
+        );
+        ms += rebroadcast;
+        let (votes, proposals) = tick(&mut verdict, ms);
+        assert_eq!(
+            proposals,
+            Vec::<u32>::new(),
+            "round {round}: the led round's proposal is not re-sent"
+        );
+        // 3. (round `led + 2`) The `nil` precommit of round `led + 1` is dropped in turn.
+        assert_eq!(
+            votes,
+            vec![
+                (0, 0, Commit),
+                (1, led, Commit),
+                (1, round, Prepare),
+                (1, round, Commit)
+            ],
+            "round {round}: the genesis vote, the precommit for the block, the current round"
+        );
+        ms += 10;
+    }
 }
 
 #[test]

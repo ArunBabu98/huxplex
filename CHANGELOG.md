@@ -271,6 +271,14 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     the role in the configuration, and the HTTP bounds. Each live and process suite 15 of 15, and 15 of 15 beside eight CPU burners; 25 mutants, 23 caught, the two survivors accepted (a fetched record filed under another key, which needs a raw Kademlia peer to reach; the follower's dial, which Kademlia's discovery makes redundant up to 32 peers).
 
 #### Changed
+- **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
+  owner's decision, refined as built). Until now every round of the height was resent, so each
+  failed round grew every later burst (G6 D42). Now a validator resends its votes and proposal of
+  its current round, its `Commit` votes for a block (not `nil`) from earlier rounds of the height,
+  and its `Commit` votes at the tip, as before. The precommits for a block are kept beyond the
+  owner's wording: a decision is a quorum of precommits at any round, and without them a height
+  could halt with one validator gone ahead and `f` silent. A kept proposal is still resent at a
+  restart.
 - **The HTTP routes serve a follower as well as a validator** (G7 · S10): `http::serve` takes
   anything that is a `Service` (a validator's `Client` or a follower's `FollowerClient`);
   `Answer`'s body is bytes with a content type; reading a request stays bounded at 10 s and an
