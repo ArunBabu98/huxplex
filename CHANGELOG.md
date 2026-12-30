@@ -279,6 +279,13 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   owner's wording: a decision is a quorum of precommits at any round, and without them a height
   could halt with one validator gone ahead and `f` silent. A kept proposal is still resent at a
   restart.
+- **The mempool topic is judged** (G7 · S11, D23; the owner's decision). A validator forwards a
+  transaction only when its pool admits it, and withholds every refusal. It penalises the
+  envelope's author only for bytes that are no transaction (`Malformed`) and for a signature the
+  transaction carries that does not verify (`InvalidSignature`: a witness, a slash's evidence, a
+  change's quorum). The evidence is added beyond the owner's wording, because a forged slash is
+  fee-exempt and outside the caps. `Engine::on_transaction` takes the author and returns a
+  `Propagation`, not the pool's answer; `engine::transaction_offence` is public.
 - **The HTTP routes serve a follower as well as a validator** (G7 · S10): `http::serve` takes
   anything that is a `Service` (a validator's `Client` or a follower's `FollowerClient`);
   `Answer`'s body is bytes with a content type; reading a request stays bounded at 10 s and an

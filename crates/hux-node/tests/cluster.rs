@@ -9,6 +9,7 @@
 //! | a restarted node resumes at its tip | `g6_s7_a_restarted_node_resumes_at_its_tip` |
 //! | (S9, D31) a validator alone, whose every publish fails, counts nothing as published | `g6_s9_a_validator_alone_counts_nothing_as_published` |
 //! | (G7 · S10, D21) a validator given a record it could not publish is refused at start, by name; its own, published once a peer is there to take it (it starts alone), is found through the DHT, and from that peer's store by a node that cannot reach the validator | `g7_s10_a_validator_publishes_its_record_and_only_its_own` |
+//! | (G7 · S11, D23) on the mempool topic a validator forwards a transaction its pool admits, and never bytes that are no transaction or a transaction whose witness does not verify; their sender is banned for them | `g7_s11_the_mempool_topic_carries_only_what_a_pool_admits` |
 //!
 //! Tests wait on conditions (a status reaching a height), never on fixed sleeps, with generous
 //! deadlines for slow runners (G5's lesson), and check agreement on the stopped validators'
@@ -362,6 +363,122 @@ async fn g7_s10_a_validator_publishes_its_record_and_only_its_own() {
     assert_eq!(relayed.0, own);
     cut_off.shutdown().await;
     observer.shutdown().await;
+    validator.stop().await.unwrap();
+}
+
+/// G7 D23, live: a sender reaches an observer only through a validator, on the mempool topic.
+/// The sender's valid payment crosses, so the path works; its junk and its forged payments
+/// never do, though each is a valid gossip envelope, and the validator bans the sender for
+/// them: four offences, at the ban threshold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g7_s11_the_mempool_topic_carries_only_what_a_pool_admits() {
+    use std::sync::Mutex;
+
+    use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
+    use hux_network::{
+        message::GossipMessage,
+        node::{Node as NetworkNode, NodeConfig, NodeEvent},
+        peers::PeerState,
+        topic::GossipTopic,
+    };
+    let chain = Chain::new(1, "devnet-s11-live-mempool");
+    let dir = TempDir::new("mempool0");
+    let validator = start(&chain, 0, &dir, None, vec![]).await;
+    let peer = |seed: u8, filter: Option<u16>| {
+        let mut config = NodeConfig::new(
+            common::NET,
+            Keypair::generate(SignatureSchemeId::Dilithium2, [seed; 32]).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        config.bootstrap = vec![(validator.peer_id(), validator.listen_addr())];
+        config.topics = vec![GossipTopic::shard_mempool(0)];
+        config.heartbeat = Duration::from_millis(200);
+        config.datagram_filter = filter.map(|port| Arc::new(Unreachable(port)) as Arc<_>);
+        config
+    };
+    let sender = NetworkNode::start(peer(0xC1, None)).await.unwrap();
+    let (sender_id, sender_port) = (sender.peer_id(), sender.listen_addr().port());
+    let (sender, _sender_events) = sender.split();
+    // The observer cannot reach the sender: what it hears from it, the validator forwarded.
+    let (observer, mut events) = NetworkNode::start(peer(0xC2, Some(sender_port)))
+        .await
+        .unwrap()
+        .split();
+    let heard = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let noted = heard.clone();
+    let drain = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let NodeEvent::Gossip { message, .. } = event {
+                noted.lock().unwrap().push(message.payload);
+            }
+        }
+    });
+    let key = Keypair::generate(SignatureSchemeId::Dilithium2, [0xC1; 32]).unwrap();
+    let publish = |payload: Vec<u8>| {
+        let message = GossipMessage::sign(
+            &key,
+            GossipTopic::shard_mempool(0),
+            common::NET.as_str(),
+            payload,
+        )
+        .unwrap();
+        let sender = sender.clone();
+        async move { sender.publish(message).await }
+    };
+
+    // 1. Admitted, forwarded. Sent again until it crosses (each time a new envelope, until the
+    //    meshes form): a copy, or once committed a spent coin, costs the sender nothing.
+    let valid = payment(0).encode();
+    let crossed = tokio::time::timeout(Duration::from_secs(60), async {
+        while !heard.lock().unwrap().contains(&valid) {
+            let _ = publish(valid.clone()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    assert!(
+        crossed.is_ok(),
+        "the admitted payment never crossed the validator"
+    );
+
+    // 2. Refused for what they are: withheld, and each costs the sender. -20 twice and -30
+    //    twice reach the ban threshold of -100.
+    let junk = vec![
+        b"no transaction".to_vec(),
+        b"nor this".to_vec(),
+        common::forged_pay(2, 0).encode(),
+        common::forged_pay(2, 1).encode(),
+    ];
+    for payload in &junk {
+        let sent = tokio::time::timeout(Duration::from_secs(30), async {
+            while publish(payload.clone()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(sent.is_ok(), "the sender could not publish");
+    }
+    let banned = tokio::time::timeout(Duration::from_secs(60), async {
+        while validator.peer_state(sender_id).await.unwrap() != PeerState::Banned {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(banned.is_ok(), "the sender of junk was never banned");
+    // Judged before the ban, so anything forwarded was forwarded already; a margin for it to
+    // cross all the same.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let heard = heard.lock().unwrap().clone();
+    for payload in &junk {
+        assert!(
+            !heard.contains(payload),
+            "the validator forwarded what its pool refused: {:?}",
+            &payload[..payload.len().min(16)]
+        );
+    }
+    drain.abort();
+    observer.shutdown().await;
+    sender.shutdown().await;
     validator.stop().await.unwrap();
 }
 

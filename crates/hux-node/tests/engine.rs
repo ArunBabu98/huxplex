@@ -14,6 +14,7 @@
 //! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
+//! | a gossiped transaction is forwarded only when admitted; junk and bad signatures cost its author, nothing else costs anyone (G7 D23) | `d23_a_gossiped_transaction_is_forwarded_only_when_admitted` |
 //! | a re-broadcast re-sends own messages of the current round and own precommits for a block of earlier rounds, with own `Commit` votes at the tip; no earlier proposal, prevote or `nil` precommit (G7 D22) | `d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block` |
 //! | a consensus message is forwarded when new, a copy only when its signer re-sends it, nothing refused (D40) | `d40_a_copy_is_forwarded_only_when_its_signer_sends_it` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
@@ -838,6 +839,61 @@ fn d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block() {
         );
         ms += 10;
     }
+}
+
+/// G7 D23: a transaction from gossip is forwarded only when the pool admits it now. A refused
+/// one is withheld; its author is penalised only for bytes that are no transaction or a
+/// signature that does not verify, never for a copy, a conflict or a transaction its tip
+/// cannot take.
+#[test]
+fn d23_a_gossiped_transaction_is_forwarded_only_when_admitted() {
+    let mut verdict = Verdict::new();
+    let author = verdict.chain.keys[2].peer;
+    let gossip = |verdict: &mut Verdict, bytes: Vec<u8>| {
+        let propagation = verdict.engine.on_transaction(author, &bytes);
+        let penalties: Vec<(PeerId, Offence)> = verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Penalize { peer, offence } => Some((peer, offence)),
+                _ => None,
+            })
+            .collect();
+        (propagation, penalties)
+    };
+    let fine = (Propagation::Withhold, vec![]);
+    assert_eq!(
+        gossip(&mut verdict, payment(0).encode()),
+        (Propagation::Forward, vec![]),
+        "admitted: forwarded"
+    );
+    assert_eq!(verdict.engine.status().mempool, 1);
+    assert_eq!(gossip(&mut verdict, payment(0).encode()), fine, "a copy");
+    assert_eq!(
+        gossip(&mut verdict, common::pay_again(1, 0).encode()),
+        fine,
+        "a conflict with the pooled payment"
+    );
+    assert_eq!(
+        gossip(&mut verdict, common::pay(1, common::COINS + 1).encode()),
+        fine,
+        "a coin this tip does not hold"
+    );
+    assert_eq!(
+        gossip(&mut verdict, vec![0xFF; 3]),
+        (Propagation::Withhold, vec![(author, Offence::Malformed)]),
+        "no transaction at all"
+    );
+    assert_eq!(
+        gossip(&mut verdict, common::forged_pay(2, 0).encode()),
+        (
+            Propagation::Withhold,
+            vec![(author, Offence::InvalidSignature)]
+        ),
+        "a witness that does not verify"
+    );
+    assert_eq!(verdict.engine.status().mempool, 1, "only the first held");
 }
 
 #[test]

@@ -14,6 +14,7 @@
 //! | filled to the block limits in force, not the configuration's (G7 · S5) | `selection_fills_to_the_governed_block_limits` |
 //! | a slash and a parameter change held outside the caps, neither refused as full nor taking a payment's room, offered first; at most one per bond and one change (G7 · S6, D17) | `slashes_and_changes_skip_the_caps_and_are_offered_first` |
 //! | claiming exemption without earning it buys a refusal, not room (G7 · S6, D17) | `a_claimed_exemption_buys_a_refusal_not_room` |
+//! | a refusal costs a gossiped transaction's author only when it is always the author's fault: bytes that are no transaction, a signature it carries that does not verify (G7 · S11, D23) | `d23_a_refusal_costs_the_author_only_when_it_is_always_theirs` |
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -24,7 +25,8 @@ use hux_crypto::{
     signaturescheme::SignatureSchemeId,
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
-use hux_node::{Caps, Claim, Eviction, Mempool, Refusal};
+use hux_network::peers::Offence;
+use hux_node::{Caps, Claim, Eviction, Mempool, Refusal, transaction_offence};
 use hux_state::{
     authority::Authority,
     builder,
@@ -692,4 +694,72 @@ fn a_claimed_exemption_buys_a_refusal_not_room() {
     pool.admit(&ledger, &change(&current, 7, 100).encode())
         .unwrap();
     assert_eq!(pool.len(), 3);
+}
+
+/// G7 D23: the refusals a transaction from gossip can meet, made for real by the pool, and the
+/// offence each costs its envelope's author. Undecodable bytes and a signature the transaction
+/// carries that does not verify (a witness, a slash's evidence, a change's quorum) are always
+/// the author's fault; everything else may be an honest author's on another tip, or an honest
+/// relay's copy, and costs no one.
+#[test]
+fn d23_a_refusal_costs_the_author_only_when_it_is_always_theirs() {
+    let (ledger, staked, current) = economy();
+    let mut pool = Mempool::new(Caps {
+        transactions: 2,
+        bytes: usize::MAX,
+    });
+    let first = pay(&coin(1, 0), 1, 2, 9_000);
+    pool.admit(&ledger, &first.encode()).unwrap();
+    let cases: Vec<(Vec<u8>, Option<Offence>, &str)> = vec![
+        // Always the author's: no honest node publishes these.
+        (vec![1, 2, 3], Some(Offence::Malformed), "not a canonical"),
+        (
+            // Coin 2/0 is live everywhere; key 3 is not its owner's.
+            pay(&coin(2, 0), 3, 2, 9_002).encode(),
+            Some(Offence::InvalidSignature),
+            "witness does not verify",
+        ),
+        (
+            builder::slash(NET, &staked, double_sign(101, VALIDATOR, 5, 0xB0))
+                .unwrap()
+                .encode(),
+            Some(Offence::InvalidSignature),
+            "evidence does not convict",
+        ),
+        (
+            change(&current, 7, 101).encode(),
+            Some(Offence::InvalidSignature),
+            "quorum signer",
+        ),
+        // Possibly an honest author's, or an honest relay's: withheld at no one's cost.
+        (first.encode(), None, "already in the pool"),
+        (
+            pay(&coin(1, 0), 1, 3, 9_004).encode(),
+            None,
+            "already claimed",
+        ),
+        (
+            // A coin genesis never made: perhaps one the author's tip has and this one not yet.
+            pay(&coin(1, 50), 1, 2, 9_005).encode(),
+            None,
+            "not a live resource",
+        ),
+    ];
+    let check = |pool: &mut Mempool, bytes: Vec<u8>, offence, why: &str| {
+        let refusal = pool.admit(&ledger, &bytes).expect_err("refused");
+        assert!(refusal.to_string().contains(why), "{why}: {refusal}");
+        assert_eq!(transaction_offence(&refusal), offence, "{refusal}");
+    };
+    for (bytes, offence, why) in cases {
+        check(&mut pool, bytes, offence, why);
+    }
+    // Full: checked last, as a full pool refuses a payment before verifying anything.
+    pool.admit(&ledger, &pay(&coin(1, 1), 1, 2, 9_001).encode())
+        .unwrap();
+    check(
+        &mut pool,
+        pay(&coin(2, 1), 2, 3, 9_003).encode(),
+        None,
+        "the pool is full",
+    );
 }

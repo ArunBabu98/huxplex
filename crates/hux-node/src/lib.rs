@@ -35,7 +35,7 @@ pub mod tool;
 
 pub use engine::{
     ApplyError, Effect, Engine, EngineConfig, EngineError, Now, RoundVotes, Status, Timeouts,
-    refusal_kind,
+    refusal_kind, transaction_offence,
 };
 pub use mempool::{Caps, Claim, Eviction, Mempool, Recheck, Refusal};
 pub use metrics::{BlockCost, Bytes, HeightCost, Meter, Report, Site, Verifications};

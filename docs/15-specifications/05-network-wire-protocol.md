@@ -250,7 +250,9 @@ the same `PeerId` as the restarted node. Test:
   delivering peer is penalised (§3). This is what bounds amplification (**G5-T3**).
 - **Judged topics** (G6 plan D40). A valid envelope can carry a payload the network already
   carried, re-signed by whoever re-sends it, and only the application can tell. On a topic the
-  application judges (`NodeConfig::judged_topics`; the validator judges `huxplex/consensus`), a
+  application judges (`NodeConfig::judged_topics`; the validator judges `huxplex/consensus`
+  and, from G7 · S11, `huxplex/shard/0/mempool`, forwarding only what its pool admits: G7 plan
+  D23), a
   message whose envelope verifies is held unforwarded until the application answers: `Forward`
   relays it to the mesh, `Withhold` drops it and penalises no one. A message unanswered while in
   GossipSub's message cache is never forwarded, and one whose event the application could not

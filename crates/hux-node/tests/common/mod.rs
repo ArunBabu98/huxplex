@@ -400,6 +400,32 @@ pub fn pay(o: u8, i: u64) -> Transaction {
     .unwrap()
 }
 
+/// [`pay`] with its witness made by the next owner's key instead of the coin's owner's: a
+/// transaction whose own signature does not verify, at any tip where the coin is live (G7 D23).
+pub fn forged_pay(o: u8, i: u64) -> Transaction {
+    let to = o % OWNERS + 1;
+    builder::transfer(
+        tx_suite(),
+        NET,
+        &[coin(o, i)],
+        &[&owner_key(to)],
+        vec![owned(&owner_key(to), 10, 10_000 + u64::from(o) * 100 + i)],
+    )
+    .unwrap()
+}
+
+/// [`pay`]'s coin paid again, to its own owner: a double spend that conflicts with [`pay`].
+pub fn pay_again(o: u8, i: u64) -> Transaction {
+    builder::transfer(
+        tx_suite(),
+        NET,
+        &[coin(o, i)],
+        &[&owner_key(o)],
+        vec![owned(&owner_key(o), 10, 20_000 + u64::from(o) * 100 + i)],
+    )
+    .unwrap()
+}
+
 /// The governed parameters at [`params`]'s values, but pricing gas at `gas_price`.
 pub fn priced(gas_price: u64) -> Parameters {
     Parameters {
@@ -675,7 +701,7 @@ impl<S: StateStore> Harness<S> {
                         engine.on_consensus(now, peer, peer, &bytes).unwrap();
                     }
                     Delivery::Transaction(bytes) => {
-                        let _ = engine.on_transaction(&bytes);
+                        engine.on_transaction(peer, &bytes);
                     }
                     Delivery::Block(id, block) => {
                         engine.on_block(now, Some(peer), id, Some(*block)).unwrap();

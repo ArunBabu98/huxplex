@@ -176,6 +176,7 @@ use hux_state::{
     ledger::{BlockError, GenesisConfig, InvalidBlock, Ledger, Proposal},
     logic::bond_validator,
     params::LedgerParams,
+    stf::{InvalidTx, StfError},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
@@ -936,9 +937,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             .is_some_and(|r| r.terms().transport == author.id)
     }
 
-    /// A transaction from gossip. A refusal is the mempool's answer, not a fault.
-    pub fn on_transaction(&mut self, bytes: &[u8]) -> Result<TxId, MempoolRefusal> {
-        self.mempool.admit(&self.ledger, bytes)
+    /// A transaction from gossip (G7 D23): `bytes` is the gossip payload, `author` the peer
+    /// whose envelope signature carried it. Returns whether the network should forward it: only
+    /// a transaction the pool admits now. Anything refused is withheld, and its author penalised
+    /// only when the refusal is its own fault whatever the tip ([`transaction_offence`]); a
+    /// refusal is otherwise the mempool's answer, not a fault, and costs no one.
+    pub fn on_transaction(&mut self, author: PeerId, bytes: &[u8]) -> Propagation {
+        match self.mempool.admit(&self.ledger, bytes) {
+            Ok(_) => Propagation::Forward,
+            Err(refusal) => {
+                if let Some(offence) = transaction_offence(&refusal) {
+                    self.penalize(author, offence);
+                }
+                Propagation::Withhold
+            }
+        }
     }
 
     /// A transaction submitted to this node: admitted, then published.
@@ -1932,6 +1945,36 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
 
     fn penalize(&mut self, peer: PeerId, offence: Offence) {
         self.effects.push(Effect::Penalize { peer, offence });
+    }
+}
+
+/// The offence a gossip author committed by sending a transaction the mempool refused for
+/// `refusal`, if any (G7 D23).
+///
+/// An honest node publishes only transactions its own pool admitted, and the network forwards
+/// its envelope unchanged, so two refusals are always the author's fault: bytes that are not a
+/// canonical, bounded transaction (`Malformed`), and a signature the transaction carries that
+/// does not verify (`InvalidSignature`): a witness under the owner key its input's commitment
+/// fixes, a slash's evidence under the chain's validator set, or a quorum signature under its
+/// signer's registered key. The STF reaches these only once every input is live (check 10
+/// follows the state's checks), and the verdict is then the same at every honest node whatever
+/// its tip: the keys are the input's own or the set's, fixed for the chain's life in v1. The
+/// evidence is counted with the signatures because a slash is fee-exempt and outside the pool's
+/// caps (G7 D17): forged ones would otherwise cost their sender nothing. Every other refusal can
+/// be honest: a copy already pooled, a full pool, a conflict with a pooled transaction, and a
+/// transaction invalid against this node's tip, which may be behind or ahead of the author's.
+pub fn transaction_offence(refusal: &MempoolRefusal) -> Option<Offence> {
+    match refusal {
+        MempoolRefusal::Undecodable(_) => Some(Offence::Malformed),
+        MempoolRefusal::Invalid(StfError::Invalid(
+            InvalidTx::BadWitness { .. }
+            | InvalidTx::BadEvidence { .. }
+            | InvalidTx::QuorumBadSignature { .. },
+        )) => Some(Offence::InvalidSignature),
+        MempoolRefusal::Duplicate
+        | MempoolRefusal::Full { .. }
+        | MempoolRefusal::Conflict { .. }
+        | MempoolRefusal::Invalid(_) => None,
     }
 }
 

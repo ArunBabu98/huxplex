@@ -575,6 +575,16 @@ decisions of 2026-12-29:*
   nullifier is claimed, so at most one slash per validator and one change are pooled: *n* + 1
   transactions over the caps, for a set of *n*.
 
+*Amended at G7 · S11 ([G7 plan](../18-implementation-plan/09-g7-devnet.md) D23), by the owner's
+decision of 2026-12-30:* **the mempool topic is judged** as the consensus topic is (§9.1, D40).
+A validator forwards a transaction only when its pool admits it, and withholds every refusal. Its
+envelope's author is penalised only for what is always the author's fault: bytes that are no
+canonical, bounded transaction, and a signature the transaction carries that does not verify (a
+witness, a slash's evidence, a parameter change's quorum), which every honest node judges alike
+whatever its tip. A copy already pooled, a full pool, a conflict with a pooled transaction and a
+transaction invalid against the tip cost no one: an honest author on another tip, or an honest
+relay, can send any of them.
+
 ### 9.7 Metrics
 
 The node meters what post-quantum signatures cost (D17, D31; G6-T5): per committed height,
