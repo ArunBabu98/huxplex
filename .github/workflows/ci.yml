@@ -149,13 +149,14 @@ jobs:
     # simulator's invariants. G7 · S6 adds a fifth: parallel validation against sequential on the
     # economy's fees, slashes and parameter changes. G7 · S8 adds a sixth and seventh: the node's
     # configuration subset against the toml crate (the fuzz crate's dependency only), and its
-    # HTTP request parser, whose verdict must not change as bytes arrive. fuzz/ is its own Cargo
+    # HTTP request parser, whose verdict must not change as bytes arrive. G7 · S10 adds two
+    # decoders: a validator record's value and a certified snapshot. fuzz/ is its own Cargo
     # workspace, so the 1.88 pin and the reproducible build are untouched. What each step
     # proves: fuzz/README.md.
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
-      # Per target. Twenty-two targets (fifteen decoders, seven oracles), so ≈ 22 minutes of fuzzing
+      # Per target. Twenty-four targets (seventeen decoders, seven oracles), so ≈ 24 minutes of fuzzing
       # after the build. A smoke run on every
       # PR, not a campaign; the corpus carries over between runs, so coverage accumulates.
       HUX_FUZZ_SECONDS: 60

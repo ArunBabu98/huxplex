@@ -229,8 +229,58 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     S6 cluster and matches its ledger and its own report. Across processes, each devnet node's
     `/metrics` serves its ledger's counts and its file's size. Each run 15 of 15, and 15 of 15
     beside eight CPU burners; 12 mutants, all caught.
+- **S10 · joining** (D10, D21, the owner's three decisions):
+  - **A follower** (`hux_node::follower`; `hux-node run` with `role = "follower"`): a full node
+    that is no validator. It has no vote key, no signer and no mempool, joins no gossip topic,
+    and answers a block request with no blocks. It catches up from the validators it has found,
+    in turn (`hux_network::sync::catch_up`): each batch's certificates are checked against the
+    set before any block is applied, and its own ledger checks each block. It meters what it
+    applies as a validator does, and serves `/status` (`role follower`) and `/metrics`; its
+    `POST /transactions` and `GET /snapshot` answer `503`, saying why.
+  - **Validator records** (`hux_network::record`; wire spec §4 amended): keyed
+    `hux/validator/` ‖ `ValidatorId`, naming the node's `PeerId` and address, signed with the
+    registered `Transaction` key. Every node that knows the set refuses any other by name
+    (`RecordRefusal`): a non-validator's, one signed by another key, one naming another peer,
+    one with no valid address; when a peer stores it (and penalises that peer), when it fetches
+    it, and when its own application publishes it. `hux-node record` signs one offline; a
+    validator given one (`record` in its configuration) checks it at start, publishes it once it
+    has a peer, and again every minute. A follower needs one bootstrap peer.
+  - **Certified snapshots** (`hux_node::snapshot`): G3's snapshot and the tip's `Commit`
+    certificate, served by a validator's `GET /snapshot`. `hux-node restore` reads one, offline,
+    into a follower's empty data directory. It refuses one unless the certificate verifies
+    against the chain spec's set and names the snapshot's block, and the state holds that
+    spec's marker, before G3's restore checks the root. The marker check closes, for
+    snapshots, a gap in vote signatures: they do not sign the chain spec, so a set holding the
+    same keys would accept another chain's certificate.
+  - The launcher: `init` signs each validator's record; `join DIR K [I]` lays out follower K
+    and starts it, from genesis or from validator I's snapshot; `kill`, `restart`, `stop` and
+    `status` take followers. The node's configuration gains `role` and `record`; a follower's
+    may not name a signer, and a validator's must.
+  - **Golden vectors and fuzzing.** `validator_address_v1.hex` (a validator record's value) and
+    `certified_snapshot_v1.hex`, each with a freeze test; the decoders `decode_validator_address`
+    and `decode_certified_snapshot`, so the fuzz job runs 24 targets.
+  - **Tests.** **G7-T2** (process): a follower joined from genesis with validator 0 its only
+    bootstrap finds all four validators by their records and follows, applying and metering
+    payments; with validator 0 killed it still follows, and its ledger agrees with theirs from
+    genesis. **G7-T3** (process): a follower restored from validator 2's snapshot holds no block
+    at or below it, reaches the halted chain's tip, and holds the validators' state there (root,
+    live resources, spent nullifiers); `restore` refuses a validator's configuration. In
+    process: every record rule by name, live records found and forgeries refused, a validator
+    refused a record it could not publish and its own found through the DHT, a follower's
+    open (genesis, a restored tip, never another chain's), every certified-snapshot refusal,
+    the role in the configuration, and the HTTP bounds. Each live and process suite 15 of 15, and 15 of 15 beside eight CPU burners; 25 mutants, 23 caught, the two survivors accepted (a fetched record filed under another key, which needs a raw Kademlia peer to reach; the follower's dial, which Kademlia's discovery makes redundant up to 32 peers).
 
 #### Changed
+- **The HTTP routes serve a follower as well as a validator** (G7 · S10): `http::serve` takes
+  anything that is a `Service` (a validator's `Client` or a follower's `FollowerClient`);
+  `Answer`'s body is bytes with a content type; reading a request stays bounded at 10 s and an
+  answer is written within 120 s; a validator's status starts with `role validator`.
+- **The node's configuration holds the role** (G7 · S10): `NodeConfig::role` (`Role::Validator`
+  with the signer's socket, timeout and record, or `Role::Follower`) replaces `signer_socket`
+  and `signer_timeout`.
+- **`NodeConfig` in `hux-network` gains `validators`** (G7 · S10): the set a node holds validator
+  records to; `None` holds none. `get_record` is unchanged for callers; inside, a lookup is by
+  key, and a fetched record must be stored under the key sought.
 - **`StateStore` gains a required method, `sizes`** (G7 · S9, D20): a store outside this
   repository must now say how many live resources and spent nullifiers it holds. `Validation`
   gains `time`.

@@ -2,6 +2,7 @@
 //! [`subset`], with no dependency (the owner's decision).
 //!
 //! ```toml
+//! role = "validator"                     # optional: validator (the default) or follower
 //! network = "testnet"                    # testnet or mainnet
 //! spec = "../chain/spec.bin"             # the chain spec, canonical bytes
 //! genesis = "../chain/genesis.bin"       # the genesis file (tool::genesis)
@@ -12,7 +13,14 @@
 //! http = "127.0.0.1:7200"                # the HTTP routes: loopback only
 //! bootstrap = ["<peer id hex>@127.0.0.1:7101"]
 //! signer_timeout_ms = 2000               # optional: how long a signer request waits
+//! record = "record.bin"                  # optional: the validator's signed record (D21)
 //! ```
+//!
+//! **A follower** (`role = "follower"`; G7 · S10, D21) is a full node that is no validator
+//! ([`crate::follower`]): it has no signer, so `signer_socket`, `signer_timeout_ms` and `record`
+//! are refused in its configuration, by name, and its transport seed need not be registered. A
+//! validator's `signer_socket` is required. The role is never inferred: a validator whose
+//! configuration lost its signer is refused, not started as a follower.
 //!
 //! Relative paths are taken from the configuration file's directory, so a node's directory can
 //! be moved whole. Unknown keys are refused, so a misspelt key is an error and not a default;
@@ -45,18 +53,38 @@ pub const DEFAULT_SIGNER_TIMEOUT: Duration = hux_signer::client::DEFAULT_TIMEOUT
 pub const MAX_CONFIG_LEN: usize = 64 * 1024;
 
 /// The keys a configuration may hold, and whether each is required.
-const KEYS: [(&str, bool); 10] = [
+const KEYS: [(&str, bool); 12] = [
+    ("role", false),
     ("network", true),
     ("spec", true),
     ("genesis", true),
     ("data", true),
     ("transport_seed", true),
-    ("signer_socket", true),
+    // Required of a validator, refused of a follower: see [`Role`].
+    ("signer_socket", false),
     ("listen", true),
     ("http", true),
     ("bootstrap", false),
     ("signer_timeout_ms", false),
+    ("record", false),
 ];
+
+/// The keys only a validator's configuration may hold.
+const VALIDATOR_KEYS: [&str; 3] = ["signer_socket", "signer_timeout_ms", "record"];
+
+/// What the node is, and what only a validator has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A validator: it votes with the keys its `hux-signer` holds.
+    Validator {
+        signer_socket: PathBuf,
+        signer_timeout: Duration,
+        /// Its record to publish ([`crate::node::ValidatorConfig::record`]), if given.
+        record: Option<PathBuf>,
+    },
+    /// A follower ([`crate::follower`]): no keys but its transport seed.
+    Follower,
+}
 
 /// A node's configuration, its paths resolved and its addresses parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,11 +94,10 @@ pub struct NodeConfig {
     pub genesis: PathBuf,
     pub data: PathBuf,
     pub transport_seed: PathBuf,
-    pub signer_socket: PathBuf,
     pub listen: SocketAddr,
     pub http: SocketAddr,
     pub bootstrap: Vec<(PeerId, SocketAddr)>,
-    pub signer_timeout: Duration,
+    pub role: Role,
 }
 
 /// Why a configuration is refused.
@@ -146,23 +173,58 @@ impl NodeConfig {
                 .collect::<Result<_, _>>()?,
             Some((line, _)) => return Err(wrong_type(*line, "bootstrap", "a list of strings")),
         };
-        let signer_timeout = match entries.get("signer_timeout_ms") {
-            None => DEFAULT_SIGNER_TIMEOUT,
-            Some((_, Value::Integer(ms))) => Duration::from_millis(*ms),
-            Some((line, _)) => return Err(wrong_type(*line, "signer_timeout_ms", "a number")),
-        };
         let resolve = |key: &str| string(key).map(|p| base.join(p));
+        let role = match entries.get("role").map(|_| string("role")).transpose()? {
+            None | Some("validator") => {
+                let signer_timeout = match entries.get("signer_timeout_ms") {
+                    None => DEFAULT_SIGNER_TIMEOUT,
+                    Some((_, Value::Integer(ms))) => Duration::from_millis(*ms),
+                    Some((line, _)) => {
+                        return Err(wrong_type(*line, "signer_timeout_ms", "a number"));
+                    }
+                };
+                if !entries.contains_key("signer_socket") {
+                    return Err(ConfigError::Invalid(
+                        "missing key `signer_socket`: a validator votes through its signer".into(),
+                    ));
+                }
+                let record = match entries.contains_key("record") {
+                    true => Some(resolve("record")?),
+                    false => None,
+                };
+                Role::Validator {
+                    signer_socket: resolve("signer_socket")?,
+                    signer_timeout,
+                    record,
+                }
+            }
+            Some("follower") => {
+                if let Some((key, (line, _))) = VALIDATOR_KEYS
+                    .iter()
+                    .find_map(|key| entries.get(*key).map(|entry| (key, entry)))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "line {line}: `{key}` is a validator's; a follower has no signer"
+                    )));
+                }
+                Role::Follower
+            }
+            Some(other) => {
+                return Err(ConfigError::Invalid(format!(
+                    "role `{other}`: validator or follower"
+                )));
+            }
+        };
         Ok(NodeConfig {
             network,
             spec: resolve("spec")?,
             genesis: resolve("genesis")?,
             data: resolve("data")?,
             transport_seed: resolve("transport_seed")?,
-            signer_socket: resolve("signer_socket")?,
             listen: address("listen")?,
             http,
             bootstrap,
-            signer_timeout,
+            role,
         })
     }
 }
@@ -220,23 +282,78 @@ bootstrap = ["0101010101010101010101010101010101010101010101010101010101010101@1
             Path::new("/abs/genesis.bin"),
             "absolute paths stay"
         );
+        // The signer's keys are a validator's, the role it is without `role` (S10, D21).
         assert_eq!(
-            config.signer_socket,
-            Path::new("/devnet/v0/sock/signer.sock")
+            config.role,
+            Role::Validator {
+                signer_socket: PathBuf::from("/devnet/v0/sock/signer.sock"),
+                signer_timeout: DEFAULT_SIGNER_TIMEOUT,
+                record: None,
+            }
         );
         assert_eq!(config.listen, "127.0.0.1:7100".parse().unwrap());
         assert_eq!(
             config.bootstrap,
             vec![(PeerId { id: [1; 32] }, "127.0.0.1:7101".parse().unwrap())]
         );
-        assert_eq!(config.signer_timeout, DEFAULT_SIGNER_TIMEOUT);
-        let timed = format!("{GOOD}signer_timeout_ms = 500\n");
+        let timed = format!("{GOOD}signer_timeout_ms = 500\nrecord = \"record.bin\"\n");
         assert_eq!(
-            NodeConfig::parse(&timed, Path::new("/"))
-                .unwrap()
-                .signer_timeout,
-            Duration::from_millis(500)
+            NodeConfig::parse(&timed, Path::new("/v")).unwrap().role,
+            Role::Validator {
+                signer_socket: PathBuf::from("/v/sock/signer.sock"),
+                signer_timeout: Duration::from_millis(500),
+                record: Some(PathBuf::from("/v/record.bin")),
+            }
         );
+    }
+
+    /// The configuration without what only a validator has.
+    fn follower() -> String {
+        let kept: String = GOOD
+            .lines()
+            .filter(|line| !line.starts_with("signer_socket"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        format!("role = \"follower\"\n{kept}")
+    }
+
+    #[test]
+    fn a_role_is_said_and_never_inferred() {
+        let config = NodeConfig::parse(&follower(), Path::new("/f")).unwrap();
+        assert_eq!(config.role, Role::Follower);
+        assert_eq!(config.data, Path::new("/f/data"));
+        let validator = format!("role = \"validator\"\n{GOOD}");
+        assert!(matches!(
+            NodeConfig::parse(&validator, Path::new("/")).unwrap().role,
+            Role::Validator { .. }
+        ));
+        let refused = |text: String, what: &str| {
+            let error = NodeConfig::parse(&text, Path::new("/")).expect_err(what);
+            assert!(error.to_string().contains(what), "{what}: {error}");
+        };
+        // A validator that lost its signer is refused, not made a follower.
+        refused(
+            GOOD.replace("signer_socket = \"sock/signer.sock\"\n", ""),
+            "missing key `signer_socket`: a validator votes through its signer",
+        );
+        // A follower holds nothing of a validator's, each refused by name and line.
+        refused(
+            format!("{}signer_socket = \"s\"\n", follower()),
+            "line 11: `signer_socket` is a validator's",
+        );
+        refused(
+            format!("{}signer_timeout_ms = 5\n", follower()),
+            "`signer_timeout_ms` is a validator's",
+        );
+        refused(
+            format!("{}record = \"r.bin\"\n", follower()),
+            "`record` is a validator's",
+        );
+        refused(
+            GOOD.replace("network", "role = \"observer\"\nnetwork"),
+            "role `observer`: validator or follower",
+        );
+        refused(format!("role = 1\n{GOOD}"), "`role` must be a string");
     }
 
     #[test]

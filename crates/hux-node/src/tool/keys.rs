@@ -20,9 +20,13 @@ use hux_crypto::{
     signaturescheme::SignatureSchemeId,
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
-use hux_network::peer::PeerId;
+use hux_network::{
+    message::DhtEntry,
+    peer::PeerId,
+    record::{ValidatorAddress, sign_validator_record},
+};
 use hux_signer::keygen;
-use hux_types::consensus::{ChainName, RegistrationTerms, ValidatorRegistration};
+use hux_types::consensus::{ChainName, RegistrationTerms, ValidatorId, ValidatorRegistration};
 use zeroize::Zeroizing;
 
 use super::{ToolError, read, write_new};
@@ -116,11 +120,7 @@ pub fn registration(dir: &Path, terms: &Terms<'_>) -> Result<ValidatorRegistrati
         |what: &str, e: &dyn std::fmt::Display| ToolError::Invalid(format!("{what}: {e}"));
     let identity = keygen::identity_keypair(&keygen::identity_seed(&master))
         .map_err(|e| invalid("the identity key", &e))?;
-    let tx_key = keygen::transaction_keypair(
-        &keygen::transaction_seed(&master, CHAIN_INDEX)
-            .map_err(|e| invalid("the Transaction key", &e))?,
-    )
-    .map_err(|e| invalid("the Transaction key", &e))?;
+    let tx_key = transaction_keypair(&master)?;
     let registered = RegistrationTerms {
         suite: AlgoSuite::new(SigRole::Identity, SuiteVersion::V1),
         chain: terms.chain.clone(),
@@ -134,4 +134,45 @@ pub fn registration(dir: &Path, terms: &Terms<'_>) -> Result<ValidatorRegistrati
     };
     ValidatorRegistration::sign(&identity, terms.network, registered)
         .map_err(|e| invalid("the registration", &e))
+}
+
+/// The validator's `Transaction` key, `m/44'/931931'/0'/{CHAIN_INDEX}'/0'`: the key its
+/// registration binds, which signs its record (D21) as it signs its slashes and votes on
+/// parameters.
+fn transaction_keypair(master: &Zeroizing<[u8; 64]>) -> Result<Keypair, ToolError> {
+    let invalid =
+        |e: &dyn std::fmt::Display| ToolError::Invalid(format!("the Transaction key: {e}"));
+    let seed = keygen::transaction_seed(master, CHAIN_INDEX).map_err(|e| invalid(&e))?;
+    keygen::transaction_keypair(&seed).map_err(|e| invalid(&e))
+}
+
+/// The record of the validator whose key directory is `dir` (G7 · S10, D21): its transport
+/// identity and `address`, filed under its `ValidatorId` and signed with its `Transaction` key,
+/// here where the master seed is, since that key never reaches the node. `seq` orders it after
+/// any earlier record: a node holds the record with the highest. Returns the record and the
+/// validator's id.
+pub fn record(
+    dir: &Path,
+    network: Network,
+    address: std::net::SocketAddr,
+    seq: u64,
+) -> Result<(DhtEntry, ValidatorId), ToolError> {
+    let master = master(dir)?;
+    let transport = read_secret::<32>(&dir.join(TRANSPORT))?;
+    let identity = keygen::identity_keypair(&keygen::identity_seed(&master))
+        .map_err(|e| ToolError::Invalid(format!("the identity key: {e}")))?;
+    let id = ValidatorId::from_identity_key(identity.public_key());
+    let address = ValidatorAddress {
+        peer: peer_id(&transport)?,
+        address,
+    };
+    let entry = sign_validator_record(
+        &transaction_keypair(&master)?,
+        &id,
+        &address,
+        seq,
+        network.as_str(),
+    )
+    .map_err(|e| ToolError::Invalid(format!("the record: {e}")))?;
+    Ok((entry, id))
 }

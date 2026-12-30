@@ -8,6 +8,7 @@
 //! | a 4-node cluster finalizes 100 heights with transactions | `g6_s7_four_nodes_finalize_100_heights_with_transactions` |
 //! | a restarted node resumes at its tip | `g6_s7_a_restarted_node_resumes_at_its_tip` |
 //! | (S9, D31) a validator alone, whose every publish fails, counts nothing as published | `g6_s9_a_validator_alone_counts_nothing_as_published` |
+//! | (G7 · S10, D21) a validator given a record it could not publish is refused at start, by name; its own, published once a peer is there to take it (it starts alone), is found through the DHT, and from that peer's store by a node that cannot reach the validator | `g7_s10_a_validator_publishes_its_record_and_only_its_own` |
 //!
 //! Tests wait on conditions (a status reaching a height), never on fixed sleeps, with generous
 //! deadlines for slow runners (G5's lesson), and check agreement on the stopped validators'
@@ -235,4 +236,141 @@ async fn g6_s7_a_restarted_node_resumes_at_its_tip() {
         all.push(node.stop().await.unwrap());
     }
     assert_agree(&all, target);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g7_s10_a_validator_publishes_its_record_and_only_its_own() {
+    use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
+    use hux_network::{
+        node::{Node as NetworkNode, NodeConfig},
+        record::{ValidatorAddress, sign_validator_record},
+    };
+    let chain = Chain::new(4, "devnet-s10-live-record");
+    let dir = TempDir::new("record0");
+    // What a record says of the address is the operator's; it is not the listening socket's.
+    let address: SocketAddr = "127.0.0.1:7999".parse().unwrap();
+    let record = |signer: usize, of: usize| {
+        let named = ValidatorAddress {
+            peer: chain.keys[of].peer,
+            address,
+        };
+        sign_validator_record(
+            &chain.keys[signer].tx_key(),
+            &chain.keys[of].id,
+            &named,
+            1,
+            common::NET.as_str(),
+        )
+        .unwrap()
+    };
+    let config = |entry| {
+        let mut config = ValidatorConfig::new(
+            chain.config(0, FAST),
+            chain.keys[0].transport_seed.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        config.heartbeat = Duration::from_millis(200);
+        config.record = Some(entry);
+        config
+    };
+    let parts = || Parts {
+        ledger: memory_ledger(),
+        signer: chain.signer(0, dir.path()),
+        store: chain.memory_store(),
+    };
+
+    // 1. Another validator's record, or one in its name signed by another's key: refused at
+    //    start, each by name, rather than by every peer later.
+    for (entry, why) in [
+        (record(1, 1), "not stored under its own key"),
+        (record(1, 0), "registered Transaction key"),
+    ] {
+        let p = parts();
+        let refused = Validator::start(config(entry), p.ledger, p.signer, p.store).await;
+        let error = refused.err().expect("refused").to_string();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+
+    // 2. Its own: published once a peer is there to take it (it starts with none), then found
+    //    by a node that knows the set, with what it says.
+    let own = record(0, 0);
+    let p = parts();
+    let validator: Node = Validator::start(config(own.clone()), p.ledger, p.signer, p.store)
+        .await
+        .unwrap();
+    let mut observer = NodeConfig::new(
+        common::NET,
+        Keypair::generate(SignatureSchemeId::Dilithium2, [0xAB; 32]).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    observer.bootstrap = vec![(validator.peer_id(), validator.listen_addr())];
+    observer.validators = Some(chain.set.clone());
+    let observer = NetworkNode::start(observer).await.unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(found) = observer
+                .get_validator_record(chain.keys[0].id)
+                .await
+                .unwrap()
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the validator's record found");
+    assert_eq!(found.0, own);
+    assert_eq!(
+        found.1,
+        ValidatorAddress {
+            peer: chain.keys[0].peer,
+            address
+        }
+    );
+
+    // 3. Published to that peer, not only held by the validator: a node that can reach the
+    //    observer but not the validator finds the record in the observer's store. The validator
+    //    started alone, so its first put had no peer to take it; only trying again put it there.
+    let unreachable = validator.listen_addr().port();
+    let mut cut_off = NodeConfig::new(
+        common::NET,
+        Keypair::generate(SignatureSchemeId::Dilithium2, [0xCD; 32]).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    cut_off.bootstrap = vec![(observer.peer_id(), observer.listen_addr())];
+    cut_off.validators = Some(chain.set.clone());
+    cut_off.datagram_filter = Some(Arc::new(Unreachable(unreachable)));
+    let cut_off = NetworkNode::start(cut_off).await.unwrap();
+    // Slow by design, not by load: each lookup by the cut-off node, and the validator's put
+    // once the cut-off node is in its routing table, waits out the DHT's 10 s query timeout on
+    // the peer it cannot reach. About 20 s in all.
+    let relayed = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if let Some(found) = cut_off
+                .get_validator_record(chain.keys[0].id)
+                .await
+                .unwrap()
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the record in the observer's store");
+    assert_eq!(relayed.0, own);
+    cut_off.shutdown().await;
+    observer.shutdown().await;
+    validator.stop().await.unwrap();
+}
+
+/// Drops every datagram to or from one port: a node that cannot reach it.
+#[derive(Debug)]
+struct Unreachable(u16);
+
+impl hux_network::transport::socket::DatagramFilter for Unreachable {
+    fn deliver(&self, from: SocketAddr, to: SocketAddr, _: &[u8]) -> bool {
+        from.port() != self.0 && to.port() != self.0
+    }
 }

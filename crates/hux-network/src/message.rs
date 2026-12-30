@@ -211,7 +211,9 @@ impl Codec for GossipMessage {
 
 // ─── DhtEntry ────────────────────────────────────────────────────────────────────────────────
 
-/// A Kademlia DHT record — the key MUST be the publisher's `PeerId` (wire spec §4).
+/// A Kademlia DHT record (wire spec §4): a peer's, keyed by the publisher's `PeerId`, or a
+/// validator's, keyed by its `ValidatorId` and signed by its registered `Transaction` key
+/// (G7 · S10). Which keys a node holds, and why it refuses the others, is [`crate::record`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtEntry {
     /// `(role, version)` — `Transaction`, the role of `dht:entry` (crypto spec §5). Signed.

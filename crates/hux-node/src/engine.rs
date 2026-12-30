@@ -711,6 +711,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         &self.ledger
     }
 
+    /// The `Commit` certificate of the tip, once the engine holds one: kept from the decision,
+    /// or assembled again after a restart from the `Commit` votes it hears. What a certified
+    /// snapshot of the ledger carries (G7 · S10, D21).
+    pub fn tip_commit(&self) -> Option<&QuorumCertificate> {
+        self.tip_commit.as_ref()
+    }
+
     /// The mempool, read-only.
     pub fn mempool(&self) -> &Mempool {
         &self.mempool

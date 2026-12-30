@@ -19,14 +19,17 @@
 //! | G7 · S8 · the `hux-node` binary: its configuration, its HTTP routes, and the offline tools that make keys, registrations, a devnet genesis and its load (D9, D19) | [`config`], [`http`], [`tool`] |
 //! | G7 · S7 · a signer in a process of its own that may not answer: the vote, re-broadcast or height start skipped and counted, never the node (D18) | [`engine`] |
 //! | G7 · S9 · the metrics served: the state's growth per height, slashes and parameter changes, parallel validation's time and workers (D11, D20) | [`metrics`], [`engine`] |
+//! | G7 · S10 · joining a running chain: a follower that finds the validators by their signed records and follows them; a certified snapshot to start from (D10, D21) | [`follower`], [`snapshot`], [`node`] |
 
 pub mod authority;
 pub mod config;
 pub mod engine;
+pub mod follower;
 pub mod http;
 pub mod mempool;
 pub mod metrics;
 pub mod node;
+pub mod snapshot;
 pub mod store;
 pub mod tool;
 

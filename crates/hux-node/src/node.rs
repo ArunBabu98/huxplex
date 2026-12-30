@@ -34,17 +34,21 @@ use std::{
 
 use hux_crypto::{signature::Keypair, signaturescheme::SignatureSchemeId};
 use hux_network::{
-    message::GossipMessage,
+    message::{DhtEntry, GossipMessage},
     node::{Node, NodeConfig, NodeError, NodeEvent, NodeHandle, PeerReport, Propagation},
     peer::PeerId,
     peers::PeerState,
+    record::{check_record, validator_record_key},
     sync::{catch_up, fetch_block},
     topic::GossipTopic,
     transport::socket::DatagramFilter,
 };
 use hux_signer::VoteSigner;
-use hux_state::{ledger::Ledger, params::LedgerParams, store::StateStore};
-use hux_types::consensus::{Block, BlockId, Evidence, TxId};
+use hux_state::{ledger::Ledger, params::LedgerParams, snapshot::Snapshot, store::StateStore};
+use hux_types::{
+    codec::Codec,
+    consensus::{Block, BlockId, Evidence, TxId},
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -56,6 +60,7 @@ use crate::{
     engine::{Effect, Engine, EngineConfig, EngineError, Now, Status},
     mempool::Refusal,
     metrics::{Bytes, Report, envelope_bytes},
+    snapshot::CertifiedSnapshot,
     store::{ConsensusStore, InvalidProposal},
 };
 
@@ -72,7 +77,19 @@ pub struct ValidatorConfig {
     pub heartbeat: Duration,
     /// Fault injection for tests (partitions, S8); `None` in production.
     pub datagram_filter: Option<Arc<dyn DatagramFilter>>,
+    /// The validator's record (G7 · S10, D21): its transport identity and address, signed
+    /// offline by its registered `Transaction` key (`hux-node record`), which never reaches the
+    /// node. Published once the node has a peer and again every [`RECORD_REPUBLISH`], so a node
+    /// joining finds it ([`crate::follower`]). `None` publishes nothing.
+    pub record: Option<DhtEntry>,
 }
+
+/// How often a validator publishes its record again, once published: so a peer that restarted,
+/// its DHT store empty, holds it again within a minute (D21).
+pub const RECORD_REPUBLISH: Duration = Duration::from_secs(60);
+/// How soon a validator tries again to publish its record when no peer took it: at start,
+/// before its first connection.
+pub const RECORD_RETRY: Duration = Duration::from_secs(1);
 
 impl ValidatorConfig {
     /// A configuration with no bootstrap peers, a 1 s heartbeat and no fault injection.
@@ -88,6 +105,7 @@ impl ValidatorConfig {
             bootstrap: Vec::new(),
             heartbeat: Duration::from_secs(1),
             datagram_filter: None,
+            record: None,
         }
     }
 }
@@ -101,6 +119,10 @@ pub enum NodeFault {
     Engine(#[from] EngineError),
     #[error("the transport key: {0}")]
     Key(String),
+    /// The record given to publish is not one every node would hold: refused at start, by
+    /// name, rather than by every peer later.
+    #[error("the validator's record: {0}")]
+    Record(String),
     #[error("the validator's task ended without its parts")]
     Lost,
 }
@@ -111,6 +133,7 @@ enum Command {
     InvalidProposals(oneshot::Sender<Result<Vec<InvalidProposal>, String>>),
     Metrics(oneshot::Sender<Report>),
     Parameters(oneshot::Sender<Result<LedgerParams, String>>),
+    Snapshot(oneshot::Sender<Result<Option<CertifiedSnapshot>, String>>),
     Stop,
 }
 
@@ -151,8 +174,13 @@ where
             bootstrap,
             heartbeat,
             datagram_filter,
+            record,
         } = config;
         let network = engine_config.set.network();
+        if let Some(entry) = &record {
+            check_own_record(entry, &engine_config)?;
+        }
+        let set = engine_config.set.clone();
         let transport = |seed: &Zeroizing<[u8; 32]>| {
             Keypair::generate(SignatureSchemeId::Dilithium2, **seed)
                 .map_err(|e| NodeFault::Key(e.to_string()))
@@ -169,9 +197,15 @@ where
         node_config.judged_topics = vec![GossipTopic::consensus()];
         node_config.heartbeat = heartbeat;
         node_config.datagram_filter = datagram_filter;
+        // The network holds every validator record to its registration (D21).
+        node_config.validators = Some(set);
         let node = Node::start(node_config).await?;
         let (peer_id, listen_addr) = (node.peer_id(), node.listen_addr());
         let (handle, events) = node.split();
+        if let Some(entry) = record {
+            // Ends when the network node stops, as `stop` and `abort` make it (D33).
+            tokio::spawn(publish_record(handle.clone(), entry));
+        }
 
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(engine.status());
@@ -332,6 +366,49 @@ impl Client {
             .map_err(|_| NodeFault::Lost)?;
         rx.await.map_err(|_| NodeFault::Lost)
     }
+
+    /// A certified snapshot of the ledger at its tip (G7 · S10, D21): the state and the tip's
+    /// `Commit` certificate, taken together between two events, so they name the same block.
+    /// `None` while the engine holds no certificate for its tip: at genesis, or after a restart
+    /// until it hears the tip's `Commit` votes again.
+    pub async fn snapshot(&self) -> Result<Option<CertifiedSnapshot>, NodeFault> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Snapshot(tx))
+            .map_err(|_| NodeFault::Lost)?;
+        rx.await
+            .map_err(|_| NodeFault::Lost)?
+            .map_err(|e| NodeFault::Engine(EngineError::Inconsistent(e)))
+    }
+}
+
+/// Refuses, by name, a record this validator could not publish: the checks every node makes
+/// ([`check_record`]), as filed under this validator's own id, so another's is `Misfiled`.
+fn check_own_record(entry: &DhtEntry, config: &EngineConfig) -> Result<(), NodeFault> {
+    let key = validator_record_key(&config.me);
+    check_record(
+        &key,
+        &entry.encode(),
+        config.set.network(),
+        Some(&config.set),
+    )
+    .map(|_| ())
+    .map_err(|refusal| NodeFault::Record(refusal.to_string()))
+}
+
+/// Publishes the validator's record: every [`RECORD_RETRY`] until a peer takes it, then every
+/// [`RECORD_REPUBLISH`]. The same signed entry each time, which the network allows (a record
+/// supersedes an identical one). Ends when the network node stops.
+async fn publish_record(node: NodeHandle, entry: DhtEntry) {
+    loop {
+        let wait = match node.put_record(entry.clone()).await {
+            Ok(()) => RECORD_REPUBLISH,
+            Err(NodeError::Stopped) => return,
+            // No peer yet, or none answered: soon again.
+            Err(_) => RECORD_RETRY,
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The engine's clock from tokio's and the system's.
@@ -406,6 +483,9 @@ where
                         let parameters = self.engine.ledger().parameters();
                         let _ = reply.send(parameters.map_err(|e| e.to_string()));
                     }
+                    Some(Command::Snapshot(reply)) => {
+                        let _ = reply.send(self.snapshot());
+                    }
                     Some(Command::Stop) | None => break,
                 },
                 event = events.recv() => match event {
@@ -429,6 +509,18 @@ where
             signer,
             store,
         })
+    }
+
+    /// The ledger's state at the tip and the tip's certificate (see [`Client::snapshot`]).
+    fn snapshot(&self) -> Result<Option<CertifiedSnapshot>, String> {
+        let Some(commit) = self.engine.tip_commit() else {
+            return Ok(None);
+        };
+        let snapshot = Snapshot::export(self.engine.ledger().store()).map_err(|e| e.to_string())?;
+        Ok(Some(CertifiedSnapshot {
+            snapshot,
+            commit: commit.clone(),
+        }))
     }
 
     fn event(&mut self, event: NodeEvent) -> Result<(), NodeFault> {

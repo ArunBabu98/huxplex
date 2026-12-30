@@ -1,5 +1,6 @@
-//! `hux-node`: a Huxplex validator and its offline tools — **G7 · S8**
-//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D9, D19; ADR-0027 §6, §7).
+//! `hux-node`: a Huxplex validator or follower, and its offline tools — **G7 · S8, S10**
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D9, D10, D19, D21; ADR-0027
+//! §6, §7).
 //!
 //! ```text
 //! hux-node keys new  --dir DIR
@@ -7,10 +8,12 @@
 //! hux-node keys vote --dir DIR --epoch N --out FILE
 //! hux-node keys load --out FILE
 //! hux-node register  --dir DIR --network NET --chain NAME --epoch-heights H --epochs K --out FILE
+//! hux-node record    --dir DIR --network NET --address ADDR --out FILE
 //! hux-node genesis   --network NET --chain NAME --epoch-heights H --registrations FILE,…
 //!                    --load-key FILE --out DIR [--bond HUX] [--gas-price P] [--coins N]
 //!                    [--coin-value HUX] [--time-ms MS]
 //! hux-node run       --config FILE
+//! hux-node restore   --config FILE --snapshot FILE
 //! hux-node load      --genesis FILE --network NET --key FILE --count N --to ADDR,…
 //! ```
 //!
@@ -23,6 +26,10 @@
 //! - `keys load` writes a fresh load key's seed: the key a devnet's load coins belong to.
 //! - `register` writes the validator's registration (its canonical bytes), signed with the
 //!   identity key, for `genesis` and for `hux-signer`.
+//! - `record` writes the validator's record (G7 · S10, D21): its transport identity and ADDR,
+//!   the QUIC address it listens on, signed with its `Transaction` key, which never leaves this
+//!   machine. The node publishes it (`record` in its configuration), so a node joining finds it.
+//!   Its sequence number is the time in microseconds, so a record written later supersedes it.
 //! - `genesis` writes `spec.bin` (the chain spec) and `genesis.bin` (the genesis file) into
 //!   DIR from the registrations: every validator bonded, the parameters in state pricing gas,
 //!   and the load key's coins ([`hux_node::tool::genesis`]).
@@ -33,7 +40,14 @@
 //!   and genesis, the stores in its data directory, its transport seed, and the socket of its
 //!   `hux-signer`, which it need not find up: an absent signer costs votes, never the node
 //!   (D18). It prints `ready peer <id> listen <addr> http <addr>` on stdout once it serves, a
-//!   status line on stderr every 10 s, and stops gracefully on SIGTERM or SIGINT.
+//!   status line on stderr every 10 s, and stops gracefully on SIGTERM or SIGINT. With
+//!   `role = "follower"` it runs a follower instead ([`hux_node::follower`], D21): the same
+//!   ledger, routes and lines, no signer, no vote.
+//! - `restore` fills a follower's empty data directory from a certified snapshot
+//!   (`GET /snapshot` of a running validator; [`hux_node::snapshot`]), offline: the snapshot's
+//!   certificate must verify against the chain spec's validators and its state must be its
+//!   block's, or nothing is restored. `run` then follows from that block. A validator's ledger
+//!   is not restored: its history starts at genesis.
 //! - `load` builds `--count` payments of the load key's genesis coins and posts each to the
 //!   next of the nodes' HTTP addresses in turn, printing each id. It fails if any is refused.
 //!
@@ -54,10 +68,13 @@ use std::{
 
 use hux_consensus::ValidatorSet;
 use hux_crypto::{context::Network, entropy::fresh_secret};
+use hux_network::message::DhtEntry;
 use hux_node::{
     Caps, ConsensusStore, EngineConfig, Timeouts, Validator, ValidatorConfig,
-    config::NodeConfig,
+    config::{NodeConfig, Role},
+    follower::{FollowTiming, Follower, FollowerConfig},
     http,
+    snapshot::{CertifiedSnapshot, MAX_CERTIFIED_SNAPSHOT_LEN},
     tool::{
         self, ToolError,
         genesis::{self as genesis_tool, Recipe},
@@ -65,11 +82,16 @@ use hux_node::{
     },
 };
 use hux_signer::RemoteSigner;
-use hux_state::{ledger::Ledger, params::LedgerParams, store::redb::RedbStore};
+use hux_state::{
+    ledger::{GenesisConfig, Ledger},
+    params::LedgerParams,
+    store::redb::RedbStore,
+};
 use hux_types::{
     codec::Codec,
     consensus::{ChainName, ChainSpec, ValidatorRegistration},
 };
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   hux-node keys new  --dir DIR
@@ -77,10 +99,12 @@ const USAGE: &str = "usage:
   hux-node keys vote --dir DIR --epoch N --out FILE
   hux-node keys load --out FILE
   hux-node register  --dir DIR --network NET --chain NAME --epoch-heights H --epochs K --out FILE
+  hux-node record    --dir DIR --network NET --address ADDR --out FILE
   hux-node genesis   --network NET --chain NAME --epoch-heights H --registrations FILE,...
                      --load-key FILE --out DIR [--bond HUX] [--gas-price P] [--coins N]
                      [--coin-value HUX] [--time-ms MS]
   hux-node run       --config FILE
+  hux-node restore   --config FILE --snapshot FILE
   hux-node load      --genesis FILE --network NET --key FILE --count N --to ADDR,...";
 
 /// The devnet's defaults for `genesis`'s optional options.
@@ -147,7 +171,13 @@ fn command(args: &[String]) -> Result<(), Failure> {
             ],
             &["bond", "gas-price", "coins", "coin-value", "time-ms"],
         )?),
+        ["record", rest @ ..] => record(&Options::parse(
+            rest,
+            &["dir", "network", "address", "out"],
+            &[],
+        )?),
         ["run", rest @ ..] => run(&Options::parse(rest, &["config"], &[])?),
+        ["restore", rest @ ..] => restore(&Options::parse(rest, &["config", "snapshot"], &[])?),
         ["load", rest @ ..] => load(&Options::parse(
             rest,
             &["genesis", "network", "key", "count", "to"],
@@ -271,6 +301,23 @@ fn register(options: &Options) -> Result<(), Failure> {
     ))
 }
 
+fn record(options: &Options) -> Result<(), Failure> {
+    let address: SocketAddr = options.get("address").parse().map_err(|_| {
+        Failure::Usage(format!(
+            "`--address {}`: not an address",
+            options.get("address")
+        ))
+    })?;
+    // Microseconds since the epoch: a record written later has the higher sequence number,
+    // which is the one every node keeps.
+    let seq = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+    let (entry, id) = keys::record(&options.path("dir"), options.network()?, address, seq)?;
+    tool::write_new(&options.path("out"), &entry.encode(), false)?;
+    say(&format!("record validator {} seq {seq}", hex::encode(id.0)))
+}
+
 fn genesis(options: &Options) -> Result<(), Failure> {
     let registrations = options
         .get("registrations")
@@ -314,9 +361,22 @@ fn genesis(options: &Options) -> Result<(), Failure> {
 
 // ─── Online: run, load ───────────────────────────────────────────────────────────────────────
 
-fn run(options: &Options) -> Result<(), Failure> {
-    let failed = |what: &str, e: &dyn std::fmt::Display| Failure::Failed(format!("{what}: {e}"));
-    let config = NodeConfig::read(&options.path("config")).map_err(|e| failed("config", &e))?;
+/// What every node of the chain reads: its validators and its genesis, checked against each
+/// other and the configuration.
+struct Chain {
+    set: Arc<ValidatorSet>,
+    genesis: GenesisConfig,
+    params: LedgerParams,
+}
+
+/// Formats a failure of `what`.
+fn failed(what: &str, e: &dyn std::fmt::Display) -> Failure {
+    Failure::Failed(format!("{what}: {e}"))
+}
+
+/// Reads the chain spec and genesis the configuration names, refusing either if it is for
+/// another network or chain.
+fn chain(config: &NodeConfig) -> Result<Chain, Failure> {
     let spec = ChainSpec::decode(&tool::read(&config.spec)?)
         .map_err(|e| failed(&config.spec.display().to_string(), &e))?;
     if spec.network() != config.network {
@@ -333,9 +393,73 @@ fn run(options: &Options) -> Result<(), Failure> {
             "the genesis is for another chain spec".into(),
         ));
     }
-    let transport_seed = keys::read_secret::<32>(&config.transport_seed)?;
-    let peer = keys::peer_id(&transport_seed)?;
     let set = Arc::new(ValidatorSet::from_spec(spec).map_err(|e| failed("the chain spec", &e))?);
+    Ok(Chain {
+        set,
+        genesis,
+        params: LedgerParams::devnet(config.network),
+    })
+}
+
+/// Opens the ledger's store in the configuration's data directory, creating the directory,
+/// owner-only, if it is not there.
+fn open_store(config: &NodeConfig) -> Result<RedbStore, Failure> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config.data)
+        .map_err(|e| failed(&config.data.display().to_string(), &e))?;
+    RedbStore::open(config.data.join("ledger.redb")).map_err(|e| failed("the ledger", &e))
+}
+
+/// Opens the ledger in the configuration's data directory ([`open_store`]).
+fn open_ledger(config: &NodeConfig, params: LedgerParams) -> Result<Ledger<RedbStore>, Failure> {
+    Ok(Ledger::open(open_store(config)?, params))
+}
+
+/// A multi-threaded runtime for `run`.
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| failed("the runtime", &e))
+}
+
+fn run(options: &Options) -> Result<(), Failure> {
+    let config = NodeConfig::read(&options.path("config")).map_err(|e| failed("config", &e))?;
+    let chain = chain(&config)?;
+    let transport_seed = keys::read_secret::<32>(&config.transport_seed)?;
+    match config.role.clone() {
+        Role::Validator {
+            signer_socket,
+            signer_timeout,
+            record,
+        } => run_validator(
+            config,
+            chain,
+            transport_seed,
+            signer_socket,
+            signer_timeout,
+            record,
+        ),
+        Role::Follower => run_follower(config, chain, transport_seed),
+    }
+}
+
+fn run_validator(
+    config: NodeConfig,
+    chain: Chain,
+    transport_seed: Zeroizing<[u8; 32]>,
+    signer_socket: PathBuf,
+    signer_timeout: Duration,
+    record: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let Chain {
+        set,
+        genesis,
+        params,
+    } = chain;
+    let peer = keys::peer_id(&transport_seed)?;
     // The validator is the one whose registration binds this transport identity.
     let me = *set
         .ids()
@@ -350,29 +474,23 @@ fn run(options: &Options) -> Result<(), Failure> {
                 peer.to_hex()
             ))
         })?;
+    // Read here, checked by `Validator::start` against the registration (D21).
+    let record = match record {
+        Some(path) => Some(
+            DhtEntry::decode(&tool::read(&path)?)
+                .map_err(|e| failed(&path.display().to_string(), &e))?,
+        ),
+        None => None,
+    };
 
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&config.data)
-        .map_err(|e| failed(&config.data.display().to_string(), &e))?;
-    let params = LedgerParams::devnet(config.network);
-    let ledger = Ledger::open(
-        RedbStore::open(config.data.join("ledger.redb")).map_err(|e| failed("the ledger", &e))?,
-        params,
-    );
+    let ledger = open_ledger(&config, params)?;
     let store = ConsensusStore::open(
         config.data.join("consensus.redb"),
         config.network,
         set.spec_id(),
     )
     .map_err(|e| failed("the consensus store", &e))?;
-    let signer = RemoteSigner::new(
-        config.signer_socket.clone(),
-        config.network,
-        me,
-        config.signer_timeout,
-    );
+    let signer = RemoteSigner::new(signer_socket, config.network, me, signer_timeout);
     let engine = EngineConfig {
         set,
         me,
@@ -383,12 +501,121 @@ fn run(options: &Options) -> Result<(), Failure> {
     };
     let mut validator_config = ValidatorConfig::new(engine, transport_seed, config.listen);
     validator_config.bootstrap = config.bootstrap.clone();
+    validator_config.record = record;
+    runtime()?.block_on(serve(config, validator_config, ledger, signer, store))
+}
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| failed("the runtime", &e))?;
-    runtime.block_on(serve(config, validator_config, ledger, signer, store))
+fn run_follower(
+    config: NodeConfig,
+    chain: Chain,
+    transport_seed: Zeroizing<[u8; 32]>,
+) -> Result<(), Failure> {
+    let ledger = open_ledger(&config, chain.params)?;
+    let follower_config = FollowerConfig {
+        set: chain.set,
+        genesis: chain.genesis,
+        params: chain.params,
+        transport_seed,
+        listen: config.listen,
+        bootstrap: config.bootstrap.clone(),
+        heartbeat: Duration::from_secs(1),
+        timing: FollowTiming::DEVNET,
+    };
+    runtime()?.block_on(follow(config, follower_config, ledger))
+}
+
+/// Runs the follower and its HTTP routes until a signal or a fault stops it.
+async fn follow(
+    config: NodeConfig,
+    follower_config: FollowerConfig,
+    ledger: Ledger<RedbStore>,
+) -> Result<(), Failure> {
+    let follower = Follower::start(follower_config, ledger)
+        .await
+        .map_err(|e| failed("starting", &e))?;
+    let listener = tokio::net::TcpListener::bind(config.http)
+        .await
+        .map_err(|e| failed(&format!("http {}", config.http), &e))?;
+    let http_addr = listener.local_addr().map_err(|e| failed("http", &e))?;
+    let routes = tokio::spawn(http::serve(listener, follower.client()));
+    say(&format!(
+        "ready peer {} listen {} http {http_addr}",
+        follower.peer_id().to_hex(),
+        follower.listen_addr()
+    ))?;
+    let mut status = follower.status();
+    let started = Instant::now();
+    until_stopped(&mut status, || {
+        let s = status_line(&follower.client().status());
+        eprintln!("hux-node: {:>7.0}s {s}", started.elapsed().as_secs_f64());
+    })
+    .await?;
+    routes.abort();
+    follower
+        .stop()
+        .await
+        .map_err(|e| failed("the follower", &e))?;
+    eprintln!("hux-node: stopped");
+    Ok(())
+}
+
+/// A follower's status line on stderr.
+fn status_line(s: &hux_node::follower::FollowerStatus) -> String {
+    format!(
+        "follower height {} validators_found {} catch_ups {} applied {}",
+        s.tip.height, s.validators_found, s.catch_ups, s.applied
+    )
+}
+
+/// Waits for SIGTERM, SIGINT, or the node's task to end (its status channel closed, which only
+/// a fault does), calling `report` every [`REPORT_EVERY`] meanwhile.
+async fn until_stopped<T>(
+    status: &mut tokio::sync::watch::Receiver<T>,
+    mut report: impl FnMut(),
+) -> Result<(), Failure> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| failed("SIGTERM", &e))?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| failed("SIGINT", &e))?;
+    let mut every = tokio::time::interval(REPORT_EVERY);
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            changed = status.changed() => if changed.is_err() { return Ok(()) },
+            _ = every.tick() => report(),
+        }
+    }
+}
+
+fn restore(options: &Options) -> Result<(), Failure> {
+    let config = NodeConfig::read(&options.path("config")).map_err(|e| failed("config", &e))?;
+    if config.role != Role::Follower {
+        return Err(Failure::Failed(
+            "restore fills a follower's ledger; a validator's history starts at genesis".into(),
+        ));
+    }
+    let chain = chain(&config)?;
+    let path = options.path("snapshot");
+    let name = path.display().to_string();
+    // Bounded before it is read: a file past the bound is refused, not loaded.
+    let len = fs::metadata(&path).map_err(|e| failed(&name, &e))?.len();
+    if len > MAX_CERTIFIED_SNAPSHOT_LEN as u64 {
+        return Err(Failure::Failed(format!(
+            "{name} is {len} bytes; a certified snapshot holds at most {MAX_CERTIFIED_SNAPSHOT_LEN}"
+        )));
+    }
+    let snapshot = CertifiedSnapshot::decode(&tool::read(&path)?).map_err(|e| failed(&name, &e))?;
+    // G3's restore refuses a store that holds anything: a ledger is never overwritten.
+    let mut store = open_store(&config)?;
+    let header = snapshot
+        .restore(&chain.set, &mut store)
+        .map_err(|e| failed(&name, &e))?;
+    say(&format!(
+        "restored height {} block {} state_root {}",
+        header.height,
+        hex::encode(header.id().0),
+        hex::encode(header.state_root)
+    ))
 }
 
 /// Runs the validator and its HTTP routes until a signal or a fault stops it.
@@ -399,8 +626,6 @@ async fn serve(
     signer: RemoteSigner,
     store: ConsensusStore,
 ) -> Result<(), Failure> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let failed = |what: &str, e: &dyn std::fmt::Display| Failure::Failed(format!("{what}: {e}"));
     let validator = Validator::start(validator_config, ledger, signer, store)
         .await
         .map_err(|e| failed("starting", &e))?;
@@ -415,35 +640,25 @@ async fn serve(
         validator.listen_addr()
     ))?;
 
-    let mut terminate = signal(SignalKind::terminate()).map_err(|e| failed("SIGTERM", &e))?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| failed("SIGINT", &e))?;
     let mut status = validator.status();
-    let mut report = tokio::time::interval(REPORT_EVERY);
     let started = Instant::now();
-    loop {
-        tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            // The status's sender is the validator's task: closed, the task has ended, which
-            // only a fault does; `stop` below returns it.
-            changed = status.changed() => if changed.is_err() { break },
-            _ = report.tick() => {
-                let s = status.borrow().clone();
-                eprintln!(
-                    "hux-node: {:>7.0}s height {} round {} mempool {} evidence {} \
-                     signer_unreachable {} unsigned {} catch_ups {}",
-                    started.elapsed().as_secs_f64(),
-                    s.tip.height,
-                    s.round.map_or("none".to_string(), |r| r.to_string()),
-                    s.mempool,
-                    s.evidence,
-                    s.signer_unreachable,
-                    s.unsigned,
-                    s.catch_ups,
-                );
-            }
-        }
-    }
+    let client = validator.client();
+    until_stopped(&mut status, || {
+        let s = client.status();
+        eprintln!(
+            "hux-node: {:>7.0}s height {} round {} mempool {} evidence {} \
+             signer_unreachable {} unsigned {} catch_ups {}",
+            started.elapsed().as_secs_f64(),
+            s.tip.height,
+            s.round.map_or("none".to_string(), |r| r.to_string()),
+            s.mempool,
+            s.evidence,
+            s.signer_unreachable,
+            s.unsigned,
+            s.catch_ups,
+        );
+    })
+    .await?;
     routes.abort();
     validator
         .stop()

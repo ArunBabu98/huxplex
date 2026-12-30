@@ -152,7 +152,10 @@ Multi-shard frontiers remain HRM §9's.
 - **The identity key gets its HD path** (open item 3): a 48-byte SLH-DSA seed derived from the
   master seed, at a path the cryptography spec will fix.
 - **A registration binds one `Transaction` key** (open item 1). That key signs parameter votes
-  (§4) and the validator's DHT records.
+  (§4) and the validator's DHT records. (*The records are built at S10: keyed by the
+  `ValidatorId`, naming the registered transport identity and an address, signed offline and
+  published by the node, refused by every node when signed by any other key; they are how a
+  follower finds the validators. The plan's D21, the owner's three decisions; wire spec §4.*)
   - This adds a registration field, so the registration's layout and golden vector change, and
     so does every chain-spec hash built on it. The devnet's chain is new, so nothing deployed
     moves.

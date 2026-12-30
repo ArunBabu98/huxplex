@@ -1,5 +1,6 @@
-//! **G7 · S8** — the binary's offline tools ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md)
-//! D7, D9, D19): what `hux-node keys`, `register`, `genesis` and `load` make, checked directly.
+//! **G7 · S8, S10** — the binary's offline tools ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md)
+//! D7, D9, D19, D21): what `hux-node keys`, `register`, `record`, `genesis` and `load` make,
+//! checked directly.
 //!
 //! | What must hold | Test |
 //! |---|---|
@@ -8,6 +9,7 @@
 //! | the devnet genesis bonds every validator, keeps the parameters in state at its gas price, gives the load key its coins, and commits its chain spec; its file round-trips and refuses other bytes | `the_devnet_genesis_carries_the_economy_and_its_file_round_trips` |
 //! | each load payment spends one load coin and pays exactly its fee; a ledger at that genesis admits every one, and refuses a second spend; more payments than coins are refused | `load_payments_are_admitted_once_each` |
 //! | a payment never creates a coin genesis holds, even when gas is free and the fee takes nothing from the coin | `a_payment_never_creates_a_coin_genesis_holds` |
+//! | **S10**: a validator's record, signed offline, is one every node holds: filed under its id, signed by its registered `Transaction` key, naming its transport identity and address; another validator's keys cannot sign one in its name, and the record is for its network alone | `a_validator_record_is_signed_by_the_key_its_registration_binds` |
 
 mod common;
 
@@ -16,6 +18,9 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use common::TempDir;
 use hux_consensus::ValidatorSet;
 use hux_crypto::context::Network;
+use hux_network::record::{
+    RecordKind, RecordRefusal, ValidatorAddress, check_record, validator_record_key,
+};
 use hux_node::{
     Caps, Mempool, Refusal,
     authority::SetAuthority,
@@ -250,4 +255,63 @@ fn a_payment_never_creates_a_coin_genesis_holds() {
             );
         }
     }
+}
+
+#[test]
+fn a_validator_record_is_signed_by_the_key_its_registration_binds() {
+    let dir = TempDir::new("tool-record");
+    let registrations = validators(dir.path(), 4);
+    let load_key = keys::load_keypair(&hux_crypto::entropy::fresh_secret()).unwrap();
+    let (spec, _) = genesis::make(recipe(registrations.clone(), &load_key)).unwrap();
+    let set = ValidatorSet::from_spec(spec).unwrap();
+    let address = "127.0.0.1:7101".parse().unwrap();
+
+    // Validator 1's record: filed under its id, which the tool reports, and held by any node
+    // that holds the set, naming the registered transport identity at the given address.
+    let (entry, id) = keys::record(&dir.path().join("v1"), NET, address, 7).unwrap();
+    assert_eq!(id, registrations[1].validator_id());
+    assert_eq!(entry.key, validator_record_key(&id));
+    assert_eq!(entry.seq, 7);
+    let (_, kind) = check_record(&entry.key, &entry.encode(), NET, Some(&set)).unwrap();
+    let transport =
+        keys::peer_id(&keys::read_secret(&dir.path().join("v1").join(keys::TRANSPORT)).unwrap())
+            .unwrap();
+    assert_eq!(
+        kind,
+        RecordKind::Validator(
+            id,
+            ValidatorAddress {
+                peer: transport,
+                address
+            }
+        )
+    );
+    assert_eq!(transport.id, registrations[1].terms().transport);
+
+    // Validator 2's keys sign a record, then file it under validator 1's id: refused, by name.
+    let (forged, _) = keys::record(&dir.path().join("v2"), NET, address, 8).unwrap();
+    let misfiled = hux_network::message::DhtEntry::sign_with_seq(
+        &keygen::transaction_keypair(
+            &keygen::transaction_seed(
+                &keys::master(&dir.path().join("v2")).unwrap(),
+                keys::CHAIN_INDEX,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        validator_record_key(&id),
+        forged.value.clone(),
+        8,
+        NET.as_str(),
+    )
+    .unwrap();
+    assert_eq!(
+        check_record(&misfiled.key, &misfiled.encode(), NET, Some(&set)).unwrap_err(),
+        RecordRefusal::NotTheRegisteredKey
+    );
+    // For its network alone.
+    assert_eq!(
+        check_record(&entry.key, &entry.encode(), Network::Mainnet, Some(&set)).unwrap_err(),
+        RecordRefusal::WrongNetwork
+    );
 }

@@ -130,6 +130,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_validator_address"
+path = "fuzz_targets/decode_validator_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_certified_snapshot"
+path = "fuzz_targets/decode_certified_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode_validator_registration"
 path = "fuzz_targets/decode_validator_registration.rs"
 test = false

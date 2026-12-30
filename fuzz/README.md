@@ -40,6 +40,8 @@ decoder has no target.
 | `decode_consensus_message` | `hux_types::consensus::ConsensusMessage` (G6 · S5) | `…/consensus/consensus_proposal_v1.hex` |
 | `decode_block_request` | `hux_types::consensus::BlockRequest` (G6 · S5) | `…/consensus/block_request_committed_v1.hex` |
 | `decode_block_response` | `hux_types::consensus::BlockResponse` (G6 · S5) | `…/consensus/block_response_committed_v1.hex` |
+| `decode_validator_address` | `hux_network::record::ValidatorAddress`, a validator record's value (G7 · S10) | `…/wire/validator_address_v1.hex` |
+| `decode_certified_snapshot` | `hux_node::snapshot::CertifiedSnapshot`, `GET /snapshot`'s answer (G7 · S10) | `crates/hux-node/tests/golden/certified_snapshot_v1.hex` |
 
 **The property** (defined once, in [`src/lib.rs`](src/lib.rs)):
 
