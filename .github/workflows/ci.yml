@@ -34,10 +34,12 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   layering:
-    name: static gates (layering, arch portability)
+    name: static gates (layering, arch portability, critical path)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Only G7-T5 needs it: `cargo metadata`, from rust-toolchain.toml.
+      - run: rustup show
       - name: Enforce the dependency rule
         # docs/10-development/repository-structure.md — a cycle is a build failure.
         run: ./scripts/check-layering.sh
@@ -53,6 +55,15 @@ jobs:
         # Pure bash. The fuzz job below proves the targets run; this proves none is missing —
         # a fuzz job that skips a decoder is exactly as green as one that covers it.
         run: ./scripts/fuzz.sh check
+      - name: G7-T5 — no agent-economy code on the consensus-critical path (G7 · S12, D13, D25)
+        # The action plan: "enforced in CI from this point forward". Every crate of our own
+        # reachable from hux-consensus, hux-state, hux-vm or hux-node must be on a closed list,
+        # and no package named for the agent economy (identity, visa, agent, intent, connector)
+        # may be reachable, bar a short allowlist of third-party packages with their reasons.
+        # It follows what ships (normal and build dependencies, every feature on). Its self-test
+        # runs first: throwaway workspaces through the real `cargo metadata`, each seeded
+        # violation refused by its rule, so a green step is a check that can still fail.
+        run: ./scripts/check-critical-path.sh
 
   test:
     name: test (${{ matrix.arch }})
@@ -111,6 +122,15 @@ jobs:
         # a crash-restart each minute, with signing keys rotating every few seconds. G6-T5 and the
         # soak print what this runner measured.
         run: ./scripts/g6-gate.sh 2 300
+      - name: G7 gate suite — G7-E1…E4, G7-T2, G7-T3 and the steps' tests by name (G7 · S12)
+        # As the G6 step: a row for every `fn g7_` the tests define, counts held in both
+        # directions. The economy's gates run in the ledger and in the engine, deterministic,
+        # once; their live halves (four validators over QUIC on localhost) and the process tests
+        # (the hux-node and hux-signer binaries started, killed and restarted: a devnet from
+        # nothing, a follower from genesis and from a certified snapshot) run twice, because a
+        # slower runner moves where the timeouts land. The golden vectors are the same bytes on
+        # every runner. G7-T5 is a static gate; the 24-hour soak (G7-T1) runs locally (S13).
+        run: ./scripts/g7-gate.sh 2
       - name: Self-verifying walkthroughs
         run: |
           cargo run -q -p hux-crypto  --example crypto_walkthrough

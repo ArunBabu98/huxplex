@@ -296,6 +296,20 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     fixes; with D24, devnet 15 of 15, and 15 of 15 beside 8 burners, and the follower suite 15 of 15 beside them. Mutation: 18 runs of 16 faults, one at a time, all caught (one
     by the compiler); five on D22's filter, ten on D23, one on D24 (the report never published
     after a catch-up, caught by G7-T2). Workspace: 848 passed · 0 failed · 64 ignored locally.
+- **S12 · the gate suite and CI** (D13, D25, the owner's four decisions):
+  - **G7-T5, `scripts/check-critical-path.sh`**, a step of the static gates from now on: no
+    agent-economy code on the consensus-critical path. From `hux-consensus`, `hux-state`,
+    `hux-vm` and `hux-node`, following what ships (normal and build dependencies, every target,
+    every feature on), every crate of our own must be on a closed list (today's eight), and no
+    package named for the agent economy (`identity`, `visa`, `agent`, `intent`, `connector`) may
+    be reachable, bar third-party packages allowed by exact name with a reason
+    (`libp2p-identity`, libp2p's transport peer keys, which the words alone had refused). A root
+    missing fails. Its self-test runs first, every time: eleven throwaway workspaces through the
+    real `cargo metadata`, each seeded violation refused by its own rule and the clean ones
+    passed; eight mutants of the audit, all caught.
+  - **`scripts/g7-gate.sh`**, a step of the test matrix: a row for every `fn g7_` (21 rows, 24
+    tests, five crates), counts held in both directions as `g6-gate.sh`; the live and process
+    tests twice per runner. The static-gates job installs the toolchain for `cargo metadata`.
 
 #### Changed
 - **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
