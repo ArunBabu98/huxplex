@@ -28,7 +28,7 @@
 |---|---|
 | Layouts: `Vote`, `QuorumCertificate` (frozen at G2b), `ValidatorRegistration`, `ChainSpec`, `Evidence`, `ProposalEnvelope`, `ConsensusMessage`, `BlockRequest`, `BlockResponse` | [`hux-types/src/consensus/`](../../crates/hux-types/src/consensus/) (`vote.rs`, `validator.rs`, `evidence.rs`, `message.rs`); golden vectors in `hux-types/tests/consensus/` |
 | The validator set, verification of votes, certificates, proposals and evidence, the message pipeline, the core | [`hux-consensus/src/`](../../crates/hux-consensus/src/) (`set.rs`, `qc.rs`, `pipeline.rs`, `keeper.rs`, `machine.rs`) |
-| The signer and its guard | [`hux-signer/src/`](../../crates/hux-signer/src/) (`guard.rs`, `store.rs`, `keygen.rs`) |
+| The signer and its guard; the signer as a process: its socket protocol, server, client and binary | [`hux-signer/src/`](../../crates/hux-signer/src/) (`guard.rs`, `store.rs`, `keygen.rs`; `wire.rs`, `server.rs`, `client.rs`, `main.rs`) |
 | The node: engine, driver, consensus store, mempool, metrics | [`hux-node/src/`](../../crates/hux-node/src/) (`engine.rs`, `node.rs`, `store.rs`, `mempool.rs`, `metrics.rs`) |
 | The consensus topic and the block protocol | [`hux-network/src/`](../../crates/hux-network/src/) (`block.rs`, `sync.rs`, `node.rs`) |
 
@@ -317,6 +317,7 @@ Timeouts are node configuration, local timers, never consensus data (D8, D9):
 | catch-up retry (§9.4) | fixed | 1 s |
 | one catch-up request (§9.4, D36) | fixed | 10 s |
 | one body fetch (§9.2, D39) | fixed | 10 s |
+| asking an absent signer again (§8.1, G7 · S7 D18; `SIGNER_RETRY`) | fixed | 250 ms |
 
 - **Empty blocks are produced** (D14): after `timeout_commit` the leader proposes whatever the
   mempool holds, possibly nothing.
@@ -380,11 +381,54 @@ retired key is refused.
 **Store:** its own redb file, format `huxplex-signer/1`, each write one transaction with
 immediate durability. Tables: `votes` by slot (the last two heights signed; the newest is the
 high-water mark), `counts` per epoch, `keys` (seeds of imported, unretired epochs), `meta`
-(format, network, registration). A store is bound to one registration and network. In v1 the
-signer runs in the node's process, behind a trait (`sign`, `signed_at`); a remote signer is a
-later implementation of the same trait (§13). G6-T3 kills a signer process with SIGKILL at
-random points of a seeded stream of requests, and checks that no slot was ever answered with
-two votes, every acknowledged vote survived, and the counts are exact.
+(format, network, registration). A store is bound to one registration and network. G6-T3 kills
+a signer process with SIGKILL at random points of a seeded stream of requests, and checks that no
+slot was ever answered with two votes, every acknowledged vote survived, and the counts are exact.
+
+### 8.1 The signer as a process (G7 · S7, plan D18)
+
+The node holds no vote key: the signer runs as `hux-signer run`, a process of its own, and the
+node reaches it through a client implementing the same trait (`sign`, `signed_at`). Seeds enter
+the log offline, by `hux-signer import`; `run` reads no key file.
+
+**Access.** The socket is `signer.sock` in a directory the signer creates with mode 0700, or
+refuses if any other user may enter it; the socket itself is 0600 and owned by the directory's
+owner. One connection is served at a time; a second is answered `Busy` and closed.
+
+**Frames.** Each message is a 4-byte big-endian length, then that many bytes of the canonical
+encoding. The length is checked before anything is allocated: at most 1 KiB for a request and
+16 MiB for an answer.
+
+**Conversation.** The client sends `Hello { version, network, voter }` first. The signer answers
+`Hello { voter }`, or `Mismatch` with the reason (protocol version 1, the network code, the
+validator) and closes. Then:
+
+- `Sign { height, round, phase, block_id }` is answered with a `Vote` or an error;
+- `SignedAt { height }` is answered with `Votes`.
+
+Each is answered by the guard exactly as in the node's process (§8): order, refusals and
+write-ahead. Errors name the refusal, an unregistered or retired epoch, a crypto failure, an answer
+too long for a frame, or a failure. Any malformed frame, or a second `Hello`, ends the connection
+and never the signer. A failure of the signer's own log ends the signer.
+
+**The client** waits at most 2 s for an answer. It refuses any vote that does not name its own
+validator, the slot asked and the block asked. Losing the connection, `Busy`, a timeout or a
+remote failure is `Unavailable`. A signer for another validator is `WrongStore`, and stops the
+engine.
+
+**The engine and an absent signer.** `Unavailable` delays the request, never the node:
+
+- a vote or proposal is asked for again every 250 ms while the core is at its height and round,
+  and dropped once the core has moved on. It is never skipped for good: the core has gone on as
+  if it were sent, and in Algorithm 1 no prevote or precommit timeout starts before a quorum of
+  votes is seen (§5), so a quorum that needs it would wait forever;
+- a height start is deferred, with the core cleared, and retried every 250 ms, since a core
+  started without the signer's memory of its height could vote against its own lock (§5.3);
+- a re-broadcast sends nothing until the next interval.
+
+Each unanswered request is counted in `Status.signer_unreachable`. The client reconnects on its
+next request. Asking again is safe: the guard judges each request as it would the first, and an
+identical request is answered with the stored vote.
 
 ## 9. The node
 
@@ -598,7 +642,10 @@ same constants on `x86_64`, `aarch64` Linux and `arm64` macOS.
 - **The DAG mempool and a 2-chain commit rule** (ADR-0004): a later consensus version, with its
   own ADR.
 - **LB-VRF leader election and PQ-SSLE**: round-robin in v1.
-- **A remote signer process**: the trait is ready; v1's signer is in-process.
+- **Signer access beyond one user**: the socket admits any process of the owning user while
+  the node is not connected (§8.1, D18), which could push the high-water mark ahead and keep the
+  validator from voting, never make it sign twice. Credentials checked on the socket, or a signer
+  on another machine, come after v1.
 - **Erasure-coded block propagation** (ADR-0020, reserved): bodies move by request.
 - **A written proof or model check** of the transcription: §7's tests are evidence, not proof;
   the formal treatment is tracked in [11-research](../11-research/).

@@ -9,6 +9,7 @@
 //! | G6-T3 | the leader crashes after signing its proposal, before anyone receives it, and restarts from its files | the others decide the block it signed; its signer holds one `PrePrepare` there | `g6_t3_a_leader_restarted_after_signing_proposes_the_same_block` |
 //! | G6-T4 | votes whose signatures do not hold: relabelled, moved, signed for another network or with another epoch's key | each is refused by name; the injectors pay for each, and a fourth offence bans | `g6_t4_forged_votes_are_refused_and_their_senders_banned` |
 //! | G7-E2 (G7 · S4) | G6-T1's two-faced validator, on a chain bonded at genesis | its evidence becomes a slash, committed once: its whole bond burns on every honest ledger, no honest bond does, and the chain goes on | `g7_e2_a_two_faced_validator_loses_its_bond` |
+//! | G7 · S7 | one validator of four signs through a signer served on a socket (plan D18), which stops for a while and then serves again | the node never faults: it counts the requests nobody answered and skips those votes; the chain goes on; served again, the same log signs again, and every ledger agrees | `g7_s7_a_validator_whose_signer_stops_loses_votes_not_its_node` |
 //! | G6-T5 | none: four validators with transactions, and an observing peer (S9, D31) | each validator's per-height block figures sum to a recount over its own ledger; what it published is what the observer recounts of it; every verification site is timed. Each validator's table and OpenMetrics text are printed | `g6_t5_the_cost_of_post_quantum_signatures_is_measured_and_recounted` |
 //!
 //! Tests wait on conditions, never on fixed sleeps, except where the property itself is about
@@ -23,9 +24,10 @@ use common::{
     BOND, Chain, FAST, FEE_COIN, NET, TempDir,
     adversary::{Adversary, Injector},
     live::{
-        Wire, addresses, assert_agree, briefs, disk_parts, highest, lowest_tip, memory_parts,
-        reach, start,
+        Custody, Wire, addresses, assert_agree, briefs, disk_parts, highest, lowest_tip,
+        memory_parts, reach, start, until,
     },
+    memory_ledger,
     observer::{KEY, Observer, SIG, Tally},
     pay_fee, payment, priced,
 };
@@ -34,8 +36,8 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::PeerState};
-use hux_node::{HeightCost, Refusal, Site, Timeouts, Validator};
-use hux_signer::{LocalSigner, VoteSigner};
+use hux_node::{HeightCost, Parts, Refusal, Site, Timeouts, Validator};
+use hux_signer::{LocalSigner, RemoteSigner, VoteSigner};
 use hux_state::{
     builder,
     fee::fee,
@@ -424,6 +426,103 @@ async fn g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter() {
         assert_eq!(seen, payments, "every payment committed");
         assert!(!committed.iter().any(|(_, tx)| tx.id() == stale.id()));
     }
+}
+
+// ─── G7 · S7: a signer that stops, live ──────────────────────────────────────────────────────
+
+/// The heights in `heights` at which `signer` holds a vote. A signer keeps only the last two
+/// heights it signed (consensus spec §8), so this sees its newest votes, not its history.
+fn signed_heights(signer: &LocalSigner, heights: std::ops::RangeInclusive<u64>) -> Vec<u64> {
+    heights
+        .filter(|&h| !signer.signed_at(h).unwrap().is_empty())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g7_s7_a_validator_whose_signer_stops_loses_votes_not_its_node() {
+    // Validators 0 to 2 sign from logs of their own; validator 3 through a socket, its signer
+    // on a thread of the test (as in a process of its own). The three are a quorum of four, so
+    // the chain need not wait for 3: what this shows is that 3 survives its signer's absence,
+    // and signs again from the same log once it is back.
+    const REMOTE: usize = 3;
+    let chain = Chain::new(4, "devnet-g7-s7");
+    let dirs: Vec<TempDir> = (0..4).map(|i| TempDir::new(&format!("s7-{i}"))).collect();
+    let wire = Wire::new();
+    let nodes = honest(&chain, &[0, 1, 2], &dirs, |_| FAST, &wire).await;
+    let custody_dir = dirs[REMOTE].path().join("s");
+    let custody = Custody::start(&custody_dir, chain.signer(REMOTE, dirs[REMOTE].path()));
+    let client = RemoteSigner::connect(
+        custody.socket(),
+        NET,
+        chain.keys[REMOTE].id,
+        hux_signer::client::DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+    let parts = Parts {
+        ledger: memory_ledger(),
+        signer: client,
+        store: chain.memory_store(),
+    };
+    let bootstrap = addresses(&nodes.iter().collect::<Vec<_>>());
+    let remote = start(&chain, REMOTE, parts, bootstrap, FAST, Some(wire.clone())).await;
+
+    // 1. Served: the remote validator follows the chain and signs through the socket.
+    reach(&remote, 4, Duration::from_secs(60)).await;
+    let signer = custody.stop();
+    // A validator votes at most one height above its tip.
+    let stopped_at = remote.status().borrow().tip.height;
+    assert!(
+        !signed_heights(&signer, 1..=stopped_at + 1).is_empty(),
+        "validator 3 never signed through its socket"
+    );
+
+    // 2. Not served: the chain goes on without its votes (the three are a quorum). The node
+    //    asks, is not answered, counts it, and does not fault.
+    for node in &nodes {
+        reach(node, stopped_at + 5, Duration::from_secs(60)).await;
+    }
+    until(
+        &remote,
+        Duration::from_secs(30),
+        "a request unanswered",
+        |s| s.signer_unreachable > 0,
+    )
+    .await;
+
+    // 3. Served again, from the same log: the client finds it on its next request, and the
+    //    validator signs again at heights decided after the restart.
+    let custody = Custody::start(&custody_dir, signer);
+    let restarted_at = highest(&nodes.iter().collect::<Vec<_>>());
+    let target = restarted_at + 5;
+    reach(&remote, target, Duration::from_secs(120)).await;
+    for node in &nodes {
+        reach(node, target, Duration::from_secs(60)).await;
+    }
+    let status = remote.status().borrow().clone();
+    assert_eq!(status.unsigned, 0, "the signer refused nothing: {status:?}");
+
+    // Validator 3 stops first, so its log's newest votes (the last two heights it signed) are
+    // read where it stood, and the three cannot go on deciding heights above them with it.
+    // A node that faulted would say so here, as its stop's error.
+    let parts = remote.stop().await.expect("validator 3 faulted");
+    let mut ledgers = vec![parts.ledger];
+    let signer = custody.stop();
+    let last = lowest_tip(&[&ledgers[0]]) + 1;
+    let after = signed_heights(&signer, restarted_at + 1..=last);
+    assert!(
+        !after.is_empty(),
+        "validator 3 never signed again after its signer came back (heights {}..={last}); \
+         stopped at {stopped_at}; its newest votes at {:?}; its last status: {status:#?}",
+        restarted_at + 1,
+        signed_heights(&signer, 1..=last),
+    );
+    for node in nodes {
+        ledgers.push(node.stop().await.unwrap().ledger);
+    }
+    let refs: Vec<_> = ledgers.iter().collect();
+    let tip = lowest_tip(&refs);
+    assert!(tip >= target);
+    assert_agree(&refs, tip);
 }
 
 // ─── G6-T2 ───────────────────────────────────────────────────────────────────────────────────

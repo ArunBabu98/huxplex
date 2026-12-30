@@ -102,6 +102,12 @@ pub enum SignerError {
     Backend(String),
     #[error("signing failed: {0}")]
     Crypto(String),
+    /// The signer process could not be reached, did not answer in time, or stopped (G7 · S7,
+    /// [`crate::client::RemoteSigner`]). Whether the request was recorded is unknown, and asking
+    /// again is safe: the identical request is answered with the vote already stored, never a
+    /// second one. The node skips the vote and asks again later (plan D18).
+    #[error("the signer is unreachable: {0}")]
+    Unavailable(String),
 }
 
 fn backend(error: impl std::fmt::Display) -> SignerError {

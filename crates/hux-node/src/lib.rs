@@ -16,6 +16,7 @@
 //! | G7 · S4 · the chain's authority over its validator set; slashing evidence; a regressing proposal made evidence | [`authority`], [`engine`] |
 //! | G7 · S5 · a quorum signer's `Transaction` key from the set; the mempool under the parameters in force | [`authority`], [`mempool`] |
 //! | G7 · S6 · slashes and parameter changes outside the mempool's caps and proposed first; the fee a floor, not a priority; the parameters in force read from a running validator | [`mempool`], [`node`] |
+//! | G7 · S7 · a signer in a process of its own that may not answer: the vote, re-broadcast or height start skipped and counted, never the node (D18) | [`engine`] |
 
 pub mod authority;
 pub mod engine;

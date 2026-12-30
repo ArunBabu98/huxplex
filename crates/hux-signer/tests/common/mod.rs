@@ -5,6 +5,9 @@
 
 #![allow(dead_code)] // Each test binary uses its own part of the fixture.
 
+/// G6-T3's checks and request stream, shared by the in-process and the process crash tests.
+pub mod g6t3;
+
 use std::{
     fs,
     path::{Path, PathBuf},

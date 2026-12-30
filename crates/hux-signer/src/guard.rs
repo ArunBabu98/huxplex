@@ -40,8 +40,9 @@ use hux_types::consensus::{BlockId, VotePhase};
 /// epoch's key takes over, rather than give an attacker more than ADR-0014 allows.
 pub const SIGNATURE_CAP: u64 = 50_000;
 
-/// A vote's position: `(height, round, phase)`, ordered as signed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A vote's position: `(height, round, phase)`, ordered as signed. Serializable so that a
+/// refusal naming it crosses the signer's wire intact (G7 · S7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Slot {
     pub height: u64,
     pub round: u32,
@@ -75,8 +76,9 @@ impl PartialOrd for Slot {
     }
 }
 
-/// Why the signer will not sign. Each is a distinct, named refusal.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+/// Why the signer will not sign. Each is a distinct, named refusal, and crosses the signer's
+/// wire as itself (G7 · S7).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum SignRefusal {
     #[error("{slot:?} is already signed, for another block ({signed:?}): signing would equivocate")]
     Conflicting { slot: Slot, signed: BlockId },

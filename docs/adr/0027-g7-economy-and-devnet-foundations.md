@@ -144,6 +144,8 @@ Multi-shard frontiers remain HRM §9's.
 - **The vote keys and the guard leave the node.** A `hux-signer` process holds them and answers
   signing requests over a local Unix-domain socket, so a compromised node binary still cannot
   make a validator equivocate: ADR-0014 rule 3, with its "ideally" taken.
+  (*Built at S7 as written; the socket's access, its protocol and what the node does when the
+  signer does not answer are the plan's D18, the owner's three decisions.*)
 - **The master seed and the identity key never reach a validator host** (ADR-0014 rule 4).
   Offline tooling derives each epoch's vote keys from the seed and exports only those, and makes
   the registration with the cold identity key.

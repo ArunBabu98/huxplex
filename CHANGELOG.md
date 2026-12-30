@@ -128,6 +128,38 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     and a proposal against sequential application, on blocks assembled from signed fees, slashes
     and parameter changes, valid and refused, on a governed chain at genesis or after a committed
     change. Three seeds, each a valid block holding a slash and a change, reach its canary.
+- **S7 · the signer as a process** (D18, the owner's three decisions; ADR-0014 rule 3, ADR-0027
+  §6):
+  - **The `hux-signer` binary.** `hux-signer import` writes one epoch's 32-byte seed into the
+    signer's log, offline; `hux-signer run` serves the log on `signer.sock` in an owner-only
+    (0700) directory, which it creates or checks, and reads no key file. Its options are parsed
+    by hand; unknown, repeated and missing options are refused (exit 2).
+  - **The protocol**, `hux_signer::wire`: canonical-codec frames behind a 4-byte length, bounded
+    before anything is allocated (1 KiB a request, 16 MiB an answer). A `Hello` naming the
+    protocol version, the network and the validator, then `Sign` and `SignedAt`, answered by the
+    guard exactly as in process.
+  - **`hux_signer::Server`**: one connection at a time, a second told `Busy`; a malformed
+    conversation ends the connection, never the signer; a failing log ends the signer; a live
+    socket is refused, a stale one replaced; a `Stopper` ends it from another thread.
+  - **`hux_signer::RemoteSigner`**, the node's `VoteSigner` over the socket: it greets at once,
+    so a wrong signer fails at startup; waits at most 2 s an answer; reconnects on the next
+    request; and refuses any vote that does not name its validator, slot and block.
+  - `SignerError::Unavailable`: the signer did not answer. Asking again is safe.
+  - **The node waits out an absent signer**: `Status.signer_unreachable` counts the requests
+    not answered, never the node's fault. A vote or proposal not answered is asked for again
+    every `engine::SIGNER_RETRY` (250 ms) while its round lasts: skipped, it would leave a quorum
+    that needs it waiting forever, since no round times out before a quorum of votes. A height
+    is started only once the signer answers what it signed there, retried as often.
+  - **G6-T3 against processes** (`hux-signer/tests/process.rs`): the signer process SIGKILLed
+    mid-request and at startup, and a node process SIGKILLed mid-request, 20 times each, the log
+    checked after every kill: no slot is ever answered twice, and a killed node's connection
+    frees the signer for the next. The server's own tests (`tests/server.rs`): access, the
+    greeting, one client, a broken conversation, a lost, a silent and a lying signer.
+  - **Live**, `g7_s7_a_validator_whose_signer_stops_loses_votes_not_its_node`
+    (`hux-node/tests/gate.rs`): one validator of four signs through a socket; its signer stops
+    and comes back; the node never faults, and the same log signs again. In the engine tests, a
+    lone validator's chain stalls while its signer is away and resumes within two retries, and a
+    signer for another validator stops the engine at open.
 
 #### Changed
 - **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
@@ -177,6 +209,12 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   any other. Every other admission step applies, so at most one slash per validator and one
   change are pooled. `Refusal::Full` reports the capped transactions and bytes. **The fee is a
   floor, not a priority** (the owner's other decision): the pool stays first-in first-out.
+- **A signer for another validator stops the engine** (G7 · S7, D18). `SignerError::WrongStore`
+  from `sign` was counted as an unsigned vote; it is now an engine error, as `Backend` and
+  `Corrupt` are, since it is a misconfiguration and not an absence. `Slot` and `SignRefusal`
+  derive serde, to cross the socket; `hux-signer` depends on serde. The G6-T3 crash test's
+  helpers moved, unchanged, into `hux-signer/tests/common/g6t3.rs`, shared with the process
+  tests; the test itself is unchanged. The live harness's `start` takes any `VoteSigner`.
 - **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
   encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
   its slot, `(height, round, tag, offender)`.

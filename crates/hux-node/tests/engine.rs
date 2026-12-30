@@ -45,6 +45,16 @@
 //! |---|---|
 //! | a quorum signer's key is the `Transaction` key its registration binds; the state's quorum is consensus's | `the_set_authority_gives_each_validator_its_registered_transaction_key` |
 //! | **G7-E4** through consensus: a change submitted to one node is committed by all, with a payment the new price would refuse beside it; from the next block every node judges under the new price, and refuses that payment | `g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block` |
+//!
+//! **G7 · S7**: the signer in a process of its own, which may not answer
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D18):
+//!
+//! | What | Test |
+//! |---|---|
+//! | a signer that stops answering between heights costs the validator its votes, never the engine: the next height waits, its core cleared, retried every `SIGNER_RETRY`; answered again, the chain goes on | `g7_s7_an_unreachable_signer_costs_votes_not_the_engine` |
+//! | a signer lost mid-height, the height already started: the proposal and votes it does not answer are asked for again every `SIGNER_RETRY` while the round lasts, each counted; no round can time out without them, and the engine never faults; answering again, the height is decided within two retries | `g7_s7_a_signer_lost_mid_height_costs_its_votes_not_the_engine` |
+//! | a signer down at a validator's first start: the genesis vote (block 1 carries its certificate) and the first height wait for it, asked for again; once it answers, the chain begins | `g7_s7_a_signer_down_at_the_first_start_is_waited_for` |
+//! | a signer for another validator stops the engine | `a_signer_for_another_validator_stops_the_engine` |
 
 mod common;
 
@@ -1661,5 +1671,279 @@ fn d20_a_64_height_chain_over_real_ledgers_is_pinned() {
         text == pinned,
         "the chain moved: what is committed, or when, changed. If deliberate, re-pin with \
          HUX_WRITE_GOLDEN=1 and say why in the commit.\n--- pinned\n{pinned}\n--- now\n{text}"
+    );
+}
+
+// ─── G7 · S7: a signer that does not answer ─────────────────────────────────────────────────
+
+/// A signer that can be switched off: then every call is `Unavailable`, as a signer process
+/// restarting is. With `signs` off, only signing is: what a signer lost mid-height looks like
+/// once the height has started. `wrong` makes every vote request answer `WrongStore` instead.
+struct Switch {
+    inner: hux_signer::LocalSigner,
+    up: Arc<std::sync::atomic::AtomicBool>,
+    signs: Arc<std::sync::atomic::AtomicBool>,
+    wrong: bool,
+}
+
+impl Switch {
+    /// Validator `i`'s signer on a log in `dir`, answering every call until switched off.
+    fn new(chain: &Chain, i: usize, dir: &std::path::Path) -> Switch {
+        Switch {
+            inner: chain.signer(i, dir),
+            up: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            signs: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            wrong: false,
+        }
+    }
+}
+
+impl hux_signer::VoteSigner for Switch {
+    fn sign(
+        &mut self,
+        slot: hux_signer::Slot,
+        block_id: BlockId,
+    ) -> Result<Vote, hux_signer::SignerError> {
+        if self.wrong {
+            return Err(hux_signer::SignerError::WrongStore(
+                "another validator".into(),
+            ));
+        }
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst)
+            || !self.signs.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(hux_signer::SignerError::Unavailable("switched off".into()));
+        }
+        self.inner.sign(slot, block_id)
+    }
+
+    fn signed_at(&self, height: u64) -> Result<Vec<Vote>, hux_signer::SignerError> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(hux_signer::SignerError::Unavailable("switched off".into()));
+        }
+        self.inner.signed_at(height)
+    }
+}
+
+/// One engine alone on virtual time: its effects go nowhere (a validator alone needs no one).
+struct Alone {
+    engine: Engine<hux_state::store::memory::MemoryStore, Switch>,
+    clock: Duration,
+}
+
+impl Alone {
+    /// A one-validator chain's engine on `signer`, at virtual time zero.
+    fn open(chain: &Chain, signer: Switch) -> Alone {
+        let start = Now {
+            mono: Duration::ZERO,
+            wall_ms: common::GENESIS_MS,
+        };
+        let engine = Engine::open(
+            chain.config(0, common::FAST),
+            memory_ledger(),
+            signer,
+            chain.memory_store(),
+            start,
+        )
+        .unwrap();
+        Alone {
+            engine,
+            clock: Duration::ZERO,
+        }
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            mono: self.clock,
+            wall_ms: common::GENESIS_MS + u64::try_from(self.clock.as_millis()).unwrap(),
+        }
+    }
+
+    /// Runs the engine's timers until `done` holds, or until `limit` of virtual time has
+    /// passed. Whether `done` held. Every tick must succeed, the engine never faulting here, and
+    /// leave the next deadline in the future.
+    fn run_until(&mut self, limit: Duration, done: impl Fn(&hux_node::Status) -> bool) -> bool {
+        let end = self.clock + limit;
+        loop {
+            if done(&self.engine.status()) {
+                return true;
+            }
+            let next = self.engine.next_deadline();
+            if next > end {
+                self.clock = end;
+                return done(&self.engine.status());
+            }
+            self.clock = self.clock.max(next);
+            let now = self.now();
+            self.engine.tick(now).expect("the engine faulted");
+            self.engine.take_effects();
+            // Every deadline due was served: one still due would make a driver spin.
+            assert!(
+                self.engine.next_deadline() > self.clock,
+                "the engine's next deadline is not after {:?}",
+                self.clock
+            );
+        }
+    }
+}
+
+#[test]
+fn g7_s7_an_unreachable_signer_costs_votes_not_the_engine() {
+    let chain = Chain::new(1, "devnet-s7-switch");
+    let dir = TempDir::new("s7-switch");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let up = signer.up.clone();
+    let mut alone = Alone::open(&chain, signer);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+
+    // Alone, a validator decides a height in the tick that starts it, so between ticks it is
+    // always between heights: the next height waits for its start, which asks the signer what
+    // it signed there.
+    assert_eq!(alone.engine.status().round, None);
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stalled = alone.engine.status().tip.height;
+    let before = alone.engine.status().signer_unreachable;
+
+    // Five seconds without an answer: every tick succeeds (`run_until` says so), no block is
+    // decided, the engine always holds a retry within `SIGNER_RETRY`, and the retries count.
+    let retry = hux_node::engine::SIGNER_RETRY;
+    for _ in 0..20 {
+        assert!(
+            !alone.run_until(retry, |s| s.tip.height > stalled),
+            "a block without a signer"
+        );
+        assert!(
+            alone.engine.next_deadline() <= alone.clock + retry,
+            "no retry pending at {:?}: next {:?}",
+            alone.clock,
+            alone.engine.next_deadline()
+        );
+    }
+    let status = alone.engine.status();
+    assert_eq!(
+        status.round, None,
+        "a height started without the signer's memory of it"
+    );
+    let retries = status.signer_unreachable - before;
+    assert!(
+        retries >= 20,
+        "{retries} unanswered requests in 20 retry periods of {retry:?}"
+    );
+
+    // Answered again: a block within two retries, and the chain goes on.
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(alone.run_until(retry * 2, |s| s.tip.height > stalled));
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= stalled + 3));
+    let status = alone.engine.status();
+    assert_eq!(status.unsigned, 0, "nothing was refused");
+    assert_eq!(
+        status.signer_unreachable,
+        before + retries,
+        "counted only while away"
+    );
+}
+
+#[test]
+fn g7_s7_a_signer_lost_mid_height_costs_its_votes_not_the_engine() {
+    // The signer answers what it signed, so the height starts, and then signs nothing: the
+    // signer lost after the height began. Alone, the validator's own votes are its quorum, and
+    // no round times out before a quorum of votes is seen: skipped for good, its proposal would
+    // leave the height waiting forever. So the engine asks again, every `SIGNER_RETRY`.
+    let chain = Chain::new(1, "devnet-s7-mid");
+    let dir = TempDir::new("s7-mid");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let signs = signer.signs.clone();
+    let mut alone = Alone::open(&chain, signer);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+    signs.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stalled = alone.engine.status().tip.height;
+
+    // The height starts (the signer answered `signed_at`), and then waits.
+    assert!(
+        alone.run_until(Duration::from_secs(5), |s| s.round.is_some()),
+        "the height never started"
+    );
+    let before = alone.engine.status().signer_unreachable;
+    let retry = hux_node::engine::SIGNER_RETRY;
+    for _ in 0..20 {
+        assert!(
+            !alone.run_until(retry, |s| s.tip.height > stalled),
+            "a block without a vote"
+        );
+        assert!(
+            alone.engine.next_deadline() <= alone.clock + retry,
+            "no retry pending at {:?}",
+            alone.clock
+        );
+    }
+    let status = alone.engine.status();
+    assert_eq!(status.round, Some(0), "the round waits for its votes");
+    assert!(
+        status.signer_unreachable - before >= 20,
+        "{} unanswered requests in 20 retry periods",
+        status.signer_unreachable - before
+    );
+    assert_eq!(status.unsigned, 0, "an absence is not a refusal");
+
+    // Signing again: the proposal asked for again is signed, and the height decided, within two
+    // retries, still in round 0; then the chain goes on.
+    signs.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        alone.run_until(retry * 2, |s| s.tip.height > stalled),
+        "never asked again"
+    );
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= stalled + 3));
+}
+
+#[test]
+fn g7_s7_a_signer_down_at_the_first_start_is_waited_for() {
+    // Down from the first instant: the engine opens (an absence is not a fault), but neither the
+    // genesis `Commit` vote nor the first height's start is answered. Block 1 carries genesis's
+    // certificate, which needs that vote: alone, nothing can be built until it is signed.
+    let chain = Chain::new(1, "devnet-s7-first");
+    let dir = TempDir::new("s7-first");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let up = signer.up.clone();
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut alone = Alone::open(&chain, signer);
+    assert!(!alone.run_until(Duration::from_secs(5), |s| s.tip.height > 0));
+    let status = alone.engine.status();
+    assert!(!status.certified, "genesis certified without its vote");
+    assert!(status.signer_unreachable >= 20, "{status:?}");
+
+    // Up: the genesis vote asked for again is signed, and the chain begins.
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+}
+
+#[test]
+fn a_signer_for_another_validator_stops_the_engine() {
+    let chain = Chain::new(1, "devnet-s7-wrong");
+    let dir = TempDir::new("s7-wrong");
+    let signer = Switch {
+        wrong: true,
+        ..Switch::new(&chain, 0, dir.path())
+    };
+    let start = Now {
+        mono: Duration::ZERO,
+        wall_ms: common::GENESIS_MS,
+    };
+    // The genesis vote is the first thing asked: a signer for another validator is not an
+    // absence to wait out, and the engine does not open.
+    let opened = Engine::open(
+        chain.config(0, common::FAST),
+        memory_ledger(),
+        signer,
+        chain.memory_store(),
+        start,
+    );
+    assert!(
+        matches!(
+            opened,
+            Err(hux_node::EngineError::Signer(
+                hux_signer::SignerError::WrongStore(_)
+            ))
+        ),
+        "{opened:?}"
     );
 }

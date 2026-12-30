@@ -1,6 +1,6 @@
 [package]
 name = "hux-signer"
-description = "Huxplex — the consensus signer (gate G6): the only holder of vote keys, a write-ahead guard that cannot equivocate."
+description = "Huxplex — the consensus signer (gates G6, G7): the only holder of vote keys, a write-ahead guard that cannot equivocate, served as a process of its own on a Unix socket."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,5 +17,14 @@ workspace = true
 hux-crypto.workspace = true
 hux-types.workspace = true
 redb.workspace = true
+# The wire protocol's messages (G7 · S7), encoded through hux-types' canonical codec, as
+# hux-network's and hux-state's are. Already in the workspace; nothing new is reviewed.
+serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+
+# The signer as a process of its own (G7 · S7, plan D7, D18): `import` a vote key into the log,
+# `run` the signer on a Unix-domain socket. Arguments are parsed by hand (D9), with std alone.
+[[bin]]
+name = "hux-signer"
+path = "src/main.rs"

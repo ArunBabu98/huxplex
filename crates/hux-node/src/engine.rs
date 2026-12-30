@@ -65,6 +65,30 @@
 //!   A full mempool never refuses it: a slash is held outside the caps and proposed before any
 //!   payment (G7 · S6, plan D17), so no flood of payments can hold it off.
 //!
+//! # A signer that does not answer (G7 · S7, plan D18)
+//!
+//! The signer may be a process of its own ([`hux_signer::RemoteSigner`]), which can be
+//! restarting or slow: [`SignerError::Unavailable`]. That costs votes, never the node (the
+//! owner's decision):
+//!
+//! - **A vote or proposal it does not answer is asked for again**, every [`SIGNER_RETRY`], for
+//!   as long as the core is still at its height and round; each unanswered request is counted
+//!   in [`Status::signer_unreachable`]. The core has moved on as if it were sent, so it is never
+//!   skipped for good: a quorum that needs it (a validator alone, or a set with no slack) would
+//!   otherwise wait forever, since no round times out before a quorum of votes is seen. Once
+//!   the core is in another round or height the request is dropped, as a vote that came too
+//!   late. Asking again is safe: the guard judges each request as it would the first, and a
+//!   vote the signer recorded before its answer was lost comes back as stored, never as a second
+//!   signature.
+//! - **A height does not start without the signer's memory of it.** The core's lock across a
+//!   restart is what the signer signed at the height ([`hux_signer::VoteSigner::signed_at`]); a
+//!   core started without it could prevote against its own lock. So the height waits, its core
+//!   cleared and its messages buffered, and is tried again [`SIGNER_RETRY`] later.
+//! - **A re-broadcast it does not answer is skipped** until the next interval.
+//!
+//! A signer that answers for another validator or network ([`SignerError::WrongStore`]), or a
+//! log that fails or is corrupt, still stops the engine: those are not absences.
+//!
 //! # Fetching a body (D26, D39)
 //!
 //! An envelope carries the header; the body is fetched ([`Effect::Fetch`]) from every source
@@ -172,6 +196,11 @@ use crate::{
 /// author re-broadcasts it (D26), so dropping costs time, never safety.
 pub const MAX_BUFFERED: usize = 4096;
 
+/// How long the engine waits to ask the signer again when it did not answer (G7 · S7, D18): a
+/// height start, a vote or a proposal. Long enough not to spin against a restarting signer,
+/// short against a round.
+pub const SIGNER_RETRY: Duration = Duration::from_millis(250);
+
 /// The engine's clock, given with every event: never read by the engine itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Now {
@@ -269,6 +298,24 @@ pub enum Effect {
     Penalize { peer: PeerId, offence: Offence },
 }
 
+/// A message of this validator's that the signer did not answer (D18), asked for again every
+/// [`SIGNER_RETRY`] while it is still current.
+#[derive(Clone, Debug)]
+enum Unsent {
+    /// The genesis `Commit` vote (D26): current while the tip is genesis.
+    Genesis,
+    /// A vote or proposal the core asked for: current while the core is at its height and round.
+    /// Boxed: a proposal may carry a proof-of-lock certificate.
+    Core(Box<Output>),
+}
+
+/// What the signer made of a request: a vote, a refusal, or no answer (D18).
+enum Asked {
+    Signed(Vote),
+    Refused,
+    Unanswered,
+}
+
 /// One phase's votes held at a round, as `(voter's index in the set, block)`: [`Status::voters`].
 pub type RoundVotes = Vec<(usize, BlockId)>;
 
@@ -297,6 +344,10 @@ pub struct Status {
     pub refused_by: BTreeMap<&'static str, u64>,
     /// Votes the signer did not sign when asked (a refusal, a missing key).
     pub unsigned: u64,
+    /// Requests the signer did not answer: unreachable, restarting or too slow (G7 · S7, D18),
+    /// a request asked again counted again. Each delayed a vote, a proposal or a height start,
+    /// or skipped a re-broadcast; never the node.
+    pub signer_unreachable: u64,
     /// The last proposal this validator signed while running: `(height, round, block)`.
     pub proposed: Option<(u64, u32, BlockId)>,
     /// Whether a catch-up is running: the engine processes nothing else meanwhile (D11).
@@ -439,6 +490,10 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     refused: u64,
     refused_by: BTreeMap<&'static str, u64>,
     unsigned: u64,
+    signer_unreachable: u64,
+    /// Own messages the signer did not answer, to ask for again at `retry_at` (D18).
+    unsent: Vec<Unsent>,
+    retry_at: Option<Duration>,
     proposed: Option<(u64, u32, BlockId)>,
     evidence: usize,
     invalid_proposals: usize,
@@ -588,6 +643,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             refused_by: BTreeMap::new(),
             proposed: None,
             unsigned: 0,
+            signer_unreachable: 0,
+            unsent: Vec::new(),
+            retry_at: None,
             evidence: 0,
             invalid_proposals: 0,
             bonds,
@@ -690,6 +748,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             refused: self.refused,
             refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
+            signer_unreachable: self.signer_unreachable,
             proposed: self.proposed,
             catching_up: self.catching_up,
             catch_ups: self.catch_ups,
@@ -760,6 +819,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if let Some(start) = self.start_at {
             next = next.min(start);
         }
+        if let Some(retry) = self.retry_at {
+            next = next.min(retry);
+        }
         if let Some(retry) = self.catch_up_retry_at() {
             next = next.min(retry);
         }
@@ -783,6 +845,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         if self.start_at.is_some_and(|start| start <= now.mono) {
             self.start_height(now)?;
+        }
+        if self.retry_at.is_some_and(|retry| retry <= now.mono) {
+            self.send_unsent(now)?;
         }
         if self.next_rebroadcast <= now.mono {
             self.rebroadcast(now)?;
@@ -993,11 +1058,27 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
 
     /// Starts the core for the height after the tip, re-delivers own kept proposals there, and
     /// replays what was buffered for it.
+    ///
+    /// If the signer does not answer for what it signed here, the height waits (see the module
+    /// documentation): no core runs, messages for it are buffered, and it is tried again
+    /// [`SIGNER_RETRY`] later.
     fn start_height(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
-        self.start_at = None;
         self.value_wanted = None;
-        let signed = self.signer.signed_at(height).map_err(EngineError::Signer)?;
+        let signed = match self.signer.signed_at(height) {
+            Ok(signed) => signed,
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                // No core runs here: every path to a height start has just committed (which
+                // clears the core) or never had one. Cleared again all the same, so a deferral
+                // can never leave another height's core taking this height's messages.
+                self.core = None;
+                self.start_at = Some(now.mono + SIGNER_RETRY);
+                return Ok(());
+            }
+            Err(error) => return Err(EngineError::Signer(error)),
+        };
+        self.start_at = None;
         let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed)?;
         self.core = Some(core);
         self.run(now, outputs)?;
@@ -1028,12 +1109,49 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             phase: VotePhase::Commit,
             block_id: self.tip.id(),
         };
-        if let Some(vote) = self.sign(&request)? {
-            let bytes = ConsensusMessage::Vote(vote).encode();
-            self.effects.push(Effect::PublishConsensus(bytes.clone()));
-            self.deliver_own(now, &bytes)?;
+        match self.sign(&request)? {
+            Asked::Signed(vote) => {
+                let bytes = ConsensusMessage::Vote(vote).encode();
+                self.effects.push(Effect::PublishConsensus(bytes.clone()));
+                self.deliver_own(now, &bytes)?;
+            }
+            Asked::Unanswered => self.keep_unsent(now, Unsent::Genesis),
+            Asked::Refused => {}
         }
         Ok(())
+    }
+
+    /// Keeps a message the signer did not answer, to ask for again in [`SIGNER_RETRY`] (D18).
+    fn keep_unsent(&mut self, now: Now, unsent: Unsent) {
+        self.unsent.push(unsent);
+        self.retry_at.get_or_insert(now.mono + SIGNER_RETRY);
+    }
+
+    /// Asks the signer again for the messages it did not answer that are still current: the
+    /// genesis vote while the tip is genesis; a core's vote or proposal while the core is at its
+    /// height and round. The rest came too late and are dropped. One still unanswered is kept
+    /// again, for the next retry (D18).
+    fn send_unsent(&mut self, now: Now) -> Result<(), EngineError> {
+        self.retry_at = None;
+        for unsent in std::mem::take(&mut self.unsent) {
+            match unsent {
+                Unsent::Genesis if self.tip.height == 0 => self.sign_genesis(now)?,
+                Unsent::Core(output) if self.current(&output) => self.run(now, vec![*output])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a vote or proposal the core asked for is still for the core's height and round.
+    fn current(&self, output: &Output) -> bool {
+        let request = match output {
+            Output::Vote(request) | Output::Propose { vote: request, .. } => request,
+            _ => return false,
+        };
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.height() == request.height && core.round() == request.round)
     }
 
     /// Makes `decided` the tip: written to the consensus store, applied by the ledger, the
@@ -1052,6 +1170,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.tip_commit = Some(decided.commit);
         self.tip_votes.clear();
         self.core = None;
+        // What the signer did not answer was for this height, or for genesis: too late now.
+        self.unsent.clear();
         self.candidates.clear();
         self.sources.clear();
         self.proposals.clear();
@@ -1285,17 +1405,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 valid_round,
                 proof,
             } => {
-                if let Some(input) = self.propose(&vote, valid_round, proof)? {
+                if let Some(input) = self.propose(now, vote, valid_round, proof)? {
                     back.push(input);
                 }
             }
-            Output::Vote(request) => {
-                if let Some(vote) = self.sign(&request)? {
+            Output::Vote(request) => match self.sign(&request)? {
+                Asked::Signed(vote) => {
                     let bytes = ConsensusMessage::Vote(vote).encode();
                     self.effects.push(Effect::PublishConsensus(bytes.clone()));
                     back.extend(self.own_input(&bytes)?);
                 }
-            }
+                Asked::Unanswered => {
+                    self.keep_unsent(now, Unsent::Core(Box::new(Output::Vote(request))));
+                }
+                Asked::Refused => {}
+            },
             Output::Validate(id) => {
                 if let Some(block) = self.candidates.get(&id) {
                     let block = block.clone();
@@ -1400,10 +1524,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// Signs and sends a proposal for a block the core chose: the block is kept before the
-    /// signature, the envelope after (D26).
+    /// signature, the envelope after (D26). One the signer does not answer is kept, to ask for
+    /// again (D18).
     fn propose(
         &mut self,
-        request: &VoteRequest,
+        now: Now,
+        request: VoteRequest,
         valid_round: Option<u32>,
         proof: Option<QuorumCertificate>,
     ) -> Result<Option<Input>, EngineError> {
@@ -1415,8 +1541,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 EngineError::Inconsistent("the core proposes a block whose body is not held".into())
             })?;
         self.store.save_block(&block)?;
-        let Some(vote) = self.sign(request)? else {
-            return Ok(None);
+        let vote = match self.sign(&request)? {
+            Asked::Signed(vote) => vote,
+            Asked::Refused => return Ok(None),
+            Asked::Unanswered => {
+                let output = Output::Propose {
+                    vote: request,
+                    valid_round,
+                    proof,
+                };
+                self.keep_unsent(now, Unsent::Core(Box::new(output)));
+                return Ok(None);
+            }
         };
         self.proposed = Some((vote.height, vote.round, vote.block_id));
         let envelope = ProposalEnvelope::new(vote, valid_round, proof, block.header)
@@ -1427,18 +1563,25 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.own_input(&bytes)
     }
 
-    /// Asks the signer for a vote. A refusal or a missing key is counted and gives no vote; a
-    /// failing log stops the engine.
-    fn sign(&mut self, request: &VoteRequest) -> Result<Option<Vote>, EngineError> {
+    /// Asks the signer for a vote. A refusal or a missing key is counted and gives no vote; so
+    /// is a signer that does not answer, whose caller keeps the request to ask again (D18). A
+    /// failing log, or a signer for another validator, stops the engine.
+    fn sign(&mut self, request: &VoteRequest) -> Result<Asked, EngineError> {
         let slot = Slot::new(request.height, request.round, request.phase);
         match self.signer.sign(slot, request.block_id) {
-            Ok(vote) => Ok(Some(vote)),
-            Err(error @ (SignerError::Backend(_) | SignerError::Corrupt(_))) => {
-                Err(EngineError::Signer(error))
+            Ok(vote) => Ok(Asked::Signed(vote)),
+            Err(
+                error @ (SignerError::Backend(_)
+                | SignerError::Corrupt(_)
+                | SignerError::WrongStore(_)),
+            ) => Err(EngineError::Signer(error)),
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                Ok(Asked::Unanswered)
             }
             Err(_) => {
                 self.unsigned += 1;
-                Ok(None)
+                Ok(Asked::Refused)
             }
         }
     }
@@ -1632,16 +1775,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// and asks again for bodies still missing (D26) whose last fetch has ended (D39).
     fn rebroadcast(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
-        let below = self
-            .signer
-            .signed_at(self.tip.height)
-            .map_err(EngineError::Signer)?;
+        let below = self.signed_or_skip(self.tip.height)?;
         for vote in below.into_iter().filter(|v| v.phase == VotePhase::Commit) {
             self.effects.push(Effect::PublishConsensus(
                 ConsensusMessage::Vote(vote).encode(),
             ));
         }
-        let current = self.signer.signed_at(height).map_err(EngineError::Signer)?;
+        let current = self.signed_or_skip(height)?;
         for vote in current
             .into_iter()
             .filter(|v| v.phase != VotePhase::PrePrepare)
@@ -1659,6 +1799,19 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.fetch(now, id);
         }
         Ok(())
+    }
+
+    /// What the signer signed at `height`, for a re-broadcast: none if it does not answer
+    /// (counted; the next interval asks again, D18), the engine stopped if its log fails.
+    fn signed_or_skip(&mut self, height: u64) -> Result<Vec<Vote>, EngineError> {
+        match self.signer.signed_at(height) {
+            Ok(votes) => Ok(votes),
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                Ok(Vec::new())
+            }
+            Err(error) => Err(EngineError::Signer(error)),
+        }
     }
 
     /// Counts a `Commit` vote for a block at the current height; notes when the first quorum
