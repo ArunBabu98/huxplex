@@ -310,6 +310,12 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - **`scripts/g7-gate.sh`**, a step of the test matrix: a row for every `fn g7_` (21 rows, 24
     tests, five crates), counts held in both directions as `g6-gate.sh`; the live and process
     tests twice per runner. The static-gates job installs the toolchain for `cargo metadata`.
+  - **S7's node-kill test, its timing fixed** (`hux-signer`, `tests/process.rs`; the test only, and
+    no check loosened). It failed twice in CI on its own calibration, never on a vote. On x86-64 it
+    killed the calibration node between its last answer and its exit, and read that as cut short:
+    it now waits for the exit. On macOS only 6 of 20 kills cut a node short: the time of a request
+    included the process's start, so on a slow start the kills came too late; it is now timed from
+    the node's `ready`, and printed.
 
 #### Changed
 - **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the

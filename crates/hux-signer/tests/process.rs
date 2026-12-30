@@ -424,6 +424,20 @@ impl NodeRun {
         }
     }
 
+    /// Lets the node run to its end and exit by itself, and collects what it acknowledged. Not
+    /// [`NodeRun::kill`] after the last answer: the signal can land between that answer and the
+    /// exit, and a node that did all its work then looks cut short (seen on an x86-64 runner).
+    fn finish(mut self) -> Vec<Vote> {
+        while !self.done {
+            self.read_line_is_ready();
+        }
+        let status = self.process.wait().unwrap();
+        let err = stderr(&mut self.process);
+        assert!(status.success(), "the node did not finish: {status}\n{err}");
+        assert_eq!(self.answered, STEPS, "every request answered");
+        self.votes
+    }
+
     /// Kills the node and collects what it acknowledged. Whether it finished first.
     fn kill(mut self) -> (Vec<Vote>, bool) {
         let _ = self.process.kill();
@@ -528,13 +542,15 @@ fn g7_s7_a_killed_node_frees_its_signer_and_gets_no_second_vote() {
     let mut rng = Rng(0x6773_0000_0000_0077);
     let mut known = Known::default();
 
-    // Calibration: one node run to its end.
-    let started = Instant::now();
+    // Calibration: one node run to its end, timed from its `ready`. The process's start is left
+    // out: it is not a request, and on a runner slow to start a process it can outweigh all
+    // eighty, which would make each trial's sleep below span many requests and let most nodes
+    // finish before their kill (seen on a macOS runner: 6 of 20 cut short).
     let mut run = NodeRun::spawn(&files.socket(), rng.next(), known.high);
+    let started = Instant::now();
     run.wait_for(STEPS);
     let per_request = started.elapsed() / STEPS as u32;
-    let (votes, finished) = run.kill();
-    assert!(finished, "the calibration node did not finish");
+    let votes = run.finish();
     let mut remote = connect_within_a_second(&files.socket());
     check_live(&mut known, &mut remote, &votes, &mut rng);
     drop(remote);
@@ -571,9 +587,10 @@ fn g7_s7_a_killed_node_frees_its_signer_and_gets_no_second_vote() {
     kill(signer);
     known.check(&files.log(), &[], &mut rng);
     eprintln!(
-        "G7 · S7 node process: {kills} kills, {cut} cut a node short; the vote in flight was \
-         stored unacknowledged {in_flight} times; {resets} new logs; the signer was free for the next \
-         node within a second every time; no slot ever answered twice"
+        "G7 · S7 node process: a request took {per_request:?}; {kills} kills, {cut} cut a node \
+         short; the vote in flight was stored unacknowledged {in_flight} times; {resets} new logs; \
+         the signer was free for the next node within a second every time; no slot ever answered \
+         twice"
     );
     assert!(
         cut >= kills / 2,
