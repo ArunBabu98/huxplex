@@ -320,6 +320,10 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - CI run 52824124750 green on x86_64, aarch64 and aarch64-darwin, both new steps included.
 
 #### Changed
+- **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the
+  consensus store, 8 MiB for the signer's log, where redb's default is 1 GiB for each. Under the
+  default a node's memory followed its ledger's size for the first gigabyte. No result changes,
+  only what is read from the file again.
 - **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
   owner's decision, refined as built). Until now every round of the height was resent, so each
   failed round grew every later burst (G6 D42). Now a validator resends its votes and proposal of

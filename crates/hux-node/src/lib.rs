@@ -21,6 +21,7 @@
 //! | G7 · S9 · the metrics served: the state's growth per height, slashes and parameter changes, parallel validation's time and workers (D11, D20) | [`metrics`], [`engine`] |
 //! | G7 · S10 · joining a running chain: a follower that finds the validators by their signed records and follows them; a certified snapshot to start from (D10, D21) | [`follower`], [`snapshot`], [`node`] |
 //! | G7 · S11 · the G6 follow-ups: a re-broadcast resends the current round and precommits for a block; the mempool topic is judged, forwarding only what the pool admits; a follower publishes its metrics, so a scrape never waits on a catch-up (D15, D22, D23, D24) | [`engine`], [`node`], [`follower`] |
+//! | G7 · S13 · the consensus store's page cache capped, as the ledger's and the signer's are, so a node's memory does not follow its history (D27) | [`store`] |
 
 pub mod authority;
 pub mod config;

@@ -53,6 +53,12 @@ use redb::{Database, Durability, ReadableTable, backends::InMemoryBackend};
 /// The format this build reads and writes, stored under `meta["format"]`.
 pub const FORMAT: &[u8] = b"huxplex-consensus/1";
 
+/// The most memory redb's page cache may take for the consensus store: 16 MiB, not redb's
+/// default of 1 GiB (G7 · S13, D27). The store holds the last decision, this node's proposals at
+/// the current height and the evidence; the largest value is one block, itself bounded by the
+/// block limits (16 MiB at the devnet's).
+pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 /// The tables of format version 1, public as the format's documentation.
 pub mod tables {
     use redb::TableDefinition;
@@ -139,7 +145,10 @@ impl ConsensusStore {
         network: Network,
         chain_spec: Hash32,
     ) -> Result<Self, ConsensusStoreError> {
-        let db = Database::create(path).map_err(backend)?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create(path)
+            .map_err(backend)?;
         Self::init(db, network, chain_spec)
     }
 

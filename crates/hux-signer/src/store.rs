@@ -60,6 +60,11 @@ use crate::{
 /// The format this build reads and writes, stored under `meta["format"]`.
 pub const FORMAT: &[u8] = b"huxplex-signer/1";
 
+/// The most memory redb's page cache may take for the signer's log: 8 MiB, not redb's default of
+/// 1 GiB (G7 · S13, D27). The log holds two heights' votes, a count per key epoch, the unretired
+/// seeds and the registration: a few megabytes at most, whatever the chain's length.
+pub const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
 /// The tables of format version 1, public as the format's documentation.
 pub mod tables {
     use redb::TableDefinition;
@@ -162,7 +167,10 @@ impl LocalSigner {
         if !path.exists() {
             create(path, network, &registration)?;
         }
-        let db = Database::open(path).map_err(backend)?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .open(path)
+            .map_err(backend)?;
         let voter = registration.validator_id();
         let (votes, counts, imported) = {
             let txn = db.begin_read().map_err(backend)?;

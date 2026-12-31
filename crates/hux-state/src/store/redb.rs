@@ -25,6 +25,14 @@
 //! so one writer. The committed roots and tip are therefore cached in memory: nothing else can
 //! move them.
 //!
+//! # Memory
+//!
+//! redb caches the pages it reads and writes, by default up to 1 GiB **per open file**. A ledger
+//! keeps every block, so under that default a node's memory follows its ledger's size for the
+//! first gigabyte: growth no operator asked for, and one that hides a real leak. The cache is
+//! capped at [`CACHE_BYTES`] instead (G7 · S13, D27). A cap changes what is read from the file
+//! again, never what is read: the file is the state, the cache only a copy of some of its pages.
+//!
 //! # On-disk format, version 1
 //!
 //! Tables, by name ([`tables`]). Keys sort as redb compares them: arrays element by element,
@@ -68,6 +76,11 @@ use crate::{
 
 /// The format this build reads and writes, stored under `meta["format"]`.
 pub const FORMAT: &[u8] = b"huxplex-state/1";
+
+/// The most memory redb's page cache may take for one ledger: 64 MiB (G7 · S13, D27; see the
+/// module documentation). Room for the upper levels of both trees and the blocks being checked,
+/// which are what each commit reads again.
+pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The tables of format version 1. Public as the format's documentation, and so tools and tests
 /// can inspect a store with redb directly.
@@ -130,7 +143,10 @@ impl RedbStore {
         if !path.exists() {
             create(path)?;
         }
-        let db = Database::open(path).map_err(backend)?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .open(path)
+            .map_err(backend)?;
         let (roots, tip, pruned_through) = {
             let txn = db.begin_read().map_err(backend)?;
             // Every table exists from creation on; a missing one means this is not our file.
