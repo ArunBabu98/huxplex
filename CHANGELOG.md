@@ -314,8 +314,10 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     no check loosened). It failed twice in CI on its own calibration, never on a vote. On x86-64 it
     killed the calibration node between its last answer and its exit, and read that as cut short:
     it now waits for the exit. On macOS only 6 of 20 kills cut a node short: the time of a request
-    included the process's start, so on a slow start the kills came too late; it is now timed from
-    the node's `ready`, and printed.
+    included the process's start, so on a slow start the kills came too late (inferred: reproduced
+    with a simulated slow start, not measured on a runner); it is now timed from the node's
+    `ready`, and printed.
+  - CI run 52824124750 green on x86_64, aarch64 and aarch64-darwin, both new steps included.
 
 #### Changed
 - **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
