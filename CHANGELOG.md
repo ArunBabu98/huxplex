@@ -337,6 +337,10 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - S7's `the_greeting_names_the_validator_and_network` failed on aarch64 in CI run 52968017928: it
     opened its next connection while the signer was still ending the last, and was rightly told
     `Busy`. It now waits for the signer to be free; the signer is unchanged.
+  - G4-T2's `g4_t2_the_native_stack_does_not_grow_with_the_guest` overflowed its 64 KiB thread on
+    aarch64-darwin in the same run, as it had on 2026-12-29 (run 52544872857): when it ran before
+    any other test, that thread signed the shared fixture. The fixture is now built first; the VM
+    is unchanged.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the
