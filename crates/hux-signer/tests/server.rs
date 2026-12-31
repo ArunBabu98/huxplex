@@ -123,18 +123,28 @@ fn a_remote_signer_answers_as_the_local_one() {
     assert_eq!(local.high_water(), Some(slot(3, 0, VotePhase::Commit)));
 }
 
-/// Connects within `deadline`, retrying while the signer answers `Busy`.
-fn connect_within(socket: &Path, deadline: Duration) -> RemoteSigner {
+/// The signer's answer to a greeting as `voter` on `network`, retrying within `deadline`
+/// while it is `Busy`: a closed connection's session ends a moment after its client sees it close.
+fn greet(
+    socket: &Path,
+    network: Network,
+    voter: ValidatorId,
+    deadline: Duration,
+) -> Result<RemoteSigner, SignerError> {
     let end = Instant::now() + deadline;
     loop {
-        match RemoteSigner::connect(socket, NET, voter(), TIMEOUT) {
-            Ok(remote) => return remote,
+        match RemoteSigner::connect(socket, network, voter, TIMEOUT) {
             Err(SignerError::Unavailable(_)) if Instant::now() < end => {
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(error) => panic!("never connected: {error}"),
+            answer => return answer,
         }
     }
+}
+
+/// Connects within `deadline`, retrying while the signer answers `Busy`.
+fn connect_within(socket: &Path, deadline: Duration) -> RemoteSigner {
+    greet(socket, NET, voter(), deadline).unwrap_or_else(|error| panic!("never connected: {error}"))
 }
 
 #[test]
@@ -165,19 +175,20 @@ fn one_client_at_a_time() {
 fn the_greeting_names_the_validator_and_network() {
     let dir = TempDir::new("hello");
     let serving = Serving::start(dir.path(), signer_with(dir.path(), 0..EPOCHS));
+    let second = Duration::from_secs(1);
     // Another validator.
     let other = ValidatorId([0x99; 32]);
     assert!(matches!(
-        RemoteSigner::connect(&serving.socket, NET, other, TIMEOUT),
+        greet(&serving.socket, NET, other, second),
         Err(SignerError::WrongStore(why)) if why.contains("another validator")
     ));
     // Another network.
     assert!(matches!(
-        RemoteSigner::connect(&serving.socket, Network::Mainnet, voter(), TIMEOUT),
+        greet(&serving.socket, Network::Mainnet, voter(), second),
         Err(SignerError::WrongStore(why)) if why.contains("network")
     ));
     // Another protocol version, on a raw stream.
-    let mut raw = UnixStream::connect(&serving.socket).unwrap();
+    let mut raw = connect_raw(&serving.socket);
     let hello = Request::Hello {
         version: PROTOCOL_VERSION + 1,
         network: NET.code(),
@@ -188,7 +199,7 @@ fn the_greeting_names_the_validator_and_network() {
     assert!(matches!(answer, Response::Mismatch(why) if why.contains("version")));
     drop(raw);
     // The right greeting is still served.
-    let mut remote = connect_within(&serving.socket, Duration::from_secs(1));
+    let mut remote = connect_within(&serving.socket, second);
     remote
         .sign(slot(1, 0, VotePhase::Prepare), BlockId([1; 32]))
         .unwrap();

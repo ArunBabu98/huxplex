@@ -334,6 +334,9 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     6,050 transactions, none lost, 134 kills, memory level.
   - A node's memory counts as level up to what it holds with its caches full (128 MiB): redb
     empties its cache whenever its file grows, and refilling it is not a leak.
+  - S7's `the_greeting_names_the_validator_and_network` failed on aarch64 in CI run 52968017928: it
+    opened its next connection while the signer was still ending the last, and was rightly told
+    `Busy`. It now waits for the signer to be free; the signer is unchanged.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the
