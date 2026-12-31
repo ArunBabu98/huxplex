@@ -1491,6 +1491,7 @@ dependencies = [
  "hux-signer",
  "hux-state",
  "hux-types",
+ "hux-vm",
  "redb",
  "serde",
  "thiserror 2.0.20",

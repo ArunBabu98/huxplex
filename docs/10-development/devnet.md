@@ -184,3 +184,43 @@ Two more tests join followers (S10):
 
 Each test runs on ports of its own, so they can run at once. They need
 `target/debug/hux-signer`, which a workspace build makes, or `HUX_SIGNER` naming the binary.
+
+## The soak
+
+`crates/hux-node/tests/devnet_soak.rs` is gate G7-T1: a devnet under load for a day, while its
+processes are killed and restarted. The same test runs for five minutes in CI
+(`scripts/g7-gate.sh`). For the full 24 hours, from a clean checkout:
+
+```sh
+scripts/g7-soak.sh ~/huxplex-soak
+```
+
+It takes about 15 GB of disk, builds in release, and keeps a Mac awake while it runs. A second
+argument sets the length in seconds (at least 300). While it runs:
+
+| What happens | A day | Five minutes |
+|---|---|---|
+| a payment | every second | every second |
+| a transaction that runs a program | every minute | every 20 s |
+| a burst of 200 payments | every hour | twice |
+| a node or a signer killed, then restarted | every 5 min, down 30 s | every 40 s, down 10 s |
+| two nodes killed together: the chain must stop, then resume | every 6 hours | once |
+| a follower joins from genesis, another from a snapshot | at 10 % and 50 % | the same |
+| the gas price raised, then restored; a validator slashed | at 30 %, 60 % and 40 % | the same |
+
+Validator 3 and its signer are never killed, so their memory can be watched for the whole run.
+
+It fails if two nodes ever report different blocks at a height, if 60 s pass without a block
+outside a planned halt, if a process passes 1 GiB, or if the memory of validator 3, its signer or
+a follower keeps rising. At the end it checks every ledger block by block. The directory holds:
+
+| File | What it holds |
+|---|---|
+| `summary.txt`, `run.txt`, `soak.log` | the result; the commit and the machine; the test's output |
+| `events.csv` | each event, and how long its recovery took |
+| `metrics.csv` | every node's `/metrics`, every 10 s. Counters restart with a process: `pid` tells its rows apart |
+| `processes.csv` | every process's memory and its stores' sizes, every 10 s |
+| `net/` | the devnet itself: ledgers, logs and keys |
+
+A v1 node prunes nothing while it runs, so its ledger grows with the chain. That is expected; the
+soak checks that nothing else grows.

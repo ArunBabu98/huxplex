@@ -5,8 +5,15 @@
 #![allow(dead_code)]
 
 pub mod adversary;
+pub mod devnet;
 pub mod live;
+pub mod load;
 pub mod observer;
+pub mod watch;
+
+/// The tests' RV64IM assembler, `hux-vm`'s own: for the soak's program (G7 · S13).
+#[path = "../../../hux-vm/tests/common/asm.rs"]
+pub mod asm;
 
 use std::{
     collections::{BTreeMap, VecDeque},

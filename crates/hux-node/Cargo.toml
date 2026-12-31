@@ -36,3 +36,6 @@ path = "src/main.rs"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+# G7 · S13: the soak assembles the small program its transactions run (tests/common/load.rs).
+# Already below hux-node, through hux-state.
+hux-vm.workspace = true

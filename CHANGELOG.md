@@ -318,6 +318,22 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     with a simulated slow start, not measured on a runner); it is now timed from the node's
     `ready`, and printed.
   - CI run 52824124750 green on x86_64, aarch64 and aarch64-darwin, both new steps included.
+- **S13 · the soak, G7-T1** (D14, D26, the owner's four decisions; the 24-hour run is still to
+  come): `hux-node/tests/devnet_soak.rs`, four validators and four signers as processes under
+  steady load and bursts, a node or signer killed every few minutes, planned halts of two nodes,
+  two followers joining, two parameter changes and a slash.
+  - It fails on any disagreement, on 60 s without a block outside a planned halt, on a lost or
+    foreign transaction, on a burn that does not match the HUX missing from the state, and on
+    state, disk or memory that grows as it should not. Validator 3 is never killed, so a slow leak
+    has a day to show.
+  - `scripts/g7-soak.sh DIR` runs it for 24 hours from a clean commit and keeps its data;
+    `g7-gate.sh` runs it for five minutes on every architecture. How to run and read it:
+    `docs/10-development/devnet.md`.
+  - Five minutes of it passed 30 of 30 repeats on arm64 macOS, 15 of them beside 8 CPU burners;
+    eight mutants of its checks were each caught. A 90-minute rehearsal passed: 4,555 heights,
+    6,050 transactions, none lost, 134 kills, memory level.
+  - A node's memory counts as level up to what it holds with its caches full (128 MiB): redb
+    empties its cache whenever its file grows, and refilling it is not a leak.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the

@@ -75,6 +75,9 @@ Untrusted input surfaces (the classic L1 attack entry points):
 - Ephemeral 3–5 node devnet in CI: produce blocks, assert finality, state-root agreement,
   slashing on injected double-sign, pruning correctness.
 - Network partition / rejoin; node restart + state-sync from snapshot.
+- The soak (G7-T1): the devnet's processes under load for 24 hours, killed and restarted, with
+  safety, liveness and growth checked; five minutes of it in CI
+  ([how to run it](devnet.md#the-soak)).
 - Upgrade test: apply a governed upgrade at an activation height; assert continuity.
 
 ## 7. Adversarial / chaos testing (the novel-mechanism guard)

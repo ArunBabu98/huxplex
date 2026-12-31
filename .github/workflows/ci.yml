@@ -122,15 +122,18 @@ jobs:
         # a crash-restart each minute, with signing keys rotating every few seconds. G6-T5 and the
         # soak print what this runner measured.
         run: ./scripts/g6-gate.sh 2 300
-      - name: G7 gate suite — G7-E1…E4, G7-T2, G7-T3 and the steps' tests by name (G7 · S12)
+      - name: G7 gate suite — G7-E1…E4, G7-T1 shortened, G7-T2, G7-T3 and the steps' tests by name (G7 · S12, S13)
         # As the G6 step: a row for every `fn g7_` the tests define, counts held in both
         # directions. The economy's gates run in the ledger and in the engine, deterministic,
         # once; their live halves (four validators over QUIC on localhost) and the process tests
         # (the hux-node and hux-signer binaries started, killed and restarted: a devnet from
         # nothing, a follower from genesis and from a certified snapshot) run twice, because a
         # slower runner moves where the timeouts land. The golden vectors are the same bytes on
-        # every runner. G7-T5 is a static gate; the 24-hour soak (G7-T1) runs locally (S13).
-        run: ./scripts/g7-gate.sh 2
+        # every runner. Then G7-T1's soak, five minutes on each runner (D26): four validators and
+        # four signers as processes under load, crashes, a planned halt, a slash, two parameter
+        # changes and two joining followers. The 24-hour run is local (scripts/g7-soak.sh). G7-T5
+        # is a static gate.
+        run: ./scripts/g7-gate.sh 2 300
       - name: Self-verifying walkthroughs
         run: |
           cargo run -q -p hux-crypto  --example crypto_walkthrough
