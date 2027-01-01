@@ -841,6 +841,75 @@ fn d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block() {
     }
 }
 
+/// G7 D29: a validator locked on a block when it crashed re-proposes that block when it leads,
+/// with the prevotes that prove it, and serves its body. Before D29 it forgot the proof, built a
+/// block of its own, and then refused it: the lock could hold the height for good.
+#[test]
+fn d29_a_locked_validator_re_proposes_its_block_after_a_restart() {
+    use VotePhase::{Commit, Prepare};
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    // The fixture's validator leads round 1; round 0's leader proposes.
+    let me = (verdict.leader + 1) % 4;
+    assert_eq!(chain.set.leader(1, 1), chain.keys[me].id);
+    let others: Vec<usize> = (0..4).filter(|&v| v != me).collect();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 1, 0, Prepare, block.id());
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    let (votes, _) = rebroadcast_of(&verdict.engine.take_effects());
+    assert_eq!(votes, vec![(1, 0, Commit)], "locked on the block");
+
+    // The crash: all that is left is what its stores and its signer hold.
+    let Verdict {
+        engine, _dir: dir, ..
+    } = verdict;
+    let (ledger, signer, store) = engine.into_parts();
+    let config = chain.config(me, common::FAST);
+    let mut engine = Engine::open(config, ledger, signer, store, NOW).unwrap();
+    let held = BlockResponse::Block(Some(Box::new(block.clone())));
+    assert_eq!(
+        engine.answer(&BlockRequest::GetBlock(block.id())),
+        held,
+        "the body is still served to whoever lacks it"
+    );
+    engine.take_effects();
+
+    // `f + 1` messages from round 1 bring it there, to lead.
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 1, 1, Prepare, BlockId::NIL);
+        let peer = chain.keys[v].peer;
+        engine.on_consensus(NOW, peer, peer, &bytes).unwrap();
+    }
+    let proposed: Vec<ProposalEnvelope> = engine
+        .take_effects()
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(bytes) {
+                Ok(ConsensusMessage::Proposal(envelope)) => Some(envelope),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let [envelope] = &proposed[..] else {
+        panic!("one proposal in the round it leads: {proposed:?}");
+    };
+    assert_eq!(envelope.pre_prepare().round, 1);
+    assert_eq!(envelope.pre_prepare().block_id, block.id());
+    assert_eq!(envelope.valid_round(), Some(0));
+    let proof = envelope.proof().cloned().expect("the proof-of-lock");
+    verify_qc(&chain.set, proof, Prepare).unwrap();
+    drop(dir);
+}
+
 /// G7 D23: a transaction from gossip is forwarded only when the pool admits it now. A refused
 /// one is withheld; its author is penalised only for bytes that are no transaction or a
 /// signature that does not verify, never for a copy, a conflict or a transaction its tip

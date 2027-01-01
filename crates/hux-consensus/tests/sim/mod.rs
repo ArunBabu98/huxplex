@@ -37,6 +37,15 @@
 //! `max(t, GST) + Δ`), as CometBFT's vote gossip provides it. They also serve a verified decision
 //! to a peer that shows it is a height behind (D11's catch-up, in miniature).
 //!
+//! # Restarts (G7 D29)
+//!
+//! [`Config::restarts`] kills honest nodes and brings them back at once, as the node's engine
+//! does: with what the signer signed at the height, the valid value kept there
+//! ([`Output::KeepValid`]), and its own messages to send again. Everything else is lost: its
+//! tallies, the others' messages, its timeouts and the verdicts it waited for. The harness also
+//! checks that no core asks for a precommit that locks a block whose proof it has not first asked
+//! to keep.
+//!
 //! # Chance
 //!
 //! Every random choice (a delay, a drop, a duplicate, a verdict's timing, what a Byzantine node
@@ -70,8 +79,8 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_types::consensus::{
-    BlockId, ChainName, ChainSpec, RegistrationTerms, ValidatorId, ValidatorRegistration, Vote,
-    VotePhase,
+    BlockId, ChainName, ChainSpec, QuorumCertificate, RegistrationTerms, ValidatorId,
+    ValidatorRegistration, Vote, VotePhase,
 };
 
 /// The most events one run may process.
@@ -336,6 +345,8 @@ pub struct Config {
     pub drop: u64,
     pub duplicate: u64,
     pub splits: Vec<Split>,
+    /// When honest nodes crash and restart, by `(time, position)`.
+    pub restarts: Vec<(u64, usize)>,
     /// The ledger's most time to answer `Validate`.
     pub verdict: u64,
     /// The gossip period.
@@ -359,6 +370,7 @@ impl Config {
             drop: 200,
             duplicate: 100,
             splits: Vec::new(),
+            restarts: Vec::new(),
             verdict: 50,
             gossip: 400,
             choices: None,
@@ -491,12 +503,17 @@ enum Event {
     },
     Timeout {
         node: usize,
+        life: u64,
         timeout: Timeout,
     },
     Verdict {
         node: usize,
+        life: u64,
         height: u64,
         block: BlockId,
+    },
+    Restart {
+        node: usize,
     },
     Gossip {
         node: usize,
@@ -506,6 +523,12 @@ enum Event {
 struct Honest {
     core: Option<Core>,
     height: u64,
+    /// How often it has restarted: what it waited for in an earlier life never comes.
+    life: u64,
+    /// The valid value's proof its cores asked to keep at its height.
+    kept: Option<QuorumCertificate>,
+    /// Its own proposals at its height, which the node's store keeps with their proofs.
+    proposals: Vec<Arc<Msg>>,
     buffer: Vec<Arc<Msg>>,
     /// Every vote this node's cores asked for, by `(height, round, phase)`.
     asked: BTreeMap<(u64, u32, u8), BlockId>,
@@ -626,6 +649,9 @@ pub fn run(cfg: &Config) -> Result<Report, Violation> {
             None => Node::Honest(Box::new(Honest {
                 core: None,
                 height: 0,
+                life: 0,
+                kept: None,
+                proposals: Vec::new(),
                 buffer: Vec::new(),
                 asked: BTreeMap::new(),
                 decisions: BTreeMap::new(),
@@ -709,6 +735,9 @@ impl Sim {
                 self.at(first, Event::Gossip { node: i });
             }
         }
+        for (time, node) in self.cfg.restarts.clone() {
+            self.at(time, Event::Restart { node });
+        }
     }
 
     /// The minimum height among honest nodes: the chain's progress.
@@ -742,18 +771,23 @@ impl Sim {
             self.liveness();
             match event {
                 Event::Deliver { from, to, msg } => self.deliver(from, to, msg),
-                Event::Timeout { node, timeout } => {
-                    let current = self.honest_mut(node).map(|h| h.height);
-                    if current == Some(timeout.height) {
+                Event::Timeout {
+                    node,
+                    life,
+                    timeout,
+                } => {
+                    let current = self.honest_mut(node).map(|h| (h.height, h.life));
+                    if current == Some((timeout.height, life)) {
                         self.input(node, Input::Timeout(timeout));
                     }
                 }
                 Event::Verdict {
                     node,
+                    life,
                     height,
                     block,
                 } => {
-                    if self.honest_mut(node).map(|h| h.height) == Some(height) {
+                    if self.honest_mut(node).map(|h| (h.height, h.life)) == Some((height, life)) {
                         let valid = is_valid(&block);
                         self.input(
                             node,
@@ -765,6 +799,7 @@ impl Sim {
                     }
                 }
                 Event::Gossip { node } => self.gossip(node),
+                Event::Restart { node } => self.restart(node),
             }
         }
     }
@@ -959,7 +994,11 @@ impl Sim {
                         self.v
                             .sign(node, vote.height, vote.round, vote.phase, vote.block_id);
                     match verify_proposal(&self.v.set, signed, valid_round, proof) {
-                        Ok(proposal) => self.broadcast_own(node, Arc::new(Msg::Proposal(proposal))),
+                        Ok(proposal) => {
+                            let msg = Arc::new(Msg::Proposal(proposal));
+                            self.honest_mut(node).unwrap().proposals.push(msg.clone());
+                            self.broadcast_own(node, msg);
+                        }
                         Err(why) => self.fail(format!("node {node}'s own proposal: {why}")),
                     }
                 }
@@ -973,13 +1012,16 @@ impl Sim {
                         Err(why) => self.fail(format!("node {node}'s own vote: {why}")),
                     }
                 }
+                Output::KeepValid(proof) => self.honest_mut(node).unwrap().kept = Some(proof),
                 Output::Validate(block) => {
-                    let height = self.honest_mut(node).unwrap().height;
+                    let honest = self.honest_mut(node).unwrap();
+                    let (height, life) = (honest.height, honest.life);
                     let delay = self.rng.below(self.cfg.verdict + 1);
                     self.at(
                         self.now + delay,
                         Event::Verdict {
                             node,
+                            life,
                             height,
                             block,
                         },
@@ -987,7 +1029,15 @@ impl Sim {
                 }
                 Output::Schedule(timeout) => {
                     let delay = self.cfg.timeout(timeout.step, timeout.round);
-                    self.at(self.now + delay, Event::Timeout { node, timeout });
+                    let life = self.honest_mut(node).unwrap().life;
+                    self.at(
+                        self.now + delay,
+                        Event::Timeout {
+                            node,
+                            life,
+                            timeout,
+                        },
+                    );
                 }
                 Output::Decide(decision) => {
                     self.decide(node, decision);
@@ -1012,6 +1062,18 @@ impl Sim {
         }
         let slot = (vote.height, vote.round, u8::from(vote.phase));
         let honest = self.honest_mut(node).unwrap();
+        // G7 D29: the proof is kept before the lock is signed. A newer one may be kept already.
+        if vote.phase == VotePhase::Commit
+            && !vote.block_id.is_nil()
+            && honest.kept.as_ref().is_none_or(|proof| {
+                proof.round < vote.round
+                    || (proof.round == vote.round && proof.block_id != vote.block_id)
+            })
+        {
+            return self.fail(format!(
+                "honest node {node} asked to lock a block at {slot:?} whose proof it did not keep"
+            ));
+        }
         match honest.asked.insert(slot, vote.block_id) {
             Some(earlier) if earlier != vote.block_id => self.fail(format!(
                 "honest node {node} asked for two votes at {slot:?}: {earlier:?} and {:?}",
@@ -1071,6 +1133,8 @@ impl Sim {
         honest.core = None;
         honest.recent.clear();
         honest.relayed.clear();
+        honest.kept = None;
+        honest.proposals.clear();
         if next < self.cfg.heights {
             self.start_height(node, next);
         }
@@ -1091,7 +1155,7 @@ impl Sim {
     /// A new core for `height` (D22), then the messages buffered for it.
     fn start_height(&mut self, node: usize, height: u64) {
         let me = self.v.id(node);
-        let (core, outputs) = match Core::new(self.v.set.clone(), me, height, Vec::new()) {
+        let (core, outputs) = match Core::new(self.v.set.clone(), me, height, Vec::new(), None) {
             Ok(started) => started,
             Err(why) => {
                 return self.fail(format!("node {node} cannot start height {height}: {why}"));
@@ -1105,6 +1169,60 @@ impl Sim {
             if self.honest_mut(node).map(|h| h.height) == Some(msg.height()) {
                 self.deliver(node, node, msg);
             }
+        }
+    }
+
+    /// Kills an honest node and starts it again at once (the module documentation's "Restarts").
+    /// A node that has decided every height is left alone.
+    fn restart(&mut self, node: usize) {
+        let me = self.v.id(node);
+        let Some(honest) = self.honest_mut(node) else {
+            return;
+        };
+        if honest.core.take().is_none() {
+            return;
+        }
+        let height = honest.height;
+        honest.life += 1;
+        honest.buffer.clear();
+        honest.recent.clear();
+        honest.relayed.clear();
+        let (kept, proposals) = (honest.kept.clone(), honest.proposals.clone());
+        let slots: Vec<(u32, u8, BlockId)> = honest
+            .asked
+            .range((height, 0, 0)..=(height, u32::MAX, u8::MAX))
+            .map(|((_, round, phase), block)| (*round, *phase, *block))
+            .collect();
+        let signed: Vec<Vote> = slots
+            .into_iter()
+            .map(|(round, phase, block)| {
+                let phase = VotePhase::try_from(phase).unwrap();
+                self.v.sign(node, height, round, phase, block)
+            })
+            .collect();
+        let set = self.v.set.clone();
+        let (core, outputs) = match Core::new(set, me, height, signed.clone(), kept) {
+            Ok(started) => started,
+            Err(why) => {
+                return self.fail(format!("node {node} cannot restart at {height}: {why}"));
+            }
+        };
+        self.honest_mut(node).unwrap().core = Some(core);
+        self.outputs(node, outputs);
+        // Its own messages again. Its core was given its votes, so it refuses their copies:
+        // they are put back among what it gossips directly.
+        for vote in signed {
+            if vote.phase != VotePhase::PrePrepare {
+                let msg = Arc::new(Msg::Vote(verify_vote(&self.v.set, vote).unwrap()));
+                let honest = self.honest_mut(node).unwrap();
+                if honest.relayed.insert(msg.key()) {
+                    honest.recent.push(msg.clone());
+                }
+                self.broadcast_own(node, msg);
+            }
+        }
+        for msg in proposals {
+            self.broadcast_own(node, msg);
         }
     }
 

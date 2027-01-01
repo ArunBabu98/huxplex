@@ -383,7 +383,7 @@ fn dropped(outputs: Vec<Output>) -> Vec<Memory> {
 #[test]
 fn d41_what_the_core_lets_go_is_checked_again() {
     let me = leader(H, 3);
-    let core = || Core::new(set(), v(me), H, Vec::new()).unwrap().0;
+    let core = || Core::new(set(), v(me), H, Vec::new(), None).unwrap().0;
     let (mut node, mut p) = (core(), pipeline());
     // X, round 1's leader: its round-1 proposal and prevote, above round 0, kept as X's one
     // future round.

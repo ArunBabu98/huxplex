@@ -10,6 +10,9 @@
 //! | own proposals come back by height, in round order | `proposals_come_back_in_round_order` |
 //! | evidence is kept once per slot | `evidence_is_kept_once_per_slot` |
 //! | a causal regression and a double-sign at one `(height, round, validator)` are two slots, both kept across a reopen (G7 · S2) | `a_regression_and_a_double_sign_are_kept_apart` |
+//! | the valid value survives a reopen, and goes with its height (G7 D29) | `the_valid_value_lasts_as_long_as_its_height` |
+//! | a store from before D29 is opened as it is (G7 D29) | `a_store_without_the_valid_table_gains_it` |
+//! | a proof for another block is refused (G7 D29) | `a_valid_value_whose_proof_is_for_another_block_is_corrupt` |
 //! | an invalid proposal is kept once per leader's slot, survives a reopen, and must be a `PrePrepare` for its header (D34) | `d34_an_invalid_proposal_is_kept_once_per_slot` |
 
 mod common;
@@ -197,6 +200,77 @@ fn a_decision_drops_what_it_settles() {
     assert!(store.proposals(3).unwrap().is_empty());
     assert_eq!(store.own_block(4, four.id()).unwrap(), Some(four.clone()));
     assert_eq!(store.proposals(4).unwrap(), vec![at_four]);
+}
+
+#[test]
+fn the_valid_value_lasts_as_long_as_its_height() {
+    let fixture = Fixture::new("valid");
+    let decided = |height: u64| {
+        let block = fixture.block_at(height);
+        CommittedBlock {
+            commit: Fixture::certificate(&fixture.chain, height, 0, VotePhase::Commit, block.id()),
+            block,
+        }
+    };
+    let three = fixture.block_at(3);
+    let proof = |round| {
+        let id = fixture.block_at(3).id();
+        Fixture::certificate(&fixture.chain, 3, round, VotePhase::Prepare, id)
+    };
+    let (older, newer) = (proof(0), proof(2));
+    let mut store = fixture.open();
+    assert_eq!(store.valid(3).unwrap(), None);
+    store.save_valid(&three, &older).unwrap();
+    store.save_valid(&three, &newer).unwrap();
+    drop(store);
+
+    // The newer one, across a reopen, and only at its own height.
+    let mut store = fixture.open();
+    let kept = Some((three, newer));
+    assert_eq!(store.valid(3).unwrap(), kept);
+    assert_eq!(store.valid(4).unwrap(), None);
+    // The tip below is written again when its certificate comes late: height 3 goes on.
+    store.set_tip(&decided(2)).unwrap();
+    assert_eq!(store.valid(3).unwrap(), kept);
+    store.set_tip(&decided(3)).unwrap();
+    assert_eq!(store.valid(3).unwrap(), None);
+}
+
+#[test]
+fn a_store_without_the_valid_table_gains_it() {
+    let fixture = Fixture::new("valid-table");
+    let decided = CommittedBlock {
+        commit: Fixture::certificate(&fixture.chain, 1, 0, VotePhase::Commit, fixture.block.id()),
+        block: fixture.block.clone(),
+    };
+    fixture.open().set_tip(&decided).unwrap();
+    {
+        // As a build from before D29 left it.
+        let db = redb::Database::open(fixture.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        assert!(txn.delete_table(hux_node::store::tables::VALID).unwrap());
+        txn.commit().unwrap();
+    }
+    let mut store = fixture.open();
+    assert_eq!(store.tip().unwrap(), Some(decided));
+    assert_eq!(store.valid(2).unwrap(), None);
+    let two = fixture.block_at(2);
+    let proof = Fixture::certificate(&fixture.chain, 2, 0, VotePhase::Prepare, two.id());
+    store.save_valid(&two, &proof).unwrap();
+    assert_eq!(store.valid(2).unwrap(), Some((two, proof)));
+}
+
+#[test]
+fn a_valid_value_whose_proof_is_for_another_block_is_corrupt() {
+    let fixture = Fixture::new("valid-proof");
+    let (two, three) = (fixture.block_at(2), fixture.block_at(3));
+    let proof = Fixture::certificate(&fixture.chain, 3, 0, VotePhase::Prepare, three.id());
+    let mut store = fixture.open();
+    store.save_valid(&two, &proof).unwrap();
+    assert!(matches!(
+        store.valid(2),
+        Err(ConsensusStoreError::Corrupt(_))
+    ));
 }
 
 #[test]

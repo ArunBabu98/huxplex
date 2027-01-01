@@ -351,6 +351,14 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     any other test, that thread signed the shared fixture. The fixture is now built first; the VM
     is unchanged.
 
+#### Fixed
+- **A height could stall for good after a locked validator restarted** (G7 · S14, D29, found by the
+  self-review). A validator kept its lock across a crash but not the prevotes that prove its block,
+  so it refused the others' blocks and could not re-propose its own; with one validator silent, or
+  two of four locked, no later round could decide. The block and its proof are now written to the
+  consensus store before the vote that locks it (a new table, `valid`; existing stores gain it when
+  opened). Safety was never at risk. The simulator now restarts honest validators.
+
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the
   consensus store, 8 MiB for the signer's log, where redb's default is 1 GiB for each. Under the

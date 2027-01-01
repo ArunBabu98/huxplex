@@ -270,8 +270,10 @@ back as an input, as anyone's would.
   QC for the tip, and `check_block` accepts it on the parent state (D1, D26). Every committed
   block is therefore already executed, and its `state_root` is the agreed post-state.
 - **Locks (lines 22–29, 36).** The lock is the highest-round non-`nil` `Commit` vote this
-  validator signed at the height; `validValue` is kept in memory only (losing it at a crash
-  costs liveness, not safety).
+  validator signed at the height.
+- **The valid value (lines 42–43).** The newest block a quorum prevoted in the validator's current
+  round, with that `Prepare` QC. Both MUST be durable **before** the `Commit` vote that locks the
+  block is signed (G7 D29): a lock whose proof is lost can hold the height for good (§5.3).
 - **Re-proposal (line 15).** A leader with a `validValue` re-proposes it with its round as `vr`
   and the `Prepare` QC for it as proof; otherwise it asks the node for a value (`GetValue`). A
   re-proposed block keeps its header, so its `proposer` may be an earlier round's leader.
@@ -287,9 +289,17 @@ back as an input, as anyone's would.
 
 At a restart the core is given what the signer holds at the height (`signed_at`): the lock is
 recomputed from it, and round and step resume from the newest vote (ADR-0026 §4). A restart
-cannot forget a lock the signer remembers. A proposer that signed a proposal before a crash
-finds its block and envelope in the consensus store and re-broadcasts the **same** envelope
-(§9.5; G6-T3).
+cannot forget a lock the signer remembers.
+
+It is also given the valid value's `Prepare` QC from the consensus store, and verifies it again.
+Without it a restarted validator would refuse every block but the one it is locked on, and could
+not re-propose that one with the proof that lets the others accept it. With `f` validators silent
+and one locked, or with two of four locked, no block could then gather a quorum, in any round
+(G7 D29). A kept round that is not below the round the core resumes in is not re-proposed there:
+`vr < r` is the envelope's rule.
+
+A proposer that signed a proposal before a crash finds its block and envelope in the consensus
+store and re-broadcasts the **same** envelope (§9.5; G6-T3).
 
 ### 5.4 Retention, conflicts and evidence
 

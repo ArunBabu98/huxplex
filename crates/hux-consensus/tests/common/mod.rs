@@ -209,16 +209,27 @@ pub fn propose(h: u64, r: u32, block: BlockId, valid_round: Option<u32>) -> Inpu
 
 /// A fresh core for validator `i` at height `h`, and its first outputs.
 pub fn core(i: usize, h: u64) -> (Core, Vec<Output>) {
-    Core::new(set(), v(i), h, Vec::new()).unwrap()
+    Core::new(set(), v(i), h, Vec::new(), None).unwrap()
 }
 
-/// A core for validator `i` at height `h`, resumed from the votes it signed there.
+/// A core for validator `i` at height `h`, resumed from the votes it signed there, with no valid
+/// value kept.
 pub fn resumed(i: usize, h: u64, votes: &[(u32, VotePhase, BlockId)]) -> (Core, Vec<Output>) {
+    resumed_with(i, h, votes, None)
+}
+
+/// [`resumed`], with the valid value's proof it had kept.
+pub fn resumed_with(
+    i: usize,
+    h: u64,
+    votes: &[(u32, VotePhase, BlockId)],
+    valid: Option<QuorumCertificate>,
+) -> (Core, Vec<Output>) {
     let signed = votes
         .iter()
         .map(|(r, phase, block)| signed(i, h, *r, *phase, *block))
         .collect();
-    Core::new(set(), v(i), h, signed).unwrap()
+    Core::new(set(), v(i), h, signed, valid).unwrap()
 }
 
 pub fn verdict(block: BlockId, valid: bool) -> Input {

@@ -13,11 +13,12 @@
 //! | the core decides height `h` | [`ConsensusStore::set_tip`]: the block and its `Commit` certificate, **before** the ledger applies the block; own blocks and proposals at or below `h` dropped in the same transaction | at start-up a tip one height above the ledger's is applied first, so a crash between the two writes loses nothing |
 //! | before the signer signs an own `PrePrepare` | [`ConsensusStore::save_block`]: the proposed block | a restarted proposer still holds the block its signature names |
 //! | after it signs | [`ConsensusStore::save_proposal`]: the envelope | a restarted proposer re-broadcasts the **same** proposal (G6-T3) |
+//! | a quorum prevoted a valid block, **before** the signer signs the precommit that locks it | [`ConsensusStore::save_valid`]: the block and the prevotes | a restarted validator can still re-propose the block it is locked on (G7 D29). Without the proof its lock could stop the height for good |
 //! | evidence detected or received | [`ConsensusStore::save_evidence`] | evidence is persisted and exported (D5) |
 //! | a proposed block judged invalid | [`ConsensusStore::save_invalid_proposal`]: the leader's `PrePrepare`, the header and why | invalid proposals are recorded locally (D5, D34) |
 //!
-//! Blocks fetched from other validators are not kept: they can be fetched again, and losing
-//! them costs liveness only.
+//! Other blocks fetched from validators are not kept: they can be fetched again, and losing
+//! them only costs time.
 //!
 //! Every write is one redb transaction, committed with [`Durability::Immediate`] and two-phase
 //! commit before the call returns, as the signer's log is (plan D21).
@@ -29,9 +30,13 @@
 //! | `tip` | `"tip"` | the last decided block and its `Commit` certificate, each in the canonical `Codec` |
 //! | `blocks` | `(height u64, block id [u8; 32])` | an own proposed block, canonical |
 //! | `proposals` | `(height u64, round u32)` | an own proposal envelope, as its canonical `ConsensusMessage` |
+//! | `valid` | `"valid"` | the newest block a quorum prevoted at the height being decided, and that `Prepare` certificate, each canonical; absent once the height is decided |
 //! | `evidence` | `(height u64, round u32, phase u8, offender [u8; 32])` | the evidence, canonical |
 //! | `invalid_proposals` | `(height u64, round u32)`, the leader's slot | the `PrePrepare` and the header, each canonical, and the reason as UTF-8 |
 //! | `meta` | `"format"`, `"network"`, `"chain_spec"` | [`FORMAT`]; the network's wire code, 1 B; the chain spec's id, 32 B |
+//!
+//! `valid` was added to version 1 by G7 D29. Opening a store written before creates the table,
+//! empty, and a build from before ignores it, so neither direction needs a migration.
 //!
 //! A store belongs to one network and one chain spec, and opening it for another is refused
 //! ([`ConsensusStoreError::WrongStore`]). The format is local, like the ledger's and the
@@ -69,6 +74,8 @@ pub mod tables {
     pub const BLOCKS: TableDefinition<(u64, [u8; 32]), &[u8]> = TableDefinition::new("blocks");
     /// Own proposal envelopes by `(height, round)`.
     pub const PROPOSALS: TableDefinition<(u64, u32), &[u8]> = TableDefinition::new("proposals");
+    /// The newest valid value: the block, then the `Prepare` certificate that proves it.
+    pub const VALID: TableDefinition<&str, (&[u8], &[u8])> = TableDefinition::new("valid");
     /// Evidence by the offender's slot: `(height, round, phase code, offender)`.
     pub const EVIDENCE: TableDefinition<(u64, u32, u8, [u8; 32]), &[u8]> =
         TableDefinition::new("evidence");
@@ -83,7 +90,7 @@ pub mod tables {
     pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 }
 
-use tables::{BLOCKS, EVIDENCE, INVALID_PROPOSALS, META, PROPOSALS, TIP};
+use tables::{BLOCKS, EVIDENCE, INVALID_PROPOSALS, META, PROPOSALS, TIP, VALID};
 
 /// A proposal this validator refused as invalid, recorded locally (D5, D34).
 ///
@@ -104,6 +111,7 @@ pub struct InvalidProposal {
 }
 
 const TIP_KEY: &str = "tip";
+const VALID_KEY: &str = "valid";
 const META_FORMAT: &str = "format";
 const META_NETWORK: &str = "network";
 const META_CHAIN_SPEC: &str = "chain_spec";
@@ -120,6 +128,19 @@ pub enum ConsensusStoreError {
     /// The store is another network's or another chain's.
     #[error("this consensus store belongs to another network or chain: {0}")]
     WrongStore(String),
+}
+
+/// A row of [`tables::VALID`], decoded: a block, and a certificate that names it.
+fn valid_row(
+    (block, proof): (&[u8], &[u8]),
+) -> Result<(Block, QuorumCertificate), ConsensusStoreError> {
+    let corrupt = |why: String| ConsensusStoreError::Corrupt(format!("the valid value: {why}"));
+    let block = Block::decode(block).map_err(|e| corrupt(e.to_string()))?;
+    let proof = QuorumCertificate::decode(proof).map_err(|e| corrupt(e.to_string()))?;
+    if proof.block_id != block.id() || proof.height != block.header.height {
+        return Err(corrupt("its proof is for another block".into()));
+    }
+    Ok((block, proof))
 }
 
 fn backend(e: impl std::fmt::Display) -> ConsensusStoreError {
@@ -185,6 +206,7 @@ impl ConsensusStore {
                     txn.open_table(PROPOSALS).map_err(backend)?;
                     txn.open_table(EVIDENCE).map_err(backend)?;
                     txn.open_table(INVALID_PROPOSALS).map_err(backend)?;
+                    txn.open_table(VALID).map_err(backend)?;
                 }
                 txn.commit().map_err(backend)?;
             }
@@ -204,9 +226,24 @@ impl ConsensusStore {
                         "the store is for another chain spec".into(),
                     ));
                 }
+                store.add_valid_table()?;
             }
         }
         Ok(store)
+    }
+
+    /// Creates the `valid` table in a store written before G7 D29, if it is missing. A store that
+    /// has it is not written to.
+    fn add_valid_table(&self) -> Result<(), ConsensusStoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        match txn.open_table(VALID) {
+            Ok(_) => return Ok(()),
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(backend(error)),
+        }
+        let txn = self.begin_write()?;
+        txn.open_table(VALID).map_err(backend)?;
+        txn.commit().map_err(backend)
     }
 
     /// A meta row, `None` if the table or the row is absent (a new file).
@@ -260,8 +297,52 @@ impl ConsensusStore {
             proposals
                 .retain_in((0, 0)..=(height, u32::MAX), |_, _| false)
                 .map_err(backend)?;
+            // The valid value of a height this decides is done with. One above it stays: the tip
+            // is also written again when its certificate arrives, with the next height begun.
+            let mut valid = txn.open_table(VALID).map_err(backend)?;
+            let kept = match valid.get(VALID_KEY).map_err(backend)? {
+                Some(row) => Some(valid_row(row.value())?.0.header.height),
+                None => None,
+            };
+            if kept.is_some_and(|kept| kept <= height) {
+                valid.remove(VALID_KEY).map_err(backend)?;
+            }
         }
         txn.commit().map_err(backend)
+    }
+
+    /// Keeps the newest valid value, in place of the one before: `block`, and `proof`, the quorum
+    /// of prevotes for it. Durable before the signer signs the precommit that locks the block.
+    pub fn save_valid(
+        &mut self,
+        block: &Block,
+        proof: &QuorumCertificate,
+    ) -> Result<(), ConsensusStoreError> {
+        let txn = self.begin_write()?;
+        {
+            let mut valid = txn.open_table(VALID).map_err(backend)?;
+            let (block, proof) = (block.encode(), proof.encode());
+            valid
+                .insert(VALID_KEY, (block.as_slice(), proof.as_slice()))
+                .map_err(backend)?;
+        }
+        txn.commit().map_err(backend)
+    }
+
+    /// The valid value kept at `height`, if any: the block and the prevotes that prove it. The
+    /// certificate's signatures are the caller's to verify (`hux_consensus::Core::new` does); that
+    /// it names the block is checked here.
+    pub fn valid(
+        &self,
+        height: u64,
+    ) -> Result<Option<(Block, QuorumCertificate)>, ConsensusStoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(VALID).map_err(backend)?;
+        let Some(row) = table.get(VALID_KEY).map_err(backend)? else {
+            return Ok(None);
+        };
+        let (block, proof) = valid_row(row.value())?;
+        Ok((block.header.height == height).then_some((block, proof)))
     }
 
     /// Keeps an own proposed block, before the signer signs the `PrePrepare` that names it.

@@ -12,6 +12,7 @@
 //! | `line_55_a_node_many_rounds_behind_skips_ahead` | a node cut off while a nil voter keeps the others' rounds turning | 100 |
 //! | `g6_t2_partitions_heal` | 1 \| 3 and 2 \| 2 splits, single and repeated, with and without a Byzantine node | 4 × 150 |
 //! | `liveness_after_gst_on_a_hostile_network` | heavy drops, duplicates and delays until a late GST | 300 |
+//! | `restarts_keep_safety_and_liveness` | (G7 D29) honest nodes crash and restart, on a hostile network, beside every strategy | 9 × 100 |
 //! | `double_signers_are_caught_as_evidence` | each double-signing strategy produces evidence | (from the first) |
 //! | `a_seed_replays_exactly` | the same seed twice gives the same run | 3 |
 //! | `supplied_choices_drive_the_run` | (S10, D32) choices from bytes, as the fuzz target gives them: the same bytes replay a run, other bytes change it, and the invariants still hold | 3 |
@@ -199,6 +200,32 @@ fn liveness_after_gst_on_a_hostile_network() {
         cfg.byzantine = vec![((seed % 4) as usize, Strategy::Withholder)];
         cfg
     });
+}
+
+#[test]
+fn restarts_keep_safety_and_liveness() {
+    // Rounds fail often before GST, so nodes crash holding locks others do not. Each honest node
+    // restarts twice, all before GST: after it, the liveness bound must hold whatever was lost.
+    for strategy in Strategy::ALL {
+        run_all(&seeds(100), |seed| {
+            let mut cfg = Config::new(4, 6, seed);
+            let byzantine = (seed % 4) as usize;
+            cfg.byzantine = vec![(byzantine, strategy)];
+            cfg.drop = 400;
+            cfg.max_delay = 3_000;
+            cfg.gst = 8_000;
+            cfg.restarts = (0..4)
+                .filter(|node| *node != byzantine)
+                .enumerate()
+                .flat_map(|(k, node)| {
+                    // Spread over the time before GST, differently for each seed.
+                    let first = (seed / 4 * 397 + 1_300 * k as u64) % 4_000;
+                    [(first, node), (first + 4_000, node)]
+                })
+                .collect();
+            cfg
+        });
+    }
 }
 
 #[test]

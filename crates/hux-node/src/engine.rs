@@ -1103,7 +1103,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             Err(error) => return Err(EngineError::Signer(error)),
         };
         self.start_at = None;
-        let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed)?;
+        // The valid value kept before a crash, with its body, so this validator can re-propose the
+        // block it may be locked on (G7 D29).
+        let valid = self.store.valid(height)?.map(|(block, proof)| {
+            self.candidates.insert(proof.block_id, block);
+            proof
+        });
+        let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed, valid)?;
         self.core = Some(core);
         self.run(now, outputs)?;
 
@@ -1447,6 +1453,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 }
                 Asked::Refused => {}
             },
+            // Durable before the next output, the precommit that locks the block, is signed.
+            Output::KeepValid(proof) => {
+                let block = self.candidates.get(&proof.block_id).ok_or_else(|| {
+                    EngineError::Inconsistent("a valid block whose body is not held".into())
+                })?;
+                self.store.save_valid(block, &proof)?;
+            }
             Output::Validate(id) => {
                 if let Some(block) = self.candidates.get(&id) {
                     let block = block.clone();

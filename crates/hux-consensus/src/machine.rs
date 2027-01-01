@@ -27,6 +27,16 @@
 //! sign, and a restarted core is given what the signer holds at the height, so a crash cannot
 //! forget a lock the signer remembers.
 //!
+//! # The valid value outlives a crash (G7 D29)
+//!
+//! A locked validator refuses every block but its own unless it is shown a newer polka, and it is
+//! the one whose turn to lead releases the others: it re-proposes its `validValue` with the
+//! prevotes that prove it (lines 15–16). A lock without that proof can therefore end a height's
+//! progress for good: with `f` validators silent and one locked, or with two of four locked, too
+//! few are left to outvote the lock, and nobody can re-propose the block. So the proof must
+//! survive whatever the lock survives. The core asks for it to be kept ([`Output::KeepValid`])
+//! **before** it asks for the precommit that locks, and a restarted core is given it back.
+//!
 //! # One height
 //!
 //! A core decides at most once. After [`Output::Decide`] it refuses further input, and the node
@@ -39,7 +49,6 @@
 //!   proposer whose node never supplies a value prevotes `nil` instead of waiting for a round skip.
 //! - Line 55 skips to the `(f + 1)`-th highest round seen above the current one (see
 //!   the keeper, `keeper.rs`), because only each voter's highest future round is kept.
-//! - `validValue` is not restored after a restart, so a restarted proposer proposes afresh.
 //!
 //! None changes what is voted for, only when a round moves, so Algorithm 1's safety argument
 //! applies unchanged.
@@ -51,7 +60,7 @@ use hux_types::consensus::{BlockId, Evidence, QuorumCertificate, ValidatorId, Vo
 use crate::{
     keeper::{Added, Keeper},
     pipeline::Memory,
-    qc::{VerifiedProposal, VerifiedVote, VoteRefusal, verify_vote},
+    qc::{QcRefusal, VerifiedProposal, VerifiedVote, VoteRefusal, verify_qc, verify_vote},
     set::ValidatorSet,
 };
 
@@ -119,6 +128,12 @@ pub enum Output {
     },
     /// Have the signer sign this prevote or precommit, and broadcast it.
     Vote(VoteRequest),
+    /// Keep this proof, a quorum of prevotes for a block the ledger accepted, and the block,
+    /// durably: they are Algorithm 1's `validValue` and `validRound`. It comes before the
+    /// precommit that locks the block, and must be durable before that is signed, so a lock is
+    /// never without its proof. It replaces the one kept before, and is given back to
+    /// [`Core::new`] at a restart (G7 D29).
+    KeepValid(QuorumCertificate),
     /// Check this block against the parent state, fetching it first if need be, and answer
     /// with [`Input::Verdict`].
     Validate(BlockId),
@@ -179,6 +194,10 @@ pub enum CoreError {
     ConflictingVotes,
     #[error("a restored vote does not verify: {0}")]
     Restore(VoteRefusal),
+    #[error("the restored valid value is for height {height}; this core is at {current}")]
+    ForeignValidValue { height: u64, current: u64 },
+    #[error("the restored valid value's proof does not verify: {0}")]
+    RestoreValidValue(QcRefusal),
 }
 
 /// The most passes the core's rule loop (applied after every input) can make for `n`
@@ -214,8 +233,8 @@ pub struct Core {
     /// Every vote this validator asked to sign or had signed, by `(round, phase)`. The lock is
     /// derived from it.
     own: BTreeMap<(u32, u8), BlockId>,
-    /// Algorithm 1's `validRound` and `validValue`.
-    valid: Option<(u32, BlockId)>,
+    /// Algorithm 1's `validRound` and `validValue`, as the quorum of prevotes that proves them.
+    valid: Option<QuorumCertificate>,
     /// `None` while the ledger has not answered.
     verdicts: BTreeMap<BlockId, Option<bool>>,
     keeper: Keeper,
@@ -228,13 +247,16 @@ pub struct Core {
 impl Core {
     /// Starts, or resumes, `me`'s participation at `height`. `signed` is what the signer holds
     /// at this height (the signer's `signed_at`; empty for a fresh height): the round and step
-    /// resume from the newest, and the lock is derived from them. Returns the core and its first
-    /// outputs.
+    /// resume from the newest, and the lock is derived from them. `valid` is the last proof this
+    /// validator was asked to keep at this height ([`Output::KeepValid`]), if any: it is verified
+    /// again, since a file is not trusted for what a signature can show. Returns the core and its
+    /// first outputs.
     pub fn new(
         set: Arc<ValidatorSet>,
         me: ValidatorId,
         height: u64,
         signed: Vec<Vote>,
+        valid: Option<QuorumCertificate>,
     ) -> Result<(Core, Vec<Output>), CoreError> {
         if !set.contains(&me) {
             return Err(CoreError::NotMember(me));
@@ -242,6 +264,16 @@ impl Core {
         let suite = set.vote_suite(&me);
         if set.ids().iter().any(|id| set.vote_suite(id) != suite) {
             return Err(CoreError::MixedVoteSuites);
+        }
+        if let Some(proof) = &valid {
+            if proof.height != height {
+                return Err(CoreError::ForeignValidValue {
+                    height: proof.height,
+                    current: height,
+                });
+            }
+            verify_qc(&set, proof.clone(), VotePhase::Prepare)
+                .map_err(CoreError::RestoreValidValue)?;
         }
         let (quorum, max_faulty) = (set.quorum(), set.max_faulty());
         let mut core = Core {
@@ -251,7 +283,7 @@ impl Core {
             round: 0,
             step: Step::Propose,
             own: BTreeMap::new(),
-            valid: None,
+            valid,
             verdicts: BTreeMap::new(),
             keeper: Keeper::new(quorum, max_faulty),
             fired: Fired::default(),
@@ -440,19 +472,23 @@ impl Core {
                 && !self.fired.polka
                 && let Some(proposal) = self.keeper.proposal(round)
                 && self.verdict(proposal.block_id()) == Some(true)
-                && self
-                    .keeper
-                    .count(round, VotePhase::Prepare, proposal.block_id())
-                    >= quorum
+                && let Some(proof) =
+                    self.keeper
+                        .certificate(round, VotePhase::Prepare, proposal.block_id())
             {
-                let block_id = proposal.block_id();
+                let block_id = proof.block_id;
                 self.fired.polka = true;
+                // Kept before the vote below is asked for, so the lock never outlives its proof.
+                // A restarted core may hold a newer one than this round's: that one stays.
+                if self.valid.as_ref().is_none_or(|kept| kept.round < round) {
+                    out.push(Output::KeepValid(proof.clone()));
+                    self.valid = Some(proof);
+                }
                 if self.step == Step::Prevote {
                     self.step = Step::Precommit;
                     // Recording this precommit is what locks `block_id` at `round` (line 38).
                     self.vote(VotePhase::Commit, block_id, out);
                 }
-                self.valid = Some((round, block_id));
                 continue;
             }
             // Line 44: a quorum of prevotes for nil: precommit nil.
@@ -535,16 +571,12 @@ impl Core {
         self.value_asked = false;
         self.keeper.set_current(round);
         if self.set.leader(self.height, round) == self.me {
-            // Lines 13–14: re-propose the valid value, with the prevotes that made it valid.
-            let reproposal = self.valid.and_then(|(valid_round, block_id)| {
-                let proof = self
-                    .keeper
-                    .certificate(valid_round, VotePhase::Prepare, block_id)?;
-                Some((block_id, valid_round, proof))
-            });
-            match reproposal {
-                Some((block_id, valid_round, proof)) => {
-                    self.propose(block_id, Some(valid_round), Some(proof), out);
+            // Lines 13–14: re-propose the valid value, with the prevotes that made it valid. It
+            // is always from an earlier round, except in a core restarted below it: a crash
+            // between keeping the proof and signing the precommit can leave that.
+            match self.valid.clone().filter(|proof| proof.round < round) {
+                Some(proof) => {
+                    self.propose(proof.block_id, Some(proof.round), Some(proof), out);
                 }
                 // Line 15: a new value, which only the node can build.
                 None => {
@@ -678,6 +710,8 @@ impl Core {
     /// Algorithm 1's `validRound` and `validValue`.
     pub fn valid(&self) -> Option<(u32, BlockId)> {
         self.valid
+            .as_ref()
+            .map(|proof| (proof.round, proof.block_id))
     }
 
     pub fn height(&self) -> u64 {
