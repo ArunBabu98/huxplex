@@ -10,15 +10,27 @@
 //! | 1–2 · canonical, bounded decode; a `QuorumCert` suite | [`Refusal::Undecodable`] (the decoder itself refuses another role, so a relabelled role never decodes) |
 //! | — · a message seen before | [`Refusal::Duplicate`], before any signature work |
 //! | 3 · the voter is in the set | [`Refusal::NotMember`] |
-//! | 4 · the height is in the node's window, `current − 1 ..= current + 1` | [`Refusal::OutsideWindow`] |
+//! | 4 · the height is not below the node's window, `current − 1 ..= current + 1` | [`Refusal::OutsideWindow`] |
 //! | 5 · the voter registered a key for the height's epoch | [`Refusal::NoKeyForEpoch`] |
 //! | — · the vote's suite is the one it registered | [`Refusal::WrongSuite`] |
 //! | 6 · the signature verifies under that key, the vote's own phase and the network | [`Refusal::BadSignature`] |
 //! | 7 · an envelope: the round's leader, a fresh block built by its signer, the proof-of-lock | [`Refusal::NotLeader`], [`Refusal::WrongProposer`], [`Refusal::Proposal`] |
+//! | 8 · the height is not above the window | [`Refusal::Ahead`], naming the signer |
 //!
 //! A `PrePrepare` travels only inside an envelope ([`Refusal::LoneProposal`]), and a lone
 //! `PrePrepare` for `nil` is refused at the envelope's decode. Evidence is checked by its two
-//! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]).
+//! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]); above it, it is
+//! [`Refusal::OutsideWindow`], unverified.
+//!
+//! # Above the window
+//!
+//! A vote or proposal above the window is no use to the core, but it is how a node learns that it
+//! is behind, and a node that acts on it stops to sync. So it goes through every check before it
+//! is refused, and [`Refusal::Ahead`] means a validator really signed it (G7 · S14, D30). It is
+//! not remembered: remembered, its copy would be a duplicate once the node reached its height
+//! (D38's loss again). So a copy is verified each time it comes, as any message of the current
+//! height is the first time: one signature for a vote, and its certificate too for a proposal
+//! that carries one.
 //!
 //! # Duplicates and conflicts
 //!
@@ -71,8 +83,16 @@ pub enum Refusal {
     Duplicate,
     #[error("{0:?} is not in the validator set")]
     NotMember(ValidatorId),
+    /// Below the window; or evidence above it. Nothing was verified.
     #[error("height {height} is outside the window around {current}")]
     OutsideWindow { height: u64, current: u64 },
+    /// A vote or proposal above the window that passed every other step: `voter` did sign it.
+    #[error("{voter:?} signed at height {height}, above the window around {current}")]
+    Ahead {
+        voter: ValidatorId,
+        height: u64,
+        current: u64,
+    },
     #[error("{voter:?} registered no key for epoch {epoch}")]
     NoKeyForEpoch { voter: ValidatorId, epoch: u64 },
     #[error("{voter:?}'s vote is under a suite it did not register")]
@@ -278,8 +298,9 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Steps 3–4 for a voter at a height.
-    fn member_in_window(
+    /// Steps 3–4 for a voter at a height, which is its sender's word until its signature has
+    /// verified: nothing may be added to it.
+    fn member_not_below(
         &self,
         current: u64,
         voter: ValidatorId,
@@ -288,8 +309,20 @@ impl Pipeline {
         if !self.set.contains(&voter) {
             return Err(Refusal::NotMember(voter));
         }
-        if height + 1 < current || height > current + 1 {
+        if height < current.saturating_sub(1) {
             return Err(Refusal::OutsideWindow { height, current });
+        }
+        Ok(())
+    }
+
+    /// Step 8, for a message whose every signature has verified.
+    fn not_ahead(current: u64, voter: ValidatorId, height: u64) -> Result<(), Refusal> {
+        if height > current.saturating_add(1) {
+            return Err(Refusal::Ahead {
+                voter,
+                height,
+                current,
+            });
         }
         Ok(())
     }
@@ -298,14 +331,17 @@ impl Pipeline {
         if vote.phase == VotePhase::PrePrepare {
             return Err(Refusal::LoneProposal);
         }
-        self.member_in_window(current, vote.voter, vote.height)?;
-        verify_vote(&self.set, vote).map_err(signature_refusal)
+        let (voter, height) = (vote.voter, vote.height);
+        self.member_not_below(current, voter, height)?;
+        let vote = verify_vote(&self.set, vote).map_err(signature_refusal)?;
+        Self::not_ahead(current, voter, height)?;
+        Ok(vote)
     }
 
     fn proposal(&self, current: u64, envelope: ProposalEnvelope) -> Result<Checked, Refusal> {
         let (pre_prepare, valid_round, proof, header) = envelope.into_parts();
         let (signer, height, round) = (pre_prepare.voter, pre_prepare.height, pre_prepare.round);
-        self.member_in_window(current, signer, height)?;
+        self.member_not_below(current, signer, height)?;
         // D1: a fresh block is built by the leader that proposes it; a re-proposed one keeps the
         // header an earlier round's leader built.
         if valid_round.is_none() && header.proposer != signer {
@@ -331,6 +367,7 @@ impl Pipeline {
                 }
             })?;
         debug_assert_eq!((proposal.height(), proposal.round()), (height, round));
+        Self::not_ahead(current, signer, height)?;
         Ok(Checked::Proposal { proposal, header })
     }
 

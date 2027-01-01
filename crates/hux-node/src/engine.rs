@@ -119,11 +119,12 @@
 //! Every `rebroadcast` interval the engine re-publishes its own messages of the current round,
 //! its `Commit` votes for a block of earlier rounds (G7 D22), and its `Commit` votes at the
 //! height below, the genesis vote included, so a peer that missed them still gets them; a peer
-//! rounds behind catches up by the round skip. On verified messages from `f + 1` validators at
-//! the next height, or a message refused above the pipeline's window, it asks its driver to
-//! catch up with the peer that delivered it ([`Effect::CatchUp`]); the driver applies the
-//! committed blocks through [`Engine::apply_committed`] and resumes the engine with
-//! [`Engine::caught_up`].
+//! rounds behind catches up by the round skip. On verified messages from `f + 1` validators
+//! above this node's height, whether the next one or past the pipeline's window, it asks its
+//! driver to catch up with the peer that delivered the last of them ([`Effect::CatchUp`]); the
+//! driver applies the committed blocks through [`Engine::apply_committed`] and resumes the engine
+//! with [`Engine::caught_up`]. Nothing less starts one, since the node votes on nothing until it
+//! ends: not an unverified message, nor one validator's word (G7 · S14, D30).
 //!
 //! A catch-up can end with nothing: the peer may be Byzantine and answer with no blocks, or be
 //! out of reach. While `f + 1` validators are still known to be ahead, the engine asks again
@@ -468,7 +469,8 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     last_tick: Duration,
     /// Checked messages for a height the core has not started, with who delivered them.
     buffered: Vec<(Option<PeerId>, Checked)>,
-    /// Validators seen at the next height, and a peer that delivered one of their messages.
+    /// Validators whose verified messages were for a height above this node's, and the peer that
+    /// delivered the last of each.
     ahead: BTreeMap<ValidatorId, PeerId>,
     /// The voters of `Commit` votes for a block at the current height, by round and block, this
     /// node's own included: a quorum means the block is decided (D37).
@@ -909,11 +911,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                         return Ok(Propagation::Forward);
                     }
                     PipelineRefusal::Duplicate => {}
-                    PipelineRefusal::OutsideWindow { height, current } => {
-                        if height > current {
-                            self.want_catch_up(now, relay);
-                        }
-                    }
+                    PipelineRefusal::OutsideWindow { .. } => {}
+                    PipelineRefusal::Ahead { voter, .. } => self.saw_ahead(now, voter, relay),
                     PipelineRefusal::Undecodable(_) => self.penalize(author, Offence::Malformed),
                     _ => self.penalize(author, Offence::InvalidSignature),
                 }
@@ -1249,10 +1248,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         if height == current + 1 {
             if let (Some(peer), Some(voter)) = (relay, checked_voter(&checked)) {
-                self.ahead.insert(voter, peer);
-                if self.ahead.len() > self.set.max_faulty() {
-                    self.want_catch_up(now, peer);
-                }
+                self.saw_ahead(now, voter, peer);
             }
             self.buffer(relay, checked);
             return Ok(());
@@ -1770,7 +1766,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let verified = matches!(
             &checked,
             Ok(_)
-                | Err(PipelineRefusal::BadSignature { .. }
+                | Err(PipelineRefusal::Ahead { .. }
+                    | PipelineRefusal::BadSignature { .. }
                     | PipelineRefusal::Proposal(_)
                     | PipelineRefusal::Evidence(_))
         );
@@ -1943,6 +1940,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         peers
     }
 
+    /// Notes that `voter` signed a message for a height above this node's, which `peer`
+    /// delivered, and asks for a catch-up once `f + 1` validators have: one of them is honest,
+    /// so the height here is decided. Fewer prove nothing, and must cost nothing: a catch-up
+    /// stops the node until the peer answers, for up to [`Timeouts::catch_up_request`], so if one
+    /// faulty validator's word started it, that validator and a silent peer could keep a node
+    /// from voting for good (G7 · S14, D30).
+    fn saw_ahead(&mut self, now: Now, voter: ValidatorId, peer: PeerId) {
+        self.ahead.insert(voter, peer);
+        if self.ahead.len() > self.set.max_faulty() {
+            self.want_catch_up(now, peer);
+        }
+    }
+
+    /// Asks for a catch-up from `peer`, unless one runs or the last one ended less than
+    /// [`Timeouts::catch_up`] ago.
     fn want_catch_up(&mut self, now: Now, peer: PeerId) {
         let rested = self
             .last_catch_up
@@ -1998,6 +2010,7 @@ pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
         PipelineRefusal::Duplicate => "duplicate",
         PipelineRefusal::NotMember(_) => "not_member",
         PipelineRefusal::OutsideWindow { .. } => "outside_window",
+        PipelineRefusal::Ahead { .. } => "ahead",
         PipelineRefusal::NoKeyForEpoch { .. } => "no_key_for_epoch",
         PipelineRefusal::WrongSuite { .. } => "wrong_suite",
         PipelineRefusal::BadSignature { .. } => "bad_signature",

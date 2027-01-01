@@ -358,6 +358,13 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   two of four locked, no later round could decide. The block and its proof are now written to the
   consensus store before the vote that locks it (a new table, `valid`; existing stores gain it when
   opened). Safety was never at risk. The simulator now restarts honest validators.
+- **One forged message could take a validator out of consensus** (G7 · S14, D30, found by the
+  self-review). A vote or proposal naming a height two or more above the node's started a catch-up
+  before its signature was checked, and a node votes on nothing while it catches up: up to 10 s
+  for each, if the peer asked stays silent, and as often as the message was repeated. Such a
+  message is now verified first, a forged one costs its author, and a catch-up starts only when
+  `f + 1` validators are known to be ahead. An unsigned height of `u64::MAX` no longer stops a
+  debug build.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the

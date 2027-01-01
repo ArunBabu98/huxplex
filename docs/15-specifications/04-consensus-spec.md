@@ -194,15 +194,19 @@ G6-T4 tests them one by one:
 | 1–2 · canonical, bounded decode; a `QuorumCert` suite (another role never decodes) | `Undecodable` | `Malformed` |
 | · a message let through before (by content) | `Duplicate` | none |
 | 3 · the voter is in the set | `NotMember` | `InvalidSignature` |
-| 4 · the height is in the window `current − 1 ..= current + 1` | `OutsideWindow` | none; above the window it triggers catch-up (§9.4) |
+| 4 · the height is not below the window `current − 1 ..= current + 1` | `OutsideWindow` | none |
 | 5 · the voter registered a key for `epoch(height)` | `NoKeyForEpoch` | `InvalidSignature` |
 | · the vote's suite is the one it registered | `WrongSuite` | `InvalidSignature` |
 | 6 · the signature verifies under that key, the vote's own phase and the node's network | `BadSignature` | `InvalidSignature` |
 | 7 · an envelope: its `PrePrepare` is signed by `leader(h, r)`; a fresh block (`vr` absent) was built by its signer (`header.proposer`); a proof-of-lock is a valid `Prepare` QC (§4.2) for the same block at `vr < r` | `NotLeader`, `WrongProposer`, `Proposal` | `InvalidSignature` |
+| 8 · the height is not above the window | `Ahead`, naming the signer | none; the signer counts towards a catch-up (§9.4) |
 
+- A vote or proposal above the window passes every other check before it is refused, because a
+  node acts on it: `Ahead` means its validator signed it (G7 D30). A height is its sender's word
+  until then, so nothing is computed from it that could overflow.
 - A `PrePrepare` travels only inside an envelope (`LoneProposal`).
 - Evidence is checked by its signatures (§4.3), at any height up to `current + 1`
-  (`Evidence`). Its duplicate slot is `(height, round, tag, offender)`, where a double-sign's
+  (`Evidence`); above it, it is `OutsideWindow`, unverified, and starts nothing. Its duplicate slot is `(height, round, tag, offender)`, where a double-sign's
   tag is its phase and a causal regression's is `0x82`, so the two never shadow each other.
 - Penalties cost the gossip envelope's author, never a relay; duplicates and window misses
   cost nothing (D26).
@@ -504,9 +508,12 @@ not answer) nothing at the height is resent. Messages for the next height are bu
 
 ### 9.4 Catch-up
 
-A node more than one height behind syncs (D11): on verified messages from `f + 1` validators
-at a higher height, or a message refused above the window, it runs `GetCommitted(from, max ≤
-64)` with the peer that delivered it. Each batch is checked by `check_batch` (`hux-consensus/src/sync.rs`: at most the number
+A node behind syncs (D11): on verified messages from `f + 1` validators at higher heights, the
+next one or any above the window, it runs `GetCommitted(from, max ≤ 64)` with the peer that
+delivered the last of them. One of the `f + 1` is honest, so the node's height is decided. Nothing
+less may start a catch-up, because the node votes on nothing until it ends: until G7 D30 one
+message above the window did, its signature unchecked, so any peer could hold a validator out of
+consensus by repeating it. Each batch is checked by `check_batch` (`hux-consensus/src/sync.rs`: at most the number
 asked; consecutive heights from the tip, each block following the one before it; each block's
 `Commit` QC verified and for that block; each block's parent certificate present, verified and
 for its parent) and applied through the ledger; a wrong answer costs the peer `BadBlockResponse`. While

@@ -20,7 +20,8 @@
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a vote the keeper let go for its voter's higher round is counted when it comes again (D41) | `d41_a_vote_replaced_by_a_higher_round_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
-//! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
+//! | signed messages of `f + 1` validators above the node's height ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
+//! | forged messages above the window, in every validator's name, ask for none and cost their author; nor does one validator signing any number of heights; a second one does (G7 D30) | `d30_neither_forged_messages_nor_one_validator_start_a_catch_up` |
 //! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
 //! | a refused message costs its gossip author, by what was wrong; a repeat costs nothing | `refusals_cost_the_author_not_the_relay` |
 //! | a valid block gets a prevote for it, and its parent certificate is adopted | `a_valid_block_gets_a_prevote_for_it` |
@@ -1133,7 +1134,8 @@ fn a_node_behind_asks_to_catch_up() {
         .on_consensus(NOW, third, third, &bytes)
         .unwrap();
     assert!(catch_ups(&mut verdict).is_empty());
-    // Once it ended, and the interval has passed, a message above the window asks for one.
+    // Once it ended, and the interval has passed, a message above the window asks for one:
+    // three validators are known to be ahead.
     verdict.engine.caught_up(NOW).unwrap();
     let later = Now {
         mono: common::FAST.catch_up,
@@ -1154,6 +1156,64 @@ fn a_node_behind_asks_to_catch_up() {
     assert_eq!(
         catch_ups(&mut verdict),
         vec![Effect::CatchUp { peer: third }]
+    );
+}
+
+/// A catch-up stops the node until the peer answers, so what starts one must be proof. Before
+/// G7 D30 any one message above the window did, its signature never checked: a peer could hold a
+/// validator in catch-ups, and out of consensus, for good.
+#[test]
+fn d30_neither_forged_messages_nor_one_validator_start_a_catch_up() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let [attacker, relay] = [chain.keys[others[2]].peer, chain.keys[others[1]].peer];
+    let at = |turn: u32| Now {
+        mono: common::FAST.catch_up * turn,
+        wall_ms: NOW.wall_ms,
+    };
+    let block = BlockId([5; 32]);
+    // Forged, in the name of every other validator: signed by the attacker's own key. Each turn
+    // is a whole interval on, so nothing but the rule holds a catch-up back.
+    for (turn, &voter) in (1..).zip(others.iter().cycle().take(6)) {
+        let mut bytes_of = vote_bytes(&chain, voter, 9, turn, VotePhase::Prepare, block);
+        let signature_byte = bytes_of.len() - 1;
+        bytes_of[signature_byte] ^= 1;
+        let heard = verdict
+            .engine
+            .on_consensus(at(turn), attacker, relay, &bytes_of)
+            .unwrap();
+        assert_eq!(heard, Propagation::Withhold);
+        assert_eq!(
+            verdict.engine.take_effects(),
+            vec![Effect::Penalize {
+                peer: attacker,
+                offence: Offence::InvalidSignature
+            }]
+        );
+    }
+    // One validator, faulty for all a node can tell, signs for any height it likes: next to this
+    // node's, above the window, and far above. It proves nothing and costs nothing.
+    for (turn, height) in (7..).zip([2, 3, 9, 15, 9]) {
+        let bytes = vote_bytes(&chain, others[0], height, turn, VotePhase::Commit, block);
+        verdict
+            .engine
+            .on_consensus(at(turn), attacker, relay, &bytes)
+            .unwrap();
+        assert_eq!(verdict.engine.take_effects(), vec![], "at height {height}");
+    }
+    assert_eq!(verdict.engine.status().catch_ups, 0);
+    // A second one, f + 1 in all: one of them is honest, so the node is behind.
+    let bytes = vote_bytes(&chain, others[1], 9, 0, VotePhase::Prepare, block);
+    verdict
+        .engine
+        .on_consensus(at(12), relay, relay, &bytes)
+        .unwrap();
+    assert_eq!(
+        verdict.engine.take_effects(),
+        vec![Effect::CatchUp { peer: relay }]
     );
 }
 

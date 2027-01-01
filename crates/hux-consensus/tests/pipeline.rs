@@ -9,7 +9,10 @@
 //! |---|---|---|
 //! | a `Prepare` relabelled `Commit` | `BadSignature` | `g6_t4_a_prepare_replayed_as_a_commit_is_refused` |
 //! | into another height, inside the window | `BadSignature` | `g6_t4_a_vote_replayed_into_another_height_is_refused` |
-//! | into a height outside the window | `OutsideWindow` | the same |
+//! | into a height below the window | `OutsideWindow`, unverified | the same |
+//! | above the window: a message its validator signed | `Ahead`, naming it, each time it comes | `above_the_window_only_a_signed_message_says_its_signer_is_ahead` |
+//! | above the window: a forged or misaddressed one (G7 D30) | as inside it, never `Ahead` | the same |
+//! | a height at the end of `u64` | by name, no overflow | `a_height_at_the_end_of_the_range_is_refused_by_name` |
 //! | into another round | `BadSignature` | `g6_t4_a_vote_replayed_into_another_round_is_refused` |
 //! | from another network | `BadSignature` | `g6_t4_a_vote_from_another_network_is_refused` |
 //! | into another epoch | `BadSignature`, or `NoKeyForEpoch` past the last | `g6_t4_a_vote_replayed_into_another_epoch_is_refused` |
@@ -153,16 +156,91 @@ fn g6_t4_a_vote_replayed_into_another_height_is_refused() {
             "inside the window, at {height}"
         );
     }
-    // The window is current − 1 ..= current + 1; past it nothing is verified at all.
-    for height in [H - 2, H + 2] {
+    // The window is current − 1 ..= current + 1; below it nothing is verified at all. Above it,
+    // see `above_the_window_only_a_signed_message_says_its_signer_is_ahead`.
+    let mut below = signed(1, H, 0, PREVOTE, A);
+    below.height = H - 2;
+    for vote in [below, signed(1, H - 2, 0, PREVOTE, A)] {
         assert_eq!(
-            refused(&mut p, H, bytes(signed(1, height, 0, PREVOTE, A))),
-            Refusal::OutsideWindow { height, current: H }
+            refused(&mut p, H, bytes(vote)),
+            Refusal::OutsideWindow {
+                height: H - 2,
+                current: H
+            }
         );
     }
     for height in [H - 1, H + 1] {
         assert!(p.check(H, &bytes(signed(2, height, 0, PREVOTE, A))).is_ok());
     }
+}
+
+/// A node that takes a message for proof that it is behind stops to sync, so `Ahead` must mean
+/// that a validator signed it (G7 · S14, D30).
+#[test]
+fn above_the_window_only_a_signed_message_says_its_signer_is_ahead() {
+    let mut p = pipeline();
+    let ahead = |voter, height| Refusal::Ahead {
+        voter: v(voter),
+        height,
+        current: H,
+    };
+    for height in [H + 2, H + 3, EPOCH + 5] {
+        // Anyone can write a member's name and a height; only the member can sign them.
+        let mut forged = signed(1, H, 0, PREVOTE, A);
+        forged.height = height;
+        assert_eq!(
+            refused(&mut p, H, bytes(forged)),
+            Refusal::BadSignature { voter: v(1) }
+        );
+        let genuine = bytes(signed(1, height, 0, PREVOTE, A));
+        assert_eq!(refused(&mut p, H, genuine.clone()), ahead(1, height));
+        // Not remembered as let through: it says the same each time it comes...
+        assert_eq!(refused(&mut p, H, genuine.clone()), ahead(1, height));
+        // ...and is a vote like any other once the node is there.
+        assert!(pipeline().check(height, &genuine).is_ok());
+        assert!(p.check(height - 1, &genuine).is_ok());
+    }
+    // A proposal is held to the same: its leader's signature, its leader, its builder.
+    let (height, l) = (H + 2, leader(H + 2, 0));
+    let genuine = envelope(l, 0, header(height, l), None);
+    assert_eq!(refused(&mut p, H, genuine), ahead(l, height));
+    let other = (l + 1) % 4;
+    assert!(matches!(
+        refused(&mut p, H, envelope(other, 0, header(height, other), None)),
+        Refusal::NotLeader { .. }
+    ));
+    assert_eq!(
+        refused(&mut p, H, envelope(l, 0, header(height, other), None)),
+        Refusal::WrongProposer { proposer: v(other) }
+    );
+    let id = header(height, l).id();
+    let mut pre_prepare = signed(l, height, 0, VotePhase::PrePrepare, id);
+    pre_prepare.sig = signed(other, height, 0, VotePhase::PrePrepare, id).sig;
+    let forged = ProposalEnvelope::new(pre_prepare, None, None, header(height, l)).unwrap();
+    assert_eq!(
+        refused(&mut p, H, ConsensusMessage::Proposal(forged).encode()),
+        Refusal::BadSignature { voter: v(l) }
+    );
+}
+
+/// The height is the sender's word until its signature verifies, so no arithmetic on it may
+/// overflow: `height + 1` would stop a debug build on one unsigned message.
+#[test]
+fn a_height_at_the_end_of_the_range_is_refused_by_name() {
+    let mut p = pipeline();
+    for current in [1, H] {
+        let mut last = signed(1, H, 0, PREVOTE, A);
+        last.height = u64::MAX;
+        assert_eq!(
+            refused(&mut p, current, bytes(last)),
+            Refusal::NoKeyForEpoch {
+                voter: v(1),
+                epoch: u64::MAX / EPOCH
+            }
+        );
+    }
+    // At height 1 the window reaches down to genesis and no further.
+    assert!(p.check(1, &bytes(signed(1, 0, 0, PREVOTE, A))).is_ok());
 }
 
 #[test]
@@ -492,15 +570,12 @@ fn envelopes_are_checked_by_name() {
         refused(&mut p, H, mismatched.encode()),
         Refusal::Proposal(ProposalRefusal::ProofMismatch)
     );
-    // An envelope outside the window is refused before the leader is even looked at.
+    // An envelope below the window is refused before the leader is even looked at.
+    let other = (leader(H - 2, 0) + 1) % 4;
     assert_eq!(
-        refused(
-            &mut p,
-            H,
-            envelope(leader(H + 2, 0), 0, header(H + 2, leader(H + 2, 0)), None)
-        ),
+        refused(&mut p, H, envelope(other, 0, header(H - 2, other), None)),
         Refusal::OutsideWindow {
-            height: H + 2,
+            height: H - 2,
             current: H
         }
     );
