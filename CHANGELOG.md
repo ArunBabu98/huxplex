@@ -338,7 +338,9 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     memory within its rule. CI run 52979385933 (the same commit) green on x86_64, aarch64 and
     aarch64-darwin.
   - It also showed a killed node's restart slowing as its ledger grows: 0.1 s at the start, 0.9 s
-    (at most 3.0 s) at 1.5 GiB, because redb reads the whole file to repair it. Left open in D27.
+    (at most 3.0 s) at 1.5 GiB, because redb reads the whole file to repair it. redb's
+    quick-repair would hold it near 0.3 s, but each commit would write about 1 MiB more for each
+    4 GiB of ledger, so it stays off in v1 (D27, the owner's decision, 2027-01-01).
   - A node's memory counts as level up to what it holds with its caches full (128 MiB): redb
     empties its cache whenever its file grows, and refilling it is not a leak.
   - S7's `the_greeting_names_the_validator_and_network` failed on aarch64 in CI run 52968017928: it
