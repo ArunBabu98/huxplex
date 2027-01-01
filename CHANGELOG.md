@@ -318,9 +318,9 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
     with a simulated slow start, not measured on a runner); it is now timed from the node's
     `ready`, and printed.
   - CI run 52824124750 green on x86_64, aarch64 and aarch64-darwin, both new steps included.
-- **S13 · the soak, G7-T1** (D14, D26, the owner's four decisions; the 24-hour run is still to
-  come): `hux-node/tests/devnet_soak.rs`, four validators and four signers as processes under
-  steady load and bursts, a node or signer killed every few minutes, planned halts of two nodes,
+- **S13 · the soak, G7-T1** (D14, D26, the owner's four decisions):
+  `hux-node/tests/devnet_soak.rs`, four validators and four signers as processes under steady load
+  and bursts, a node or signer killed every few minutes, planned halts of two nodes,
   two followers joining, two parameter changes and a slash.
   - It fails on any disagreement, on 60 s without a block outside a planned halt, on a lost or
     foreign transaction, on a burn that does not match the HUX missing from the state, and on
@@ -332,6 +332,13 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   - Five minutes of it passed 30 of 30 repeats on arm64 macOS, 15 of them beside 8 CPU burners;
     eight mutants of its checks were each caught. A 90-minute rehearsal passed: 4,555 heights,
     6,050 transactions, none lost, 134 kills, memory level.
+  - **The 24-hour run passed** on 2027-01-01 (`9224033`, release, arm64 macOS): 76,972 heights, one
+    block each 1.12 s, never more than 2.0 s apart outside the four planned halts; 92,619
+    transactions, none lost; 287 kills in rotation, all recovered; no disagreement; state flat and
+    memory within its rule. CI run 52979385933 (the same commit) green on x86_64, aarch64 and
+    aarch64-darwin.
+  - It also showed a killed node's restart slowing as its ledger grows: 0.1 s at the start, 0.9 s
+    (at most 3.0 s) at 1.5 GiB, because redb reads the whole file to repair it. Left open in D27.
   - A node's memory counts as level up to what it holds with its caches full (128 MiB): redb
     empties its cache whenever its file grows, and refilling it is not a leak.
   - S7's `the_greeting_names_the_validator_and_network` failed on aarch64 in CI run 52968017928: it
