@@ -1,5 +1,8 @@
 //! **G3-T3 — kind balance is conserved.** No transaction creates or destroys value; in v1 the
 //! only supply is genesis (ADR-0024 §4), so total supply per label is a constant of the chain.
+//! Since G7 · S3 one label may fall, HUX, by a burn of at least the fee; this suite's labels are
+//! test labels (`HUX` here is not the fee asset), so its claim stands as written for them, and
+//! G7-E1 (`tests/fee.rs`) holds the burn.
 //!
 //! Adversarial, not asserted: random honest transfers are interleaved with forgeries built to
 //! break balance in each way a buggy check could miss:

@@ -29,14 +29,17 @@
 
 pub mod block;
 pub mod evidence;
+mod kinded;
 pub mod message;
 pub mod resource;
 pub mod transaction;
 pub mod validator;
 pub mod vote;
 
-pub use block::{Block, BlockHeader, CausalStamp, tx_root};
-pub use evidence::{DoubleSign, Evidence, EvidenceFault, MAX_EVIDENCE_LEN};
+pub use block::{Block, BlockHeader, CausalStamp, STAMP_SHARD, StampFault, tx_root};
+pub use evidence::{
+    CausalRegression, DoubleSign, Evidence, EvidenceFault, EvidenceSlot, MAX_EVIDENCE_LEN,
+};
 pub use message::{
     BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage, EnvelopeFault,
     MAX_BLOCK_REQUEST_LEN, MAX_BLOCK_RESPONSE_LEN, MAX_COMMITTED_BATCH, MAX_CONSENSUS_MESSAGE_LEN,

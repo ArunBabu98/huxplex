@@ -88,10 +88,11 @@ use std::{
 };
 
 use futures::StreamExt;
+use hux_consensus::ValidatorSet;
 use hux_crypto::{context::Network, hash::shake::shake256_32, signature::Keypair};
 use hux_types::{
     codec::Codec,
-    consensus::{BlockRequest, BlockResponse},
+    consensus::{BlockRequest, BlockResponse, ValidatorId},
 };
 use libp2p::{
     Multiaddr, StreamProtocol, Swarm,
@@ -122,6 +123,7 @@ use crate::{
     message::{DhtEntry, GossipMessage, MAX_ENVELOPE_LEN},
     peer::PeerId,
     peers::{Offence, PeerPolicy, PeerState, PeerTable, Verdict},
+    record::{RecordKind, RecordRefusal, ValidatorAddress, check_record, validator_record_key},
     topic::GossipTopic,
     transport::{
         cert::CertError,
@@ -158,6 +160,9 @@ pub struct NodeConfig {
     /// each arrives with a [`Judgement`] to answer with [`NodeHandle::propagate`]. Messages on
     /// other topics are forwarded as soon as their envelope checks.
     pub judged_topics: Vec<GossipTopic>,
+    /// The chain's validators, whose records this node holds to their registrations
+    /// ([`crate::record`]; G7 · S10, plan D21). `None` holds no validator record at all.
+    pub validators: Option<Arc<ValidatorSet>>,
 }
 
 /// What a node knows of one peer ([`NodeHandle::peer_report`]).
@@ -204,6 +209,7 @@ impl NodeConfig {
             max_peers: 128,
             event_buffer: 4096,
             judged_topics: Vec::new(),
+            validators: None,
         }
     }
 }
@@ -289,7 +295,7 @@ pub enum NodeError {
 enum Command {
     Publish(GossipMessage, oneshot::Sender<Result<(), NodeError>>),
     PutRecord(DhtEntry, oneshot::Sender<Result<(), NodeError>>),
-    GetRecord(PeerId, oneshot::Sender<Option<DhtEntry>>),
+    GetRecord(Vec<u8>, oneshot::Sender<Option<DhtEntry>>),
     Dial(PeerId, SocketAddr),
     ConnectedPeers(oneshot::Sender<Vec<PeerId>>),
     RoutingTable(oneshot::Sender<Vec<PeerId>>),
@@ -423,6 +429,7 @@ impl Node {
                 .iter()
                 .map(|topic| topic.as_str().to_owned())
                 .collect(),
+            validators: config.validators,
         };
         for (peer, addr) in config.bootstrap {
             driver.dial(peer, addr);
@@ -480,7 +487,25 @@ impl NodeHandle {
 
     /// The validated record published by `peer`, if the DHT holds one.
     pub async fn get_record(&self, peer: PeerId) -> Result<Option<DhtEntry>, NodeError> {
-        self.request(|tx| Command::GetRecord(peer, tx)).await
+        self.request(|tx| Command::GetRecord(peer.id.to_vec(), tx))
+            .await
+    }
+
+    /// Validator `id`'s record and the address it gives, if the DHT holds one that its
+    /// registration allows ([`crate::record`]): the newest found. Always `None` on a node started
+    /// without the validator set.
+    pub async fn get_validator_record(
+        &self,
+        id: ValidatorId,
+    ) -> Result<Option<(DhtEntry, ValidatorAddress)>, NodeError> {
+        let entry = self
+            .request(|tx| Command::GetRecord(validator_record_key(&id), tx))
+            .await?;
+        Ok(entry.and_then(|entry| {
+            ValidatorAddress::decode(&entry.value)
+                .ok()
+                .map(|address| (entry, address))
+        }))
     }
 
     /// Stops the node, whatever handles to it remain, and returns once its swarm is dropped:
@@ -647,18 +672,19 @@ fn kad_behaviour(local: libp2p::PeerId, network: Network) -> kad::Behaviour<Memo
     kad
 }
 
-/// Validates a DHT record against the rules in the module docs. `None` if it fails any.
-fn validate_record(record: &Record, network: Network) -> Option<DhtEntry> {
-    let entry = DhtEntry::decode(&record.value).ok()?;
-    let signer = PeerId::from_ml_dsa_pk(entry.signer_pk.clone());
-    let well_keyed = record.key.as_ref() == entry.key.as_slice() && entry.key == signer.id;
-    (entry.network == network && well_keyed && entry.verify().ok()?).then_some(entry)
+/// Holds a DHT record to [`crate::record`]'s rule, under the key it is stored or found under.
+fn validate_record(
+    record: &Record,
+    network: Network,
+    validators: Option<&ValidatorSet>,
+) -> Result<(DhtEntry, RecordKind), RecordRefusal> {
+    check_record(record.key.as_ref(), &record.value, network, validators)
 }
 
-/// A lookup in flight: who asked, for whose record, and the best valid record seen so far.
+/// A lookup in flight: who asked, for which key, and the best valid record seen so far.
 struct PendingGet {
     reply: oneshot::Sender<Option<DhtEntry>>,
-    peer: PeerId,
+    key: Vec<u8>,
     best: Option<DhtEntry>,
 }
 
@@ -678,6 +704,8 @@ struct Driver {
     connections: HashMap<libp2p::PeerId, Vec<(ConnectionId, Instant)>>,
     /// The topics whose messages wait for the application's judgement (D40).
     judged_topics: HashSet<String>,
+    /// The validator set validator records are held to (D21).
+    validators: Option<Arc<ValidatorSet>>,
 }
 
 impl Driver {
@@ -726,7 +754,9 @@ impl Driver {
     fn held_record(&mut self, key: &RecordKey) -> Option<DhtEntry> {
         let network = self.network;
         let held = self.swarm.behaviour_mut().kad.store_mut().get(key)?;
-        validate_record(&held, network)
+        validate_record(&held, network, self.validators.as_deref())
+            .ok()
+            .map(|(entry, _)| entry)
     }
 
     fn dial(&mut self, peer: PeerId, addr: SocketAddr) {
@@ -751,11 +781,10 @@ impl Driver {
             }
             Command::PutRecord(entry, reply) => {
                 let record = Record::new(RecordKey::new(&entry.key), entry.encode());
-                if validate_record(&record, self.network).is_none() {
-                    let _ = reply.send(Err(NodeError::Invalid(
-                        "a record must verify, be on this network, and be keyed by its signer"
-                            .into(),
-                    )));
+                if let Err(refusal) =
+                    validate_record(&record, self.network, self.validators.as_deref())
+                {
+                    let _ = reply.send(Err(NodeError::Invalid(refusal.to_string())));
                     return;
                 }
                 if let Some(held) = self.held_record(&record.key) {
@@ -781,17 +810,17 @@ impl Driver {
                     }
                 }
             }
-            Command::GetRecord(peer, reply) => {
+            Command::GetRecord(key, reply) => {
                 let id = self
                     .swarm
                     .behaviour_mut()
                     .kad
-                    .get_record(RecordKey::new(&peer.id));
+                    .get_record(RecordKey::new(&key));
                 self.pending_gets.insert(
                     id,
                     PendingGet {
                         reply,
-                        peer,
+                        key,
                         best: None,
                     },
                 );
@@ -1217,7 +1246,9 @@ impl Driver {
                 let Some(peer) = PeerId::from_libp2p(&source) else {
                     return;
                 };
-                let Some(entry) = validate_record(&record, self.network) else {
+                let Ok((entry, _)) =
+                    validate_record(&record, self.network, self.validators.as_deref())
+                else {
                     self.penalize(peer, Offence::InvalidRecord);
                     return;
                 };
@@ -1251,9 +1282,15 @@ impl Driver {
                 QueryResult::GetRecord(result) => {
                     if let Ok(GetRecordOk::FoundRecord(found)) = result {
                         if let Some(pending) = self.pending_gets.get_mut(&id) {
-                            let peer = pending.peer;
-                            match validate_record(&found.record, self.network)
-                                .filter(|entry| entry.key == peer.id)
+                            let sought = pending.key.as_slice();
+                            match validate_record(
+                                &found.record,
+                                self.network,
+                                self.validators.as_deref(),
+                            )
+                            .ok()
+                            .map(|(entry, _)| entry)
+                            .filter(|entry| entry.key == sought)
                             {
                                 // Peers may hold different generations; keep the newest.
                                 Some(entry) => {

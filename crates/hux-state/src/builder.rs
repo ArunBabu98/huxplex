@@ -26,6 +26,17 @@
 //! [`build`] stops after [`MAX_DRY_RUNS`] rounds and says so ([`BuildError::GasDiverged`]): the
 //! program's author owns that problem (D8).
 //!
+//! # Paying the fee (G7 · S3, D2)
+//!
+//! Under a non-zero `gas_price`, a transaction must burn at least `gas_price × weight`, and its
+//! weight counts its own bytes, which depend on how much it burns: a smaller change output is a
+//! shorter varint. [`paying`] breaks this cycle the same way: it builds with a burn of 0, then
+//! with the fee that transaction would owe, and stops at the first transaction that burns at
+//! least its own fee. A burn above the fee is valid (and all of it is destroyed), so the burn
+//! only ever rises, and with the usual shape (a larger burn never lengthens the transaction) the
+//! second build already pays. [`paying`] stops after [`MAX_FEE_ROUNDS`] builds and says so
+//! ([`BuildError::FeeDiverged`]).
+//!
 //! A dry run gives each program the transaction limit to run on. The ledger gives it what the
 //! declaration leaves, which is exactly what it consumed in the dry run. A run's charges do not
 //! depend on its budget, only whether it can pay them, so it ends the same way, with the same gas.
@@ -41,18 +52,25 @@ use std::collections::BTreeMap;
 
 use hux_types::{
     codec::Codec,
-    consensus::{Hash32, LogicProof, OutputsMismatch, Resource, Transaction, TxBody, TxWeight},
+    consensus::{
+        Evidence, Hash32, LogicProof, OutputsMismatch, Resource, Transaction, TxBody, TxWeight,
+        ValidatorId,
+    },
 };
 use hux_vm::{Refusal, validate_program};
 
 use crate::{
-    logic::{program_id, spender_binding},
-    params::LedgerParams,
+    fee::fee,
+    logic::{parameters_resource, program_id, spender_binding},
+    params::{LedgerParams, Parameters},
     stf::{StfError, run_programs},
 };
 
 /// How many dry runs [`build`] makes before it gives up on a declaration that does not settle.
 pub const MAX_DRY_RUNS: usize = 16;
+
+/// How many builds [`paying`] makes before it gives up on a burn that does not cover its fee.
+pub const MAX_FEE_ROUNDS: usize = 16;
 
 /// Why a transaction could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +93,12 @@ pub enum BuildError {
     DryRun(StfError),
     #[error("the programs' gas did not settle in {MAX_DRY_RUNS} dry runs (G4 D8)")]
     GasDiverged,
+    #[error("the fee overflows u128 (G7 D2)")]
+    FeeOverflow,
+    #[error("the burn did not cover the fee in {MAX_FEE_ROUNDS} builds (G7 D2)")]
+    FeeDiverged,
+    #[error("the parameters resource's nonce cannot be raised past u64::MAX (G7 D6)")]
+    NonceExhausted,
 }
 
 /// How one input of a transaction [`build`] makes is unlocked.
@@ -255,4 +279,96 @@ pub fn build(
         body.weight.wasm_gas = run.gas;
     }
     Err(BuildError::GasDiverged)
+}
+
+/// A transaction that burns at least its own fee under `params` (see the
+/// [module documentation](self#paying-the-fee-g7--s3-d2)).
+///
+/// `build(burn)` must return the transaction the caller wants, burning `burn` HUX: typically by
+/// taking `burn` off a HUX change output. It is called with 0 first, then with the fee the last
+/// transaction owed, and so on, the burn never falling; the first transaction whose burn covers
+/// its fee is returned. `build` decides what a burn it cannot afford means, and returns its own
+/// error, which is passed on.
+///
+/// Only the burn's arithmetic is checked here. Whether the transaction is valid, its burn
+/// included, is still the ledger's call (check 9).
+pub fn paying(
+    params: &LedgerParams,
+    mut build: impl FnMut(u128) -> Result<Transaction, BuildError>,
+) -> Result<Transaction, BuildError> {
+    let mut burn = 0;
+    for _ in 0..MAX_FEE_ROUNDS {
+        let tx = build(burn)?;
+        let due = fee(params, &tx.body.weight).ok_or(BuildError::FeeOverflow)?;
+        if burn >= due {
+            return Ok(tx);
+        }
+        burn = due;
+    }
+    Err(BuildError::FeeDiverged)
+}
+
+/// The slash that burns `bond` on `evidence` (G7 · S4; ADR-0027 §3): the bond its only input, the
+/// evidence its proof, nothing created and nothing signed, its weight sealed. Anyone may build and
+/// submit it, and it is the same transaction whoever does, so the network's copies are one.
+///
+/// Whether it is *valid* (the bond live and the evidence's offender's, the evidence convicting
+/// under the chain's validator set) is the ledger's call. A slash owes no fee (G7 · S5).
+pub fn slash(
+    network: Network,
+    bond: &Resource,
+    evidence: Evidence,
+) -> Result<Transaction, BuildError> {
+    let mut body = TxBody {
+        suite: bond.suite,
+        consumed: vec![bond.commitment()],
+        nullifiers: vec![bond.nullifier(&spender_binding(network))],
+        created: Vec::new(),
+        proofs: vec![LogicProof::Evidence(Box::new(evidence))],
+        weight: TxWeight::default(),
+    };
+    seal_weight(&mut body, &[], 0)?;
+    Ok(Transaction {
+        body,
+        witnesses: Vec::new(),
+        outputs: Vec::new(),
+    })
+}
+
+/// The parameter change that replaces `current`, the live parameters resource, with one holding
+/// `next` (G7 · S5; ADR-0027 §4), signed by each validator in `signers` with its registered
+/// `Transaction` key: the parameters its only input, a quorum its proof, the next parameters its
+/// only output, one witness per signer, its weight sealed. It owes no fee.
+///
+/// The signers are put in ascending `ValidatorId` order, as the ledger requires, each witness
+/// beside its signer's id. The next resource's nonce is `current`'s plus one, so it is always
+/// fresh, even when `next` restores values the chain held before. Whether it is *valid* (enough
+/// validators, each key its registration's, `next` safe) is the ledger's call.
+pub fn change_parameters(
+    network: Network,
+    current: &Resource,
+    next: &Parameters,
+    signers: &[(ValidatorId, &Keypair)],
+) -> Result<Transaction, BuildError> {
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|(id, _)| *id);
+    let nonce = current
+        .nonce
+        .checked_add(1)
+        .ok_or(BuildError::NonceExhausted)?;
+    let renewed = parameters_resource(current.suite, next, nonce);
+    let mut body = TxBody {
+        suite: current.suite,
+        consumed: vec![current.commitment()],
+        nullifiers: vec![current.nullifier(&spender_binding(network))],
+        created: vec![renewed.commitment()],
+        proofs: vec![LogicProof::Quorum {
+            signers: signers.iter().map(|(id, _)| *id).collect(),
+        }],
+        weight: TxWeight::default(),
+    };
+    let outputs = vec![renewed];
+    seal_weight(&mut body, &outputs, signers.len())?;
+    let keys: Vec<&Keypair> = signers.iter().map(|(_, keypair)| *keypair).collect();
+    sign(body, outputs, &keys, network)
 }

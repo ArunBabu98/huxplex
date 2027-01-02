@@ -1,6 +1,6 @@
 [package]
 name = "hux-node"
-description = "Huxplex — the node (gate G6): where the ledger, the network, the consensus core, the signer and the mempool meet."
+description = "Huxplex — the node (gates G6, G7): where the ledger, the network, the consensus core, the signer and the mempool meet; the hux-node binary and its tools."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,7 +22,20 @@ hux-network.workspace = true
 thiserror.workspace = true
 redb.workspace = true
 zeroize.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# G7 · S8 (D9, D19): the binary. Its configuration is a strict subset of TOML read by a parser
+# of our own (config::subset), and its HTTP routes a responder of our own on tokio's sockets
+# ("net", "io-util"): neither brings a crate. "signal" stops a node gracefully on SIGTERM. serde
+# derives the genesis file's canonical encoding; hex writes ids and reads bootstrap peers.
+serde.workspace = true
+hex.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "signal"] }
+
+[[bin]]
+name = "hux-node"
+path = "src/main.rs"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+# G7 · S13: the soak assembles the small program its transactions run (tests/common/load.rs).
+# Already below hux-node, through hux-state.
+hux-vm.workspace = true

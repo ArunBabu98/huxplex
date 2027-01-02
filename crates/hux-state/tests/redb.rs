@@ -3,7 +3,7 @@
 //!
 //! | Test | Property |
 //! |---|---|
-//! | conformance | replayed block by block, redb holds **exactly** what the in-memory reference store holds: roots, tip, blocks, every resource, nullifier and tree node |
+//! | conformance | replayed block by block, redb holds **exactly** what the in-memory reference store holds: roots, tip, blocks, every resource, nullifier and tree node; each store's `sizes` counts exactly the members a scan finds, and redb's disk size is its file's (G7 · S9) |
 //! | reopen | closing and reopening gives back exactly what was committed, and the chain continues from it |
 //! | refusals | a stale or inconsistent commit writes nothing **to disk**, checked after reopening |
 //! | damage | every kind of damage a half-applied or corrupted file could hold is caught, by [`audit`] or on open |
@@ -132,7 +132,41 @@ fn redb_holds_exactly_what_the_memory_store_holds_after_every_block() {
             audit(on_disk.store()).unwrap(),
             audit(memory.store()).unwrap()
         );
+        // The sizes the node's metrics read (G7 · S9, plan D20): each store's counts are exactly
+        // its sets' members, as a scan finds them; only redb's are on disk, and its disk size is
+        // the file's.
+        sizes_match_a_scan(on_disk.store(), true, height);
+        sizes_match_a_scan(memory.store(), false, height);
+        assert_eq!(
+            on_disk.store().sizes().unwrap().disk_bytes,
+            Some(std::fs::metadata(db_path(&dir)).unwrap().len())
+        );
     }
+}
+
+/// `store`'s sizes count the live resources and spent nullifiers a scan finds, and give a disk
+/// size if and only if `disk`.
+fn sizes_match_a_scan(store: &impl StateStore, disk: bool, height: u64) {
+    let (mut resources, mut spent) = (0, 0);
+    store
+        .scan_resources(&mut |_| {
+            resources += 1;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .scan_spent(&mut |_| {
+            spent += 1;
+            Ok(())
+        })
+        .unwrap();
+    let sizes = store.sizes().unwrap();
+    assert_eq!(
+        sizes.resources, resources,
+        "height {height}: live resources"
+    );
+    assert_eq!(sizes.spent, spent, "height {height}: spent nullifiers");
+    assert_eq!(sizes.disk_bytes.is_some(), disk, "height {height}: on disk");
 }
 
 /// The world's genesis allocations, as `ledger_on` makes them.

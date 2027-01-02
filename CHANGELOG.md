@@ -10,6 +10,482 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### G7 — Devnet, the v1 exit gate, in progress
+Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-plan/09-g7-devnet.md).
+
+#### Added
+- **ADR-0027** (accepted 2026-12-29, as proposed; its four framing choices the owner's):
+  - One G7, the economy first: HUX, fees, stake, slashing and parameters are built before the
+    devnet, so the 24-hour soak runs on them. v1 is not split.
+  - HUX is a label created at genesis. A fee is `gas_price` times fee-model's weight scalar, paid
+    as a HUX imbalance and burned whole; no mint, no block rewards. It amends ADR-0024 §4.
+  - Bonds are HUX under a stake logic, created at genesis and never unbonded in v1. A slash is a
+    transaction carrying evidence (`LogicProof` kind 4): a double-sign, or a causal regression,
+    provable from two headers.
+  - Parameters (`gas_price`, `min_bond`, block limits) live in state and change by a transaction
+    witnessed by ⌊2n/3⌋ + 1 validators (`LogicProof` kind 5), from the next block.
+  - The causal stamp is exactly one `vclock` entry, shard 0, the parent's plus one.
+  - The signer runs as its own process; the seed and identity key stay offline; the identity key
+    gets its HD path; a registration binds a `Transaction` key. It amends ADR-0026.
+  - The devnet is processes on one machine; the 24-hour soak runs locally.
+- **S1 · a validator's keys** (D7):
+  - The `Identity` key has an HD path: an SLH-DSA seed is the HKDF-SHA-256 expansion of the BIP32
+    child at its path (`derive_slh_dsa_seed_at`), and a validator's identity is at
+    `m/44'/931931'/2'/0'/0'`. Its KAT was computed by an independent implementation. Closes open
+    item 3.
+  - `hux_signer::keygen` derives the identity key and each chain's `Transaction` key
+    (`m/44'/931931'/0'/{c}'/0'`) on the offline machine.
+- **S2 · the stamp** (D5):
+  - `CausalStamp::check_successor`, the stamp's rule written once: exactly one `vclock` entry,
+    shard 0's counter plus one, and an HLC that does not fall. Faults by name in `StampFault`:
+    `HlcRegression`, `ForeignShard`, `NotNext`, `Exhausted`. The ledger, the evidence and the
+    proposing engine share it. Closes open item 6 (HRM spec §8's frontier, for one shard).
+  - `Evidence::CausalRegression` (kind 2): a proposer's signed `PrePrepare`, the header it signs
+    and that header's parent, whose stamps do not follow. It is checked from the two headers and
+    the validator set alone, refused by name when it is not one (`NotPrePrepare`,
+    `HeaderNotProposed`, `ProposerMismatch`, `WrongParent`, `StampFollows`), pinned by
+    `evidence_causal_regression_v1.hex` and seeded into the `decode_evidence` fuzz target. The
+    pipeline, the consensus store and the metrics take it; its slot's tag (`0x82`) keeps it apart
+    from a double-sign at the same height and round.
+  - **ADR-0027 amended** (2026-12-29, no decision moved): the causal-regression evidence carries
+    no `Commit` certificate for the parent. The signed header binds its parent by hash, whether
+    the parent was committed does not change the offence, and the certificate would be up to
+    630 KB. The plan's D4 and S2 are amended to match.
+- **S3 · HUX, fees, burn** (D1, D2):
+  - `HUX_LABEL = H(label, "HUX")` in a new hash domain, `huxplex:label:v1` (appended to the
+    registry), pinned as `9633bcc1…56275914` (`hux_state::fee`).
+  - `fee = gas_price × scalar_weight`, fee-model's scalar over the declared `TxWeight`;
+    `LedgerParams::gas_price`, 0 in the devnet parameters, until S5 moves it into state.
+  - `CheckedTx::burned`, `StateChanges::burned`: a transaction's burn (Σ HUX in − Σ HUX out) and
+    a block's (their sum). `Ledger::apply_block_on` returns the block's burn; the node keeps it
+    in each height's record (`BlockCost::burned`) and renders `hux_burned_total`.
+  - `builder::paying`: builds a transaction that burns at least its own fee, by a fixed point
+    bounded at `MAX_FEE_ROUNDS` (`BuildError::FeeDiverged`, `FeeOverflow`).
+  - **G7-E1** (`hux-state/tests/fee.rs`): at four prices, random blocks of fee-paying transfers
+    with forgeries refused beside them; every label but HUX keeps its supply, HUX falls by
+    exactly the burns, and a block's burn is the sum of its transactions'.
+- **S4 · authority, bonds, slashes** (D3, D4, D8):
+  - `LogicProof::Evidence` (kind 4) on the frozen proof layout: witness 0, the program the
+    evidence's canonical encoding; any other shape refused by the decoder. Pinned by
+    `transaction_slash_v1.hex` and its `.txid` (a slash carrying `evidence_v1.hex`'s
+    double-sign) and seeded into the `decode_transaction` fuzz target.
+  - `hux_state::authority`: the `Authority` a ledger checks evidence under (the chain spec it is
+    for, the validators, `verify_evidence`), `NoAuthority` by default; `Ledger::set_authority`.
+    `hux_node::authority::SetAuthority` is the validator set's, which the engine gives its
+    ledger.
+  - The stake logic: `STAKE_LOGIC_V1 = H(builtin-logic, "stake")`, `logic::bond`, `is_bond`,
+    `bond_validator`. A bond is HUX naming a validator; one per validator, at genesis only.
+  - The STF takes slashes: `SlashShape` (check 3), `SlashNotOffender` (check 6), `OutputBond` and,
+    at genesis, `OutputMalformedBond` (check 8), `BadEvidence` (check 10, never memoised);
+    `validate_under`, `PendingState::apply_under`.
+  - Genesis holds bonds to the authority: `AuthorityMismatch`, `BondForNonValidator`,
+    `SecondBond`, `BondBelowMinimum`, `BondBelowFee` (removed at S5), `Unbonded`.
+    `LedgerParams::min_bond`, 0 in the devnet parameters.
+  - `builder::slash`. The engine slashes each new piece of evidence, its own or received, while
+    the offender's bond is live (`Status::slashes`), and re-slashes kept evidence on opening. A
+    proposal the ledger refuses for its stamp becomes `Evidence::CausalRegression` against its
+    proposer, kept, gossiped and slashed.
+  - **G7-E2**: in the ledger (`hux-state/tests/stake.rs`), deterministically in the engine
+    harness, and live from G6's two-faced validator on a bonded chain (`hux-node/tests/gate.rs`):
+    the bond burns once, whole; a second slash, forged evidence and an honest bond are refused.
+    **G7-E3**: a regression's slash, from headers no ledger here held, in the ledger and in the
+    engine.
+- **S5 · parameters** (D6):
+  - The parameters resource: `PARAMETERS_LOGIC_V1 = H(builtin-logic, "parameters")`,
+    `PARAMETERS_LABEL = H(label, "parameters")`, quantity 1, `data = Codec(Parameters)`
+    (`gas_price`, `min_bond`, `block_limits`), pinned by `tests/vectors/parameters_v1.hex` and
+    the two hashes (`hux_state::logic::parameters_resource`, `read_parameters`;
+    `params::Parameters`, `LedgerParams::governed`, `governed_by`).
+  - `LogicProof::Quorum` (kind 5) on the frozen proof layout: witness 0, the program the
+    signers' `ValidatorId`s, canonical and at most `MAX_VALIDATORS`; witness `i` is
+    `signers[i]`'s. Pinned by `transaction_parameters_v1.hex` and its `.txid`, and seeded into
+    the `decode_transaction` fuzz target.
+  - The STF takes parameter changes: `QuorumShape` (check 3); `OutputParameters`,
+    `OutputMalformedParameters`, `ParametersUnsafe { dimension }` (check 8); `QuorumUnsorted`,
+    `QuorumDuplicateSigner`, `QuorumNonValidator`, `QuorumShort { signers, needed }`,
+    `QuorumBadSignature` (check 10). `Authority::transaction_key`, the key a registration binds;
+    `authority::quorum`, ⌊2n/3⌋ + 1, tested equal to consensus's.
+  - `Ledger::parameters`: the parameters in force, its configuration with the state's governed
+    values over it, found by one scan on first use and kept in step on commit. Each block, and
+    the mempool, is judged under its parent state's. Genesis refuses a second parameters resource
+    (`SecondParameters`), and its own `min_bond` decides the bond rules.
+  - `builder::change_parameters`. **G7-E4** in the ledger (`hux-state/tests/parameters.rs`) and
+    through consensus in the engine harness: the block that includes a change is checked under the
+    old values, the next under the new; a lowered block limit binds the next block.
+- **S6 · the node and the economy** (D17, the owner's two decisions):
+  - `stf::is_fee_exempt`: the one test, kind 4 or 5, by which check 9 waives the fee and the
+    mempool lifts its caps, so the two cannot disagree.
+  - `Validator::parameters`: the parameters in force at a running validator's tip.
+  - **The live cluster pays fees, slashes and changes a parameter**
+    (`g7_s6_the_live_cluster_pays_fees_slashes_and_changes_a_parameter`, `hux-node/tests/gate.rs`):
+    on a chain bonded at genesis and pricing gas at 1, beside G6-T1's two-faced validator,
+    payments burn their fees, the adversary's bond burns, and the three honest validators raise
+    the price to 2. From the next block it is in force on every node; a payment at the old price
+    is refused everywhere, and payments at the new one commit. Each ledger, recounted, agrees: one
+    slash, one change, each payment paying the price in force at its height. 15 of 15 runs, and 15
+    of 15 beside eight CPU burners. The node fixture's `Chain::economy`, `fee_coin`, `pay_fee`.
+  - **The `economy_block` fuzz target**, a fifth oracle: parallel validation against sequential,
+    and a proposal against sequential application, on blocks assembled from signed fees, slashes
+    and parameter changes, valid and refused, on a governed chain at genesis or after a committed
+    change. Three seeds, each a valid block holding a slash and a change, reach its canary.
+- **S7 · the signer as a process** (D18, the owner's three decisions; ADR-0014 rule 3, ADR-0027
+  §6):
+  - **The `hux-signer` binary.** `hux-signer import` writes one epoch's 32-byte seed into the
+    signer's log, offline; `hux-signer run` serves the log on `signer.sock` in an owner-only
+    (0700) directory, which it creates or checks, and reads no key file. Its options are parsed
+    by hand; unknown, repeated and missing options are refused (exit 2).
+  - **The protocol**, `hux_signer::wire`: canonical-codec frames behind a 4-byte length, bounded
+    before anything is allocated (1 KiB a request, 16 MiB an answer). A `Hello` naming the
+    protocol version, the network and the validator, then `Sign` and `SignedAt`, answered by the
+    guard exactly as in process.
+  - **`hux_signer::Server`**: one connection at a time, a second told `Busy`; a malformed
+    conversation ends the connection, never the signer; a failing log ends the signer; a live
+    socket is refused, a stale one replaced; a `Stopper` ends it from another thread.
+  - **`hux_signer::RemoteSigner`**, the node's `VoteSigner` over the socket: it greets at once,
+    so a wrong signer fails at startup; waits at most 2 s an answer; reconnects on the next
+    request; and refuses any vote that does not name its validator, slot and block.
+  - `SignerError::Unavailable`: the signer did not answer. Asking again is safe.
+  - **The node waits out an absent signer**: `Status.signer_unreachable` counts the requests
+    not answered, never the node's fault. A vote or proposal not answered is asked for again
+    every `engine::SIGNER_RETRY` (250 ms) while its round lasts: skipped, it would leave a quorum
+    that needs it waiting forever, since no round times out before a quorum of votes. A height
+    is started only once the signer answers what it signed there, retried as often.
+  - **G6-T3 against processes** (`hux-signer/tests/process.rs`): the signer process SIGKILLed
+    mid-request and at startup, and a node process SIGKILLed mid-request, 20 times each, the log
+    checked after every kill: no slot is ever answered twice, and a killed node's connection
+    frees the signer for the next. The server's own tests (`tests/server.rs`): access, the
+    greeting, one client, a broken conversation, a lost, a silent and a lying signer.
+  - **Live**, `g7_s7_a_validator_whose_signer_stops_loses_votes_not_its_node`
+    (`hux-node/tests/gate.rs`): one validator of four signs through a socket; its signer stops
+    and comes back; the node never faults, and the same log signs again. In the engine tests, a
+    lone validator's chain stalls while its signer is away and resumes within two retries, and a
+    signer for another validator stops the engine at open.
+- **S8 · the binary and the launcher** (D9, D19, the owner's three decisions):
+  - **The `hux-node` binary.**
+    - `keys new`, `peer`, `vote` and `load`, `register`, and `genesis` are offline tools
+      ([`hux_node::tool`]). They make a validator's key directory, the signer's vote seeds,
+      registrations, and a devnet's chain spec and genesis file.
+    - `run` runs a validator from one TOML file. Its signer is reached through the socket; the
+      node starts whether or not the signer is up, and stops gracefully on SIGTERM.
+    - `load` posts payments of the genesis load coins.
+  - **The configuration** (`hux_node::config`): a strict subset of TOML, read by about 170
+    lines of our own (`config::subset`) and no dependency: flat keys whose values are strings,
+    integers and single-line lists of strings. Every file it accepts is valid TOML. Unknown keys
+    are refused by name and line, and relative paths are taken from the file's directory.
+  - **The HTTP routes** (`hux_node::http`): `GET /status`, `POST /transactions` and
+    `GET /metrics`, on loopback only. A responder of our own on tokio: bounded head and body, one
+    request per connection, a 10 s limit. A small blocking client is used by `load` and the
+    tests.
+  - **The devnet genesis** (`tool::genesis`) carries the economy: every validator bonded, the
+    parameters in state pricing gas, and the load coins. The genesis file is `GenesisConfig`'s
+    canonical encoding.
+  - `hux_crypto::entropy::fresh_secret`: the one door for new secret bytes, for keys made
+    offline.
+  - `Validator::client`, a `Client` that submits and reads status and metrics.
+    `RemoteSigner::new`, a client that connects on its first request.
+  - **`scripts/devnet.sh`**: `init`, `start`, `stop`, `kill`, `restart`, `status`. Guide:
+    `docs/10-development/devnet.md`.
+  - **The acceptance test**,
+    `g7_s8_a_devnet_of_processes_started_from_nothing_finalizes_blocks_with_transactions`
+    (`hux-node/tests/devnet.rs`). Four validators and four signers start from nothing and
+    commit 16 payments, each once. A node is SIGKILLed and catches up; a signer is SIGKILLed,
+    and its node keeps running and is served again on restart. After a graceful stop, every
+    ledger agrees. The tools' own tests are in `hux-node/tests/tool.rs`, among them that no
+    tool overwrites a file, and that at gas price 0 no payment recreates the coin it spends.
+    The devnet test passed 15 of 15 runs, and 15 of 15 beside eight CPU burners; 19 mutants
+    were all caught.
+  - **Two parser bounds, tightened while testing.** The subset refuses a CR that ends the file,
+    as TOML does. The HTTP parser looks for the head's end only within its first 8 KiB, so a
+    head refused as too long is never read a byte later; it also refuses a repeated
+    `Content-Length`.
+  - **Two fuzz targets for the node's text parsers**, a sixth and seventh oracle.
+    `parse_config` holds the configuration subset to the `toml` crate: whatever ours accepts,
+    `toml` must read to the same values. `toml` is a dependency of the fuzz crate only, listed in
+    `scripts/fuzz.sh`'s fuzz-only packages; nothing that ships parses TOML with it.
+    `parse_http` holds the HTTP request parser to its own contract: once it answers for a prefix
+    of the input, every longer prefix gets the same answer, and a body stays within its bound.
+    Seeds: a devnet node's configuration and one using every escape; a `POST /transactions`, a
+    `GET /status` and a `GET /metrics`.
+- **S9 · metrics served** (D11, D20, the owner's three decisions):
+  - **State growth.** After every commit, and once at start, the engine samples the ledger's
+    sizes: live resources, spent nullifiers, and the store's size on disk. Each sample is kept
+    in that height's record (`HeightCost::state`), and the latest is served as the gauges
+    `hux_state_resources`, `hux_state_nullifiers` and `hux_state_disk_bytes`. The disk size is
+    the ledger file's length as the filesystem reports it, free pages included.
+  - **The economy's other two rules.** Each committed block's slashes and parameter changes are
+    kept in its record (`BlockCost::slashes`, `changes`) and summed into `hux_slashes_total` and
+    `hux_parameter_changes_total`, beside S3's `hux_burned_total`.
+  - **Parallel validation.** Every ledger check of a block: its wall time, kept per block
+    (`BlockCost::check_time`, `workers`) and summed into `hux_block_check_seconds_total`, with
+    `hux_block_checks_total` and the latest check's `hux_block_check_workers`.
+  - `StateStore::sizes()` and `StoreSizes` in `hux-state`, for redb and the memory store. Both
+    counts are kept by the backend, so neither is a scan. `Validation::time`, the wall time of
+    `Ledger::check_block_on`, the commit that may follow left out.
+  - **Tests.** A store's sizes count exactly what a scan finds, after every block, on both
+    stores, and redb's disk size is its file's (`hux-state/tests/redb.rs`). Every height's
+    sample is recounted from the blocks, and the tip's is the store's own
+    (`state_growth_is_reported_at_every_height`). The in-process slash and change tests check
+    that the counters report them. Live, `/metrics` is read over HTTP from every node of the
+    S6 cluster and matches its ledger and its own report. Across processes, each devnet node's
+    `/metrics` serves its ledger's counts and its file's size. Each run 15 of 15, and 15 of 15
+    beside eight CPU burners; 12 mutants, all caught.
+- **S10 · joining** (D10, D21, the owner's three decisions):
+  - **A follower** (`hux_node::follower`; `hux-node run` with `role = "follower"`): a full node
+    that is no validator. It has no vote key, no signer and no mempool, joins no gossip topic,
+    and answers a block request with no blocks. It catches up from the validators it has found,
+    in turn (`hux_network::sync::catch_up`): each batch's certificates are checked against the
+    set before any block is applied, and its own ledger checks each block. It meters what it
+    applies as a validator does, and serves `/status` (`role follower`) and `/metrics`; its
+    `POST /transactions` and `GET /snapshot` answer `503`, saying why.
+  - **Validator records** (`hux_network::record`; wire spec §4 amended): keyed
+    `hux/validator/` ‖ `ValidatorId`, naming the node's `PeerId` and address, signed with the
+    registered `Transaction` key. Every node that knows the set refuses any other by name
+    (`RecordRefusal`): a non-validator's, one signed by another key, one naming another peer,
+    one with no valid address; when a peer stores it (and penalises that peer), when it fetches
+    it, and when its own application publishes it. `hux-node record` signs one offline; a
+    validator given one (`record` in its configuration) checks it at start, publishes it once it
+    has a peer, and again every minute. A follower needs one bootstrap peer.
+  - **Certified snapshots** (`hux_node::snapshot`): G3's snapshot and the tip's `Commit`
+    certificate, served by a validator's `GET /snapshot`. `hux-node restore` reads one, offline,
+    into a follower's empty data directory. It refuses one unless the certificate verifies
+    against the chain spec's set and names the snapshot's block, and the state holds that
+    spec's marker, before G3's restore checks the root. The marker check closes, for
+    snapshots, a gap in vote signatures: they do not sign the chain spec, so a set holding the
+    same keys would accept another chain's certificate.
+  - The launcher: `init` signs each validator's record; `join DIR K [I]` lays out follower K
+    and starts it, from genesis or from validator I's snapshot; `kill`, `restart`, `stop` and
+    `status` take followers. The node's configuration gains `role` and `record`; a follower's
+    may not name a signer, and a validator's must.
+  - **Golden vectors and fuzzing.** `validator_address_v1.hex` (a validator record's value) and
+    `certified_snapshot_v1.hex`, each with a freeze test; the decoders `decode_validator_address`
+    and `decode_certified_snapshot`, so the fuzz job runs 24 targets.
+  - **Tests.** **G7-T2** (process): a follower joined from genesis with validator 0 its only
+    bootstrap finds all four validators by their records and follows, applying and metering
+    payments; with validator 0 killed it still follows, and its ledger agrees with theirs from
+    genesis. **G7-T3** (process): a follower restored from validator 2's snapshot holds no block
+    at or below it, reaches the halted chain's tip, and holds the validators' state there (root,
+    live resources, spent nullifiers); `restore` refuses a validator's configuration. In
+    process: every record rule by name, live records found and forgeries refused, a validator
+    refused a record it could not publish and its own found through the DHT, a follower's
+    open (genesis, a restored tip, never another chain's), every certified-snapshot refusal,
+    the role in the configuration, and the HTTP bounds. Each live and process suite 15 of 15, and 15 of 15 beside eight CPU burners; 25 mutants, 23 caught, the two survivors accepted (a fetched record filed under another key, which needs a raw Kademlia peer to reach; the follower's dial, which Kademlia's discovery makes redundant up to 32 peers).
+- **S11 · the G6 follow-ups** (D15, D22, D23, the owner's three decisions; D24, proposed and accepted):
+  - **A re-broadcast resends the current round** (D22): `Engine::rebroadcast` filters what it
+    resends to the current round's votes and proposal, earlier precommits for a block, and the
+    tip's `Commit` votes; see *Changed*.
+  - **The mempool topic is judged** (D23): the driver holds each transaction's envelope until
+    `Engine::on_transaction` answers `Forward` (the pool admitted it) or `Withhold`; the author
+    of junk or a failed signature is penalised (`engine::transaction_offence`); see *Changed*.
+  - **A follower publishes its metrics** (D24, proposed and accepted by the owner; found by
+    this step's repeats): see *Changed*.
+  - **Tests.** D22, deterministic: a validator leads a round, proposes, precommits its block, and
+    is skipped on twice; each re-broadcast carries exactly the current round, the precommit for
+    its block, and the tip's votes. D23: every refusal the pool really makes, mapped to its
+    penalty or none (`tests/mempool.rs`); the engine's answer and penalties (`tests/engine.rs`);
+    live, a sender reaching an observer only through a validator: its admitted payment crosses,
+    its junk and forged payments never do, and the validator bans it (`tests/cluster.rs`). D24,
+    in process: a node with validator 0's identity takes the follower's block request and never
+    answers; the status and metrics are served at once while the catch-up waits (it failed on
+    S10's code every time).
+  - **Evidence**, the owner's choice: the gate's eight live tests on S10 (`bf90c5d`) and on S11,
+    alternating run by run. Beside 8 CPU burners 15 of 15 each, mean 50 s both; beside 20, 3 of
+    3 each, mean 78 s and 79 s. No worse, and no better: the gate's chains rarely fail rounds,
+    where D22 saves traffic.
+  - **Repeats:** cluster 15 of 15 and 15 of 15 beside 8 burners; the gate 15 of 15; devnet 15 of
+    15, and 14 of 15 beside 8 burners, the one failure G7-T2's scrape of the follower, which D24
+    fixes; with D24, devnet 15 of 15, and 15 of 15 beside 8 burners, and the follower suite 15 of 15 beside them. Mutation: 18 runs of 16 faults, one at a time, all caught (one
+    by the compiler); five on D22's filter, ten on D23, one on D24 (the report never published
+    after a catch-up, caught by G7-T2). Workspace: 848 passed · 0 failed · 64 ignored locally.
+- **S12 · the gate suite and CI** (D13, D25, the owner's four decisions):
+  - **G7-T5, `scripts/check-critical-path.sh`**, a step of the static gates from now on: no
+    agent-economy code on the consensus-critical path. From `hux-consensus`, `hux-state`,
+    `hux-vm` and `hux-node`, following what ships (normal and build dependencies, every target,
+    every feature on), every crate of our own must be on a closed list (today's eight), and no
+    package named for the agent economy (`identity`, `visa`, `agent`, `intent`, `connector`) may
+    be reachable, bar third-party packages allowed by exact name with a reason
+    (`libp2p-identity`, libp2p's transport peer keys, which the words alone had refused). A root
+    missing fails. Its self-test runs first, every time: eleven throwaway workspaces through the
+    real `cargo metadata`, each seeded violation refused by its own rule and the clean ones
+    passed; eight mutants of the audit, all caught.
+  - **`scripts/g7-gate.sh`**, a step of the test matrix: a row for every `fn g7_` (21 rows, 24
+    tests, five crates), counts held in both directions as `g6-gate.sh`; the live and process
+    tests twice per runner. The static-gates job installs the toolchain for `cargo metadata`.
+  - **S7's node-kill test, its timing fixed** (`hux-signer`, `tests/process.rs`; the test only, and
+    no check loosened). It failed twice in CI on its own calibration, never on a vote. On x86-64 it
+    killed the calibration node between its last answer and its exit, and read that as cut short:
+    it now waits for the exit. On macOS only 6 of 20 kills cut a node short: the time of a request
+    included the process's start, so on a slow start the kills came too late (inferred: reproduced
+    with a simulated slow start, not measured on a runner); it is now timed from the node's
+    `ready`, and printed.
+  - CI run 52824124750 green on x86_64, aarch64 and aarch64-darwin, both new steps included.
+- **S13 · the soak, G7-T1** (D14, D26, the owner's four decisions):
+  `hux-node/tests/devnet_soak.rs`, four validators and four signers as processes under steady load
+  and bursts, a node or signer killed every few minutes, planned halts of two nodes,
+  two followers joining, two parameter changes and a slash.
+  - It fails on any disagreement, on 60 s without a block outside a planned halt, on a lost or
+    foreign transaction, on a burn that does not match the HUX missing from the state, and on
+    state, disk or memory that grows as it should not. Validator 3 is never killed, so a slow leak
+    has a day to show.
+  - `scripts/g7-soak.sh DIR` runs it for 24 hours from a clean commit and keeps its data;
+    `g7-gate.sh` runs it for five minutes on every architecture. How to run and read it:
+    `docs/10-development/devnet.md`.
+  - Five minutes of it passed 30 of 30 repeats on arm64 macOS, 15 of them beside 8 CPU burners;
+    eight mutants of its checks were each caught. A 90-minute rehearsal passed: 4,555 heights,
+    6,050 transactions, none lost, 134 kills, memory level.
+  - **The 24-hour run passed** on 2027-01-01 (`9224033`, release, arm64 macOS): 76,972 heights, one
+    block each 1.12 s, never more than 2.0 s apart outside the four planned halts; 92,619
+    transactions, none lost; 287 kills in rotation, all recovered; no disagreement; state flat and
+    memory within its rule. CI run 52979385933 (the same commit) green on x86_64, aarch64 and
+    aarch64-darwin.
+  - It also showed a killed node's restart slowing as its ledger grows: 0.1 s at the start, 0.9 s
+    (at most 3.0 s) at 1.5 GiB, because redb reads the whole file to repair it. redb's
+    quick-repair would hold it near 0.3 s, but each commit would write about 1 MiB more for each
+    4 GiB of ledger, so it stays off in v1 (D27, the owner's decision, 2027-01-01).
+  - A node's memory counts as level up to what it holds with its caches full (128 MiB): redb
+    empties its cache whenever its file grows, and refilling it is not a leak.
+  - S7's `the_greeting_names_the_validator_and_network` failed on aarch64 in CI run 52968017928: it
+    opened its next connection while the signer was still ending the last, and was rightly told
+    `Busy`. It now waits for the signer to be free; the signer is unchanged.
+  - G4-T2's `g4_t2_the_native_stack_does_not_grow_with_the_guest` overflowed its 64 KiB thread on
+    aarch64-darwin in the same run, as it had on 2026-12-29 (run 52544872857): when it ran before
+    any other test, that thread signed the shared fixture. The fixture is now built first; the VM
+    is unchanged.
+
+#### Fixed
+- **A height could stall for good after a locked validator restarted** (G7 · S14, D29, found by the
+  self-review). A validator kept its lock across a crash but not the prevotes that prove its block,
+  so it refused the others' blocks and could not re-propose its own; with one validator silent, or
+  two of four locked, no later round could decide. The block and its proof are now written to the
+  consensus store before the vote that locks it (a new table, `valid`; existing stores gain it when
+  opened). Safety was never at risk. The simulator now restarts honest validators.
+- **One forged message could take a validator out of consensus** (G7 · S14, D30, found by the
+  self-review). A vote or proposal naming a height two or more above the node's started a catch-up
+  before its signature was checked, and a node votes on nothing while it catches up: up to 10 s
+  for each, if the peer asked stays silent, and as often as the message was repeated. Such a
+  message is now verified first, a forged one costs its author, and a catch-up starts only when
+  `f + 1` validators are known to be ahead. An unsigned height of `u64::MAX` no longer stops a
+  debug build.
+- **One leader could halt the chain with a damaged copy of a valid block** (G7 · S14, D31, found by
+  the self-review). A block's id does not cover its parent's certificate or its transactions'
+  signatures, and a validator handed a copy with either damaged refused the block for good. A
+  leader that did this to one validator, let two others lock on the block and fell silent left no
+  quorum for anything. Such a copy now gives no verdict: it is dropped, its sender is penalised and
+  not asked again, and another source is asked at once. It is no longer recorded as the leader's
+  invalid proposal. New: `InvalidBlock::holds_for_every_copy`, `InvalidTx::holds_for_every_copy`.
+- **One validator could fill every node's disk and memory** (G7 · S14, D32, found by the
+  self-review), at the price of its own signatures. Each pair of votes it signed at any past slot
+  was new evidence, written to disk for good and passed on by every node; now a node keeps and
+  forwards at most 16 pieces against one validator (`EVIDENCE_CAP`), and refuses more before
+  checking a signature (`Refusal::EnoughEvidence`). And each proposal it signed for a round far
+  ahead had its block fetched, executed and held in memory; now a block is validated only when the
+  node reaches its round, and a node remembers only the proposals its core keeps. New:
+  `Pipeline::hold_evidence`, `Core::holds_proposal`, `Engine::known_proposals`. The simulated
+  chain's pin (`sim_replay_v1.txt`) moved with the time a block is asked about.
+
+#### Changed
+- **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the
+  consensus store, 8 MiB for the signer's log, where redb's default is 1 GiB for each. Under the
+  default a node's memory followed its ledger's size for the first gigabyte. No result changes,
+  only what is read from the file again.
+- **A re-broadcast resends the current round, and precommits for a block** (G7 · S11, D22; the
+  owner's decision, refined as built). Until now every round of the height was resent, so each
+  failed round grew every later burst (G6 D42). Now a validator resends its votes and proposal of
+  its current round, its `Commit` votes for a block (not `nil`) from earlier rounds of the height,
+  and its `Commit` votes at the tip, as before. The precommits for a block are kept beyond the
+  owner's wording: a decision is a quorum of precommits at any round, and without them a height
+  could halt with one validator gone ahead and `f` silent. A kept proposal is still resent at a
+  restart.
+- **The mempool topic is judged** (G7 · S11, D23; the owner's decision). A validator forwards a
+  transaction only when its pool admits it, and withholds every refusal. It penalises the
+  envelope's author only for bytes that are no transaction (`Malformed`) and for a signature the
+  transaction carries that does not verify (`InvalidSignature`: a witness, a slash's evidence, a
+  change's quorum). The evidence is added beyond the owner's wording, because a forged slash is
+  fee-exempt and outside the caps. `Engine::on_transaction` takes the author and returns a
+  `Propagation`, not the pool's answer; `engine::transaction_offence` is public.
+- **A follower's metrics are published, not asked of its task** (G7 · S11, D24; proposed, and
+  accepted by the owner). The follower publishes the meter's report when it starts and after
+  every catch-up, as it published its status; `FollowerClient::metrics` is no longer `async` and
+  returns the last `Report`, not an `Option`, and a follower's `GET /metrics` no longer answers
+  503. Before, a scrape waited for the follower's task, which waits on the network: a catch-up
+  asking a validator killed without closing its connection waits out the 5 s request timeout,
+  and the scrape could pass the HTTP client's 10 s. A validator's report is still asked of its
+  driver, which waits only during a catch-up of its own (left open in D24).
+- **The HTTP routes serve a follower as well as a validator** (G7 · S10): `http::serve` takes
+  anything that is a `Service` (a validator's `Client` or a follower's `FollowerClient`);
+  `Answer`'s body is bytes with a content type; reading a request stays bounded at 10 s and an
+  answer is written within 120 s; a validator's status starts with `role validator`.
+- **The node's configuration holds the role** (G7 · S10): `NodeConfig::role` (`Role::Validator`
+  with the signer's socket, timeout and record, or `Role::Follower`) replaces `signer_socket`
+  and `signer_timeout`.
+- **`NodeConfig` in `hux-network` gains `validators`** (G7 · S10): the set a node holds validator
+  records to; `None` holds none. `get_record` is unchanged for callers; inside, a lookup is by
+  key, and a fetched record must be stored under the key sought.
+- **`StateStore` gains a required method, `sizes`** (G7 · S9, D20): a store outside this
+  repository must now say how many live resources and spent nullifiers it holds. `Validation`
+  gains `time`.
+- **The validator registration binds a `Transaction` key** (G7 · S1; ADR-0027 §6; open item 1).
+  New fields `tx_suite` and `tx_key` follow `transport`. A malformed key, or one that is also a
+  vote key, is refused by name. A chain spec refuses any key two validators register, whatever the
+  role. The registration and chain-spec goldens and the S7 replay pin over real ledgers are
+  re-pinned: only hashes moved, since the chain-spec id reaches the genesis state. G6's
+  registration bytes are kept as a fixture that the new decoder refuses. The signing context is
+  unchanged.
+- **The ledger's stamp check is exact** (G7 · S2; ADR-0027 §5). `InvalidBlock::CausalRegression`
+  now carries the `StampFault`, and refuses a skipped or repeated counter and another shard's
+  entry, where it refused only a regression; a genesis stamp with another shard's entry is
+  refused too. Two G3 tests now expect the named fault. Honest chains already stamped this way,
+  so no replay pin moved. The engine proposes through `CausalStamp::successor_vclock`, and an
+  exhausted counter is an engine error, not a panic.
+- **Check 9 lets HUX fall** (G7 · S3; ADR-0027 §2). Every label still balances exactly, except
+  HUX, which may fall by at least the fee, all of it burned. New refusals `Underpaid { fee,
+  burned }` and `FeeOverflow`; HUX rising stays `Unbalanced`. At `gas_price` 0 nothing changes
+  for a chain without HUX: every G3, G4 and G6 test and replay pin is unchanged. The STF test's
+  exhaustive variant table counts 37. The fixtures' test label named `HUX` (`[0xA1; 32]`) is
+  not the fee asset, and is documented so.
+- **The ledger checks under an authority** (G7 · S4). `validate` is `validate_under` with
+  `NoAuthority`, which convicts no one and admits no bond, so every chain made before G7 is
+  unchanged: no replay pin or golden moved. The mempool validates under its ledger's authority.
+  The STF test's exhaustive table counts 42 `InvalidTx` variants, the ledger's 20 `InvalidBlock`
+  variants. The node test fixture's adversary and verdict ledgers open through
+  `Chain::genesis_ledger`, under the set, as an engine's does.
+- **A slash and a parameter change owe no fee; a change must be safe** (G7 · S5; the owner's two
+  decisions, ADR-0027 amended). Check 9 exempts both, whatever the price; a slash still burns its
+  whole bond. `InvalidBlock::BondBelowFee` is removed with the guarantee it gave, and one
+  `tests/stake.rs` check now admits a bond below the largest fee and slashes it (justified by the
+  decision). A parameters resource whose per-block limit is below the per-transaction limit, in
+  any dimension, is refused (`ParametersUnsafe`). Chains without a parameters resource are
+  unchanged: no replay pin or golden moved. The STF test's exhaustive table counts 51 `InvalidTx`
+  variants; the ledger's still 20 `InvalidBlock` variants (`SecondParameters` in, `BondBelowFee`
+  out). The kind-5 decoder bounds the signers on their bytes alone, which also bounds their count.
+- **The mempool keeps no parameters of its own** (G7 · S5). `Mempool::new(caps)` and
+  `Mempool::select(&ledger)`: admission, re-validation after a commit and selection each read
+  `Ledger::parameters`, so a committed change is the pool's at once and a pool cannot judge under
+  stale values. `selection_is_fifo_within_the_block_limits` now puts its tight limits on the
+  ledger instead of the pool (the pool no longer has any); a new test fills a pool to governed
+  block limits.
+- **Slashes and parameter changes are held outside the mempool's caps and proposed first**
+  (G7 · S6, D17; the owner's decision). Neither owes a fee, so a pool kept full of payments was
+  the one way left to hold either off. A fee-exempt transaction is neither refused as `Full` nor
+  counted towards the caps, and `Mempool::select` takes the exempt ones, in arrival order, before
+  any other. Every other admission step applies, so at most one slash per validator and one
+  change are pooled. `Refusal::Full` reports the capped transactions and bytes. **The fee is a
+  floor, not a priority** (the owner's other decision): the pool stays first-in first-out.
+- **The node's HTTP responder serves more than metrics** (G7 · S8, D19; the owner's decision,
+  amending D11's "one read-only route"): `GET /status` and `POST /transactions` too, on loopback
+  only. Submitting grants nothing gossip does not. `hux-node` gains tokio's `net`, `io-util` and
+  `signal` features (the last brings `signal-hook-registry`), serde and hex. Nothing is added
+  for the configuration: basic-toml, first chosen, was found unmaintained by `cargo deny`
+  (RUSTSEC-2026-0374), and the owner chose a subset of our own instead.
+- **A signer for another validator stops the engine** (G7 · S7, D18). `SignerError::WrongStore`
+  from `sign` was counted as an unsigned vote; it is now an engine error, as `Backend` and
+  `Corrupt` are, since it is a misconfiguration and not an absence. `Slot` and `SignRefusal`
+  derive serde, to cross the socket; `hux-signer` depends on serde. The G6-T3 crash test's
+  helpers moved, unchanged, into `hux-signer/tests/common/g6t3.rs`, shared with the process
+  tests; the test itself is unchanged. The live harness's `start` takes any `VoteSigner`.
+- **`Evidence` is an enum of kinds** (G7 · S2). The double-sign is `Evidence::DoubleSign` and
+  encodes byte-for-byte as at G6 (its golden is unchanged). Evidence is deduplicated and stored by
+  its slot, `(height, round, tag, offender)`.
+
 ### G6 — Q-BFT consensus, closed in CI 2026-12-29 (run [52368678398](https://github.com/ArunBabu98/huxplex/actions/runs/52368678398))
 All five gate tests, both replay pins and the 5-minute adversarial soak green on `x86_64`,
 `aarch64` and `arm64`; closed by the owner 2026-12-29.

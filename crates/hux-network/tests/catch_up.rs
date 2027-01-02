@@ -68,6 +68,11 @@ fn validators() -> Arc<ValidatorSet> {
                 chain: ChainName::new("devnet-s5").unwrap(),
                 epoch_heights: 1_000,
                 transport: [i; 32],
+                tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+                tx_key: Keypair::generate(SignatureSchemeId::Dilithium2, [0xE0 ^ i; 32])
+                    .unwrap()
+                    .public_key()
+                    .clone(),
                 vote_suite: qc_suite(),
                 vote_keys: vec![vote_key(i).public_key().clone()],
             };

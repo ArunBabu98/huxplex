@@ -48,6 +48,14 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    `Transport` `PeerId` and the vote keys, but no `Transaction` key, so DHT records still sign
    with the `Transport` key. Binding one is a new registration field, which changes the
    registration's layout and golden vector; it belongs with the devnet's discovery work (G7).
+   **At G7 · S1 (2026-12-29): the binding is built.** A registration binds one `Transaction` key
+   (ADR-0027 §6; layout and golden vector re-pinned), refused by name if malformed or if it is one
+   of the validator's vote keys, and a chain spec refuses any key two validators register.
+   **Still open: the records themselves.** `DhtEntry` is accepted only from the `PeerId` it is
+   keyed by, and only `hux-network` reads it (the node publishes none). Moving its signature onto
+   the bound key means `hux-network` checking a record against the chain spec's registrations,
+   and deciding what a non-validator, which has none, signs with. That is assigned to the G7
+   plan's S10, with discovery.
 2. **(found 2026-10-07) The first-flight margin is ≈ 150 B.** Measured on the wire by G5-T6 with
    Initial padding at 1,372 B and 4-byte connection IDs. The structural alternative is TLS **raw
    public keys** (RFC 7250): the identity *is* the key, so the X.509 wrapper and its self-signature
@@ -57,7 +65,12 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    flight. **Owner: networking.** **Revisited at G6 (2026-12-26):** G6 adds no bytes to the
    TLS first flight (its traffic is GossipSub and request-response over established connections),
    so the margin is unchanged and the item stays deferred.
-3. **SLH-DSA keys have no HD derivation path.** BIP32 yields 32 bytes; SLH-DSA-128s needs a 48-byte
+3. ~~**SLH-DSA keys have no HD derivation path.**~~ **Closed 2026-12-29, at G7 · S1:** the
+   48-byte seed is the HKDF-SHA-256 expansion of the BIP32 child at the key's path, under the label
+   `huxplex:bip32:slh-dsa-seed:v1` (crypto spec §4.1, KAT §7.1a, pinned from an independent
+   implementation); a validator's `Identity` key is at `m/44'/931931'/2'/0'/0'`
+   (`hux_signer::keygen::identity_seed`). The original item follows.
+   BIP32 yields 32 bytes; SLH-DSA-128s needs a 48-byte
    seed. `Keypair::generate` refuses rather than inventing a derivation;
    `Keypair::generate_from_seed` takes the 48 bytes. The `Identity` key's derivation needs
    specifying before validator registration exists. **Owner: crypto.** **At G6 (2026-12-26):
@@ -77,8 +90,13 @@ None blocks Layer 0. Each is a decision for its owner, recorded so it is not red
    `clippy -D warnings`. Fix at that point: a libp2p release whose derive no longer trips it, or a
    scoped `#[allow(unreachable_code)]` on the struct with this reason beside it.
    **Owner: build, at the next toolchain bump.**
-6. **(found 2026-12-29, at G6's close) The causal frontier of HRM spec §8 is not built.** §8
-   requires a node to reject a block whose causal stamp claims an event it cannot have observed,
+6. ~~**(found 2026-12-29, at G6's close) The causal frontier of HRM spec §8 is not built.**~~
+   **Closed 2026-12-29, at G7 · S2,** by the first option, as ADR-0027 §5 decided: a block's
+   `vclock` holds exactly one entry, shard 0's counter plus one, and its HLC does not fall
+   (`CausalStamp::check_successor`, shared by the ledger, the evidence and the proposer). A
+   regressing proposal is now evidence, `Evidence::CausalRegression`, provable from two headers
+   (consensus spec §10); its slash is G7 · S4's. No replay pin moved. The original item follows.
+   §8 requires a node to reject a block whose causal stamp claims an event it cannot have observed,
    a vector-clock entry beyond the known frontier, and assigned the check to G6, because it needs
    a view of the network. G6 did not build it, and no G6 document mentions it: the ledger checks
    only that a stamp does not regress below its parent's (`regresses` in `hux-state`), and an

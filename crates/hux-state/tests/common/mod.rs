@@ -17,6 +17,12 @@ pub mod examples;
 /// G4-T4's chain and block generator (G4 · S8), shared with the `parallel_block` fuzz target.
 pub mod blocks;
 
+/// G7 · S4's staked chain: a validator set, bonds, and evidence against its validators.
+pub mod stake;
+
+/// G7 · S5's governed chain: the staked chain keeping its parameters in state, and changes.
+pub mod governance;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -50,6 +56,10 @@ use hux_vm::host::{self, field, object};
 /// The network every fixture signs for.
 pub const NET: Network = Network::Testnet;
 /// Two labels, so balance is checked per label and not in aggregate.
+///
+/// `HUX` is a test label, named before G7 gave HUX a label of its own: it is **not** the fee
+/// asset, [`hux_state::fee::hux_label`], so check 9 holds it to exact balance like any other
+/// label, and every pinned root keeps its meaning. G7's fee tests use the real label.
 pub const HUX: Hash32 = [0xA1; 32];
 pub const GOLD: Hash32 = [0xB2; 32];
 

@@ -5,6 +5,7 @@
 //! |---|---|
 //! | genesis | one config, one genesis on every node; allocation obeys D8; nothing is committed on failure; genesis is committed once |
 //! | every block error | each [`InvalidBlock`] variant from its own fault, and a refused block leaves the store **exactly** as it was |
+//! | the causal stamp (G7 · S2, D5) | a block's stamp is exactly its parent's plus one on shard 0, with an HLC not below; each other stamp refused by its `StampFault`; a genesis stamp for another shard refused; an exhausted counter admits no block | `the_causal_stamp_is_exactly_the_parents_plus_one`, `a_genesis_stamp_counts_only_shard_0` |
 //! | the store's checks | a commit on a moved tip is `Stale` even when the roots match; a block that does not extend the tip or carry the new `state_root` is `Inconsistent`; neither writes anything |
 //! | intra-block chains | a resource created and spent in one block never reaches the store, while its nullifier does |
 //! | **G3-T2** | non-conflicting transactions in any order: one `state_root`, and one set of state changes |
@@ -23,7 +24,7 @@ use hux_state::{
     stf::{Dimension, InvalidTx},
     store::{StateStore, memory::MemoryStore},
 };
-use hux_types::consensus::{Block, BlockHeader, BlockId, Resource};
+use hux_types::consensus::{Block, BlockHeader, BlockId, CausalStamp, Resource, StampFault};
 
 /// A ledger at genesis over the world's four resources, in memory.
 fn ledger(w: &World) -> Ledger<MemoryStore> {
@@ -83,6 +84,112 @@ fn a_bad_allocation_commits_nothing_and_no_block_precedes_genesis() {
     );
 }
 
+// ─── The causal stamp (G7 · S2, D5) ──────────────────────────────────────────────────────────
+
+#[test]
+fn the_causal_stamp_is_exactly_the_parents_plus_one() {
+    let w = World::new();
+    let ledger = ledger(&w);
+    let tip = ledger.tip().unwrap().unwrap();
+    let good = ledger.propose(Vec::new(), proposal(&tip)).unwrap();
+    let parent_counter = tip.causal_stamp.vclock[&0];
+    assert_eq!(
+        good.header.causal_stamp.vclock,
+        std::collections::BTreeMap::from([(0, parent_counter + 1)]),
+        "the fixture's proposer stamps the parent's counter plus one"
+    );
+    assert!(ledger.check_block(&good).is_ok());
+
+    let refused = |change: &dyn Fn(&mut CausalStamp), fault: StampFault| {
+        let mut block = good.clone();
+        change(&mut block.header.causal_stamp);
+        assert_eq!(
+            ledger.check_block(&block),
+            Err(BlockError::Invalid(InvalidBlock::CausalRegression(fault))),
+        );
+    };
+    let next = parent_counter + 1;
+    // Skipped ahead, repeated, gone back: only the parent's plus one follows.
+    for actual in [next + 1, next + 1_000, parent_counter, 0] {
+        refused(
+            &|stamp| {
+                stamp.vclock.insert(0, actual);
+            },
+            StampFault::NotNext {
+                expected: next,
+                actual: Some(actual),
+            },
+        );
+    }
+    // Another shard's entry claims an event no v1 block can have observed, with shard 0's entry
+    // right or missing; it is named before the counter.
+    refused(
+        &|stamp| {
+            stamp.vclock.insert(1, 5);
+        },
+        StampFault::ForeignShard(1),
+    );
+    refused(
+        &|stamp| {
+            stamp.vclock = std::collections::BTreeMap::from([(7, next)]);
+        },
+        StampFault::ForeignShard(7),
+    );
+    // The HLC may equal the parent's (time is advisory), but not fall below it (the block-error
+    // test refuses one below).
+    let mut same_time = good.clone();
+    same_time.header.causal_stamp.hlc = tip.causal_stamp.hlc;
+    assert!(ledger.check_block(&same_time).is_ok());
+}
+
+#[test]
+fn a_genesis_stamp_counts_only_shard_0() {
+    let w = World::new();
+    let mut with_foreign = config(vec![w.a.clone()]);
+    with_foreign.causal_stamp.vclock.insert(3, 9);
+    assert_eq!(
+        Ledger::open(MemoryStore::new(), params()).init_genesis(&with_foreign),
+        Err(BlockError::Invalid(InvalidBlock::CausalRegression(
+            StampFault::ForeignShard(3)
+        ))),
+    );
+    // An empty genesis clock counts as 0: the first block stamps 1.
+    let mut empty = config(vec![w.a.clone()]);
+    empty.causal_stamp.vclock.clear();
+    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger.init_genesis(&empty).unwrap();
+    let tip = ledger.tip().unwrap().unwrap();
+    let block = ledger.propose(Vec::new(), proposal(&tip)).unwrap();
+    assert_eq!(block.header.causal_stamp.vclock[&0], 1);
+    ledger.apply_block(&block).unwrap();
+    // A genesis counter at its maximum admits no block: no stamp can follow it.
+    let mut full = config(vec![w.a.clone()]);
+    full.causal_stamp.vclock.insert(0, u64::MAX);
+    let mut ledger = Ledger::open(MemoryStore::new(), params());
+    ledger.init_genesis(&full).unwrap();
+    let tip = ledger.tip().unwrap().unwrap();
+    // Built by hand: the fixture's `proposal` adds one to the counter, which cannot be done here.
+    let mut stamp = tip.causal_stamp.clone();
+    stamp.hlc += 1;
+    let block = ledger
+        .propose(
+            Vec::new(),
+            hux_state::ledger::Proposal {
+                qc: qc_for(&tip),
+                proposer: hux_types::consensus::ValidatorId([7; 32]),
+                causal_stamp: stamp,
+                timestamp: tip.timestamp + 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.check_block(&block),
+        Err(BlockError::Invalid(InvalidBlock::CausalRegression(
+            StampFault::Exhausted
+        ))),
+    );
+}
+
 // ─── Every block error ──────────────────────────────────────────────────────────────────────
 
 fn name(error: &InvalidBlock) -> &'static str {
@@ -93,7 +200,7 @@ fn name(error: &InvalidBlock) -> &'static str {
         InvalidBlock::WrongShard(_) => "WrongShard",
         InvalidBlock::MissingQc => "MissingQc",
         InvalidBlock::QcNotForParent => "QcNotForParent",
-        InvalidBlock::CausalRegression => "CausalRegression",
+        InvalidBlock::CausalRegression(_) => "CausalRegression",
         InvalidBlock::TxRootMismatch => "TxRootMismatch",
         InvalidBlock::OverLimit(_) => "OverLimit",
         InvalidBlock::Transaction { .. } => "Transaction",
@@ -101,6 +208,12 @@ fn name(error: &InvalidBlock) -> &'static str {
         InvalidBlock::AlreadyInitialized => "AlreadyInitialized",
         InvalidBlock::NoGenesis => "NoGenesis",
         InvalidBlock::Allocation(_) => "Allocation",
+        InvalidBlock::AuthorityMismatch => "AuthorityMismatch",
+        InvalidBlock::BondForNonValidator { .. } => "BondForNonValidator",
+        InvalidBlock::SecondBond { .. } => "SecondBond",
+        InvalidBlock::BondBelowMinimum { .. } => "BondBelowMinimum",
+        InvalidBlock::SecondParameters { .. } => "SecondParameters",
+        InvalidBlock::Unbonded(_) => "Unbonded",
     }
 }
 
@@ -190,17 +303,24 @@ fn every_invalid_block_variant_is_produced_by_its_own_fault() {
         &with(&|b| b.qc = Some(other_height.clone())),
         InvalidBlock::QcNotForParent,
     );
+    // Changed at G7 · S2: the refusal now names which rule the stamp breaks (D5).
     expect(
         &ledger,
         &with(&|b| b.header.causal_stamp.hlc = tip.causal_stamp.hlc - 1),
-        InvalidBlock::CausalRegression,
+        InvalidBlock::CausalRegression(StampFault::HlcRegression {
+            parent: tip.causal_stamp.hlc,
+            next: tip.causal_stamp.hlc - 1,
+        }),
     );
     expect(
         &ledger,
         &with(&|b| {
             b.header.causal_stamp.vclock.clear();
         }),
-        InvalidBlock::CausalRegression,
+        InvalidBlock::CausalRegression(StampFault::NotNext {
+            expected: tip.causal_stamp.vclock[&0] + 1,
+            actual: None,
+        }),
     );
     expect(
         &ledger,
@@ -258,9 +378,21 @@ fn every_invalid_block_variant_is_produced_by_its_own_fault() {
 
     // Produced by the genesis tests above.
     produced.extend(["AlreadyInitialized", "NoGenesis", "Allocation"]);
+    // Produced by the genesis bond rules in `tests/stake.rs` (G7 · S4), each by its own fault.
+    produced.extend([
+        "AuthorityMismatch",
+        "BondForNonValidator",
+        "SecondBond",
+        "BondBelowMinimum",
+        "Unbonded",
+    ]);
+    // Produced in `tests/parameters.rs` (G7 · S5). S5 also removed S4's `BondBelowFee`, by the
+    // owner's decision that a slash owes no fee, so the count is unchanged.
+    produced.insert("SecondParameters");
     // Unreachable while suite v1 is the only version, as for transactions.
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 14, "variants produced: {produced:?}");
+    // 20 since G7 · S4 (14 before); still 20 at S5, one variant gone and one added.
+    assert_eq!(produced.len(), 20, "variants produced: {produced:?}");
 
     // And the control still applies: the refusals did not poison anything.
     ledger.apply_block(&good).unwrap();

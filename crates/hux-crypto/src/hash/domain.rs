@@ -56,6 +56,13 @@ impl HashDomain {
     /// equal a block's, a transaction's or a commitment.
     pub const CHAIN_SPEC: HashDomain = HashDomain("huxplex:chain-spec:v1");
 
+    // ── G7: the economy (ADR-0027; plan docs/18-implementation-plan/09-g7-devnet.md) ───────────
+
+    /// A protocol-named label, `H(name)`: in v1 only `"HUX"`, the fee asset (ADR-0027 §2, plan
+    /// D1). Its own domain, so the fee asset's label can never equal a commitment, a logic
+    /// reference or a chain-spec id, and no other derivation can produce it.
+    pub const LABEL: HashDomain = HashDomain("huxplex:label:v1");
+
     /// Every registered domain, in registration order. The tests sweep it, as G1-T2 sweeps the
     /// signing contexts, and pin its order, so a domain is only ever appended.
     pub const ALL: &'static [HashDomain] = &[
@@ -72,6 +79,7 @@ impl HashDomain {
         HashDomain::BUILTIN_LOGIC,
         HashDomain::PROGRAM_HASH,
         HashDomain::CHAIN_SPEC,
+        HashDomain::LABEL,
     ];
 
     pub const fn as_str(self) -> &'static str {

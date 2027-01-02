@@ -2,8 +2,8 @@
 //! D20, as amended by D23).
 //!
 //! A 4-node simulated chain of 64 heights, from a fixed seed and chain spec, with GST late enough
-//! that many heights are decided while messages are still lost, duplicated and reordered (45 of
-//! the 64, three in round 1). Each height is pinned by the round it was decided in, the block, the
+//! that the first heights are decided while messages are still lost, duplicated and reordered (10
+//! of the 64, three of them in round 1). Each height is pinned by the round it was decided in, the block, the
 //! certificate's signers and the virtual time, in `tests/golden/sim_replay_v1.txt`, and must be
 //! identical on the three architectures.
 //!
@@ -13,6 +13,11 @@
 //! are pinned at S7, over the real ledger.
 //!
 //! A deliberate change re-pins with `HUX_WRITE_GOLDEN=1`, and says why in its commit.
+//!
+//! Re-pinned once, at G7 · S14 (plan D32): a block proposed for a round not yet reached is
+//! validated when the round is, not when the proposal arrives, and the simulator draws a delay
+//! for each validation, so every later draw moved. With that delay fixed at zero the two rules
+//! gave the same 64 heights.
 
 mod sim;
 

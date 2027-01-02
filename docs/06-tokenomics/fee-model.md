@@ -1,5 +1,18 @@
 # Fee Model
 
+> **As built in v1 (G7 · S3, 2026-12-29;
+> [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §2).** The MVP row below, made
+> precise. `fee = gas_price × scalar_weight`, with this page's scalar and its genesis
+> coefficients (`bytes×1 + inputs×10 + outputs×5 + wasm_gas×2 + causal_complexity×3`). A
+> transaction pays by consuming more HUX than it creates, and the **whole** difference is burned:
+> in v1 `burn_fraction` is 1, there is no validator reward and no priority tip, and no supply is
+> ever minted. Every other label is conserved exactly. `gas_price` is a governed parameter: set
+> at genesis, then changed by a quorum of validators, in force from the next block (G7 · S5,
+> [HRM spec §3.4](../15-specifications/03-hrm-state-transition.md)). A slash and a parameter
+> change owe no fee, so no price can block either. Each block's burn is metered as research data. The base-fee
+> market, tips and per-dimension prices below stay future work
+> ([HRM spec §2.1](../15-specifications/03-hrm-state-transition.md) check 9).
+
 ## Goals
 
 A fee model must (1) price scarce resources to prevent spam/DoS, (2) be predictable enough for

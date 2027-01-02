@@ -10,6 +10,7 @@
 
 pub mod bip32;
 pub mod context;
+pub mod entropy;
 pub mod error;
 pub mod privatekey;
 pub mod publickey;

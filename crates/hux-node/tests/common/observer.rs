@@ -62,6 +62,11 @@ fn recount(envelope: &GossipMessage) -> Option<(u64, Tally)> {
         ),
         // Two votes, each signed.
         ConsensusMessage::Evidence(evidence @ Evidence::DoubleSign(_)) => (evidence.height(), 2),
+        // One signed PrePrepare (G7 · S2). Counted here from the kind, not through
+        // `Evidence::signatures`, so this stays an independent oracle for the node's own count.
+        ConsensusMessage::Evidence(Evidence::CausalRegression(regression)) => {
+            (regression.height(), 1)
+        }
     };
     Some((
         height,

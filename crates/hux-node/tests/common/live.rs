@@ -1,19 +1,21 @@
 //! Live validators on localhost QUIC (G6 · S7, S8): starting them on memory or disk stores,
 //! waiting on their statuses, checking their ledgers, and one datagram filter for every fault a
-//! test injects (plan D16, D27).
+//! test injects (plan D16, D27). A validator may sign through a signer served on a thread
+//! ([`Custody`], G7 · S7, plan D18), as it would through a signer process.
 
 use std::{
     collections::{BTreeSet, HashSet},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread::JoinHandle,
     time::Duration,
 };
 
 use hux_network::{peer::PeerId, transport::socket::DatagramFilter};
 use hux_node::Timeouts;
 use hux_node::{ConsensusStore, Parts, Status, Validator, ValidatorConfig};
-use hux_signer::{LocalSigner, VoteSigner};
+use hux_signer::{LocalSigner, Server, ServerError, Stopper, VoteSigner};
 use hux_state::{
     ledger::Ledger,
     store::{StateStore, memory::MemoryStore, redb::RedbStore},
@@ -41,15 +43,15 @@ pub fn disk_parts(chain: &Chain, i: usize, dir: &Path) -> Parts<RedbStore, Local
 }
 
 /// Starts validator `i` of `chain` on `parts`, dialling `bootstrap`, its datagrams through
-/// `wire` if given.
-pub async fn start<S: StateStore + Send + 'static>(
+/// `wire` if given. Its signer is any: a log of its own, or a client of a served one.
+pub async fn start<S: StateStore + Send + 'static, V: VoteSigner + Send + 'static>(
     chain: &Chain,
     i: usize,
-    parts: Parts<S, LocalSigner>,
+    parts: Parts<S, V>,
     bootstrap: Vec<(PeerId, SocketAddr)>,
     timeouts: Timeouts,
     wire: Option<Arc<Wire>>,
-) -> Validator<S, LocalSigner> {
+) -> Validator<S, V> {
     let mut config = ValidatorConfig::new(
         chain.config(i, timeouts),
         chain.keys[i].transport_seed.clone(),
@@ -61,6 +63,38 @@ pub async fn start<S: StateStore + Send + 'static>(
     Validator::start(config, parts.ledger, parts.signer, parts.store)
         .await
         .unwrap()
+}
+
+/// A signer served on a socket by a thread of the test, as `hux-signer run` serves one from a
+/// process of its own (G7 · S7, plan D18): what a [`hux_signer::RemoteSigner`] connects to.
+pub struct Custody {
+    stopper: Stopper,
+    socket: PathBuf,
+    thread: JoinHandle<Result<LocalSigner, ServerError>>,
+}
+
+impl Custody {
+    /// Serves `signer` on a socket in `dir`, an owner-only directory (created if absent).
+    pub fn start(dir: &Path, signer: LocalSigner) -> Custody {
+        let server = Server::bind(dir, signer).unwrap();
+        Custody {
+            stopper: server.stopper(),
+            socket: server.socket().to_path_buf(),
+            thread: std::thread::spawn(move || server.serve()),
+        }
+    }
+
+    /// The socket the signer is served on.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Stops serving, its client cut off where it stands, and gives the signer back: its log
+    /// is what was signed, to read or to serve again.
+    pub fn stop(self) -> LocalSigner {
+        self.stopper.stop();
+        self.thread.join().unwrap().unwrap()
+    }
 }
 
 /// Every running node's identity and address, for a new node's bootstrap.

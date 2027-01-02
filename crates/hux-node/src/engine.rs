@@ -39,18 +39,77 @@
 //! *names* the tip), and the ledger's `check_block` accepts it. A body fetched for a header must
 //! have the header's id and `tx_root`; one that does not costs the peer that sent it.
 //!
+//! **A bad copy is not a bad block** (G7 · S14, D31). The id covers the header, the transactions'
+//! bodies and the state they lead to, but not the parent's certificate or any witness, so a peer
+//! can damage those and keep the id. What is wrong is the block's only if it is wrong in every
+//! copy ([`InvalidBlock::holds_for_every_copy`](hux_state::ledger::InvalidBlock::holds_for_every_copy)).
+//! Otherwise there is no verdict: the copy is dropped, its sender is penalised and not asked for
+//! this block again, and the other sources are asked at once. If no good copy comes, the round
+//! ends as it does with no body, in a `nil` prevote on the propose timeout. Taking the copy's
+//! fault for the block's let one leader halt the chain: it handed one validator a damaged copy,
+//! let two others lock on the block, and fell silent; the two accept nothing else, and the third
+//! had refused it for good.
+//!
 //! A block judged invalid gets a `nil` prevote from the core, and is recorded locally (D5, D34):
 //! the leader's `PrePrepare` that proposed it, its header and why, under the leader's slot in the
 //! consensus store ([`InvalidProposal`]). The record is for this operator and the research data,
 //! never gossiped: whether a block is valid depends on the ledger, so no other node could check it
 //! with the validator set alone, as it can a double sign.
 //!
+//! # Slashing (G7 · S4)
+//!
+//! The ledger checks a slash under the chain's authority, which the engine builds from the set
+//! ([`crate::authority::SetAuthority`]) and gives its ledger, so its mempool and its blocks judge
+//! slashes alike. Each validator's bond is read from the genesis allocations once.
+//!
+//! - **A regressing proposal is evidence.** When the ledger refuses a proposed block because its
+//!   causal stamp does not follow the tip's (`InvalidBlock::CausalRegression`), the leader's
+//!   `PrePrepare`, the block's header and the tip's header are causal-regression evidence, which
+//!   any node can check with the set alone (ADR-0027 §3). It is kept and gossiped like a
+//!   double-sign. The block is still recorded as an invalid proposal.
+//! - **New evidence is slashed.** Evidence this node keeps for the first time, detected here or
+//!   received, becomes the slash of the offender's bond ([`hux_state::builder::slash`]), admitted
+//!   to the mempool and published, if that bond is still live. The slash is the same transaction
+//!   whichever node builds it, so the network's copies are one; a second piece of evidence
+//!   against the same validator claims the same nullifier and is refused. On opening, the kept
+//!   evidence is slashed again, in case a crash lost the mempool before its slash was included.
+//!   A full mempool never refuses it: a slash is held outside the caps and proposed before any
+//!   payment (G7 · S6, plan D17), so no flood of payments can hold it off.
+//! - **Enough is enough.** A validator can make new, valid evidence against itself without end, so
+//!   at most [`hux_consensus::EVIDENCE_CAP`] pieces against any one are kept, gossiped and passed
+//!   on, received and found together (G7 · S14, plan D32). One already burns its bond.
+//!
+//! # A signer that does not answer (G7 · S7, plan D18)
+//!
+//! The signer may be a process of its own ([`hux_signer::RemoteSigner`]), which can be
+//! restarting or slow: [`SignerError::Unavailable`]. That costs votes, never the node (the
+//! owner's decision):
+//!
+//! - **A vote or proposal it does not answer is asked for again**, every [`SIGNER_RETRY`], for
+//!   as long as the core is still at its height and round; each unanswered request is counted
+//!   in [`Status::signer_unreachable`]. The core has moved on as if it were sent, so it is never
+//!   skipped for good: a quorum that needs it (a validator alone, or a set with no slack) would
+//!   otherwise wait forever, since no round times out before a quorum of votes is seen. Once
+//!   the core is in another round or height the request is dropped, as a vote that came too
+//!   late. Asking again is safe: the guard judges each request as it would the first, and a
+//!   vote the signer recorded before its answer was lost comes back as stored, never as a second
+//!   signature.
+//! - **A height does not start without the signer's memory of it.** The core's lock across a
+//!   restart is what the signer signed at the height ([`hux_signer::VoteSigner::signed_at`]); a
+//!   core started without it could prevote against its own lock. So the height waits, its core
+//!   cleared and its messages buffered, and is tried again [`SIGNER_RETRY`] later.
+//! - **A re-broadcast it does not answer is skipped** until the next interval.
+//!
+//! A signer that answers for another validator or network ([`SignerError::WrongStore`]), or a
+//! log that fails or is corrupt, still stops the engine: those are not absences.
+//!
 //! # Fetching a body (D26, D39)
 //!
 //! An envelope carries the header; the body is fetched ([`Effect::Fetch`]) from every source
 //! known at once: the peers that relayed the envelope, the builder's registered transport peer,
 //! and those of the validators whose vote named the block, who judged it and so held it. The
-//! first body that matches wins. Each request waits at most `fetch_request`, and a block is not
+//! first body that matches wins, and if it proves a bad copy the rest are asked again without its
+//! sender (D31). Each request waits at most `fetch_request`, and a block is not
 //! fetched again while a fetch for it may still be running. Asking one source after another,
 //! each for the block protocol's 30 s, let one unreachable peer (cut off, or restarted on a new
 //! port) hold a body back for many rounds while another source held it, with a new request to
@@ -72,12 +131,15 @@
 //!
 //! # Gossip and a node behind (D26, D11)
 //!
-//! Every `rebroadcast` interval the engine re-publishes its own messages at the current height
-//! and its `Commit` votes at the height below, the genesis vote included, so a peer that missed
-//! them still gets them. On verified messages from `f + 1` validators at the next height, or a
-//! message refused above the pipeline's window, it asks its driver to catch up with the peer that
-//! delivered it ([`Effect::CatchUp`]); the driver applies the committed blocks through
-//! [`Engine::apply_committed`] and resumes the engine with [`Engine::caught_up`].
+//! Every `rebroadcast` interval the engine re-publishes its own messages of the current round,
+//! its `Commit` votes for a block of earlier rounds (G7 D22), and its `Commit` votes at the
+//! height below, the genesis vote included, so a peer that missed them still gets them; a peer
+//! rounds behind catches up by the round skip. On verified messages from `f + 1` validators
+//! above this node's height, whether the next one or past the pipeline's window, it asks its
+//! driver to catch up with the peer that delivered the last of them ([`Effect::CatchUp`]); the
+//! driver applies the committed blocks through [`Engine::apply_committed`] and resumes the engine
+//! with [`Engine::caught_up`]. Nothing less starts one, since the node votes on nothing until it
+//! ends: not an unverified message, nor one validator's word (G7 · S14, D30).
 //!
 //! A catch-up can end with nothing: the peer may be Byzantine and answer with no blocks, or be
 //! out of reach. While `f + 1` validators are still known to be ahead, the engine asks again
@@ -125,19 +187,25 @@ use hux_network::{node::Propagation, peer::PeerId, peers::Offence, sync::committ
 use hux_signer::{SignerError, Slot, VoteSigner};
 use hux_state::{
     StoreError,
-    ledger::{BlockError, GenesisConfig, Ledger, Proposal},
+    authority::Authority,
+    builder,
+    ledger::{BlockError, GenesisConfig, InvalidBlock, Ledger, Proposal},
+    logic::bond_validator,
     params::LedgerParams,
+    stf::{InvalidTx, StfError},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
     codec::Codec,
     consensus::{
-        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CommittedBlock, ConsensusMessage,
-        Evidence, ProposalEnvelope, QuorumCertificate, TxId, ValidatorId, Vote, VotePhase,
+        Block, BlockHeader, BlockId, BlockRequest, BlockResponse, CausalRegression, CausalStamp,
+        CommittedBlock, ConsensusMessage, Evidence, ProposalEnvelope, QuorumCertificate, Resource,
+        TxId, ValidatorId, Vote, VotePhase,
     },
 };
 
 use crate::{
+    authority::SetAuthority,
     mempool::{Caps, Mempool, Refusal as MempoolRefusal},
     metrics::{Meter, Site, Verifications},
     store::{ConsensusStore, ConsensusStoreError, InvalidProposal},
@@ -146,6 +214,11 @@ use crate::{
 /// Checked messages held for the next height at most. Beyond it a message is dropped: its
 /// author re-broadcasts it (D26), so dropping costs time, never safety.
 pub const MAX_BUFFERED: usize = 4096;
+
+/// How long the engine waits to ask the signer again when it did not answer (G7 · S7, D18): a
+/// height start, a vote or a proposal. Long enough not to spin against a restarting signer,
+/// short against a round.
+pub const SIGNER_RETRY: Duration = Duration::from_millis(250);
 
 /// The engine's clock, given with every event: never read by the engine itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -244,6 +317,24 @@ pub enum Effect {
     Penalize { peer: PeerId, offence: Offence },
 }
 
+/// A message of this validator's that the signer did not answer (D18), asked for again every
+/// [`SIGNER_RETRY`] while it is still current.
+#[derive(Clone, Debug)]
+enum Unsent {
+    /// The genesis `Commit` vote (D26): current while the tip is genesis.
+    Genesis,
+    /// A vote or proposal the core asked for: current while the core is at its height and round.
+    /// Boxed: a proposal may carry a proof-of-lock certificate.
+    Core(Box<Output>),
+}
+
+/// What the signer made of a request: a vote, a refusal, or no answer (D18).
+enum Asked {
+    Signed(Vote),
+    Refused,
+    Unanswered,
+}
+
 /// One phase's votes held at a round, as `(voter's index in the set, block)`: [`Status::voters`].
 pub type RoundVotes = Vec<(usize, BlockId)>;
 
@@ -260,16 +351,22 @@ pub struct Status {
     pub certified: bool,
     /// Transactions in the mempool.
     pub mempool: usize,
-    /// Evidence kept.
+    /// Evidence kept: at most [`hux_consensus::EVIDENCE_CAP`] pieces against any one validator.
     pub evidence: usize,
     /// Invalid proposals recorded (D34).
     pub invalid_proposals: usize,
+    /// Slashes this node built and admitted to its mempool since it opened (G7 · S4).
+    pub slashes: usize,
     /// Consensus messages the pipeline refused, duplicates and window misses included.
     pub refused: u64,
     /// The same refusals by kind ([`refusal_kind`]'s names): what G6-T4 counts.
     pub refused_by: BTreeMap<&'static str, u64>,
     /// Votes the signer did not sign when asked (a refusal, a missing key).
     pub unsigned: u64,
+    /// Requests the signer did not answer: unreachable, restarting or too slow (G7 · S7, D18),
+    /// a request asked again counted again. Each delayed a vote, a proposal or a height start,
+    /// or skipped a re-broadcast; never the node.
+    pub signer_unreachable: u64,
     /// The last proposal this validator signed while running: `(height, round, block)`.
     pub proposed: Option<(u64, u32, BlockId)>,
     /// Whether a catch-up is running: the engine processes nothing else meanwhile (D11).
@@ -347,6 +444,31 @@ pub enum ApplyError {
 #[derive(Debug, Default)]
 struct Sources {
     peers: Vec<PeerId>,
+    /// Peers that handed over a bad copy of this block, never asked for it again (G7 D31).
+    bad: BTreeSet<PeerId>,
+}
+
+impl Sources {
+    fn add(&mut self, peer: PeerId) {
+        if !self.peers.contains(&peer) && !self.bad.contains(&peer) {
+            self.peers.push(peer);
+        }
+    }
+
+    fn drop_bad(&mut self, peer: PeerId) {
+        self.peers.retain(|p| *p != peer);
+        self.bad.insert(peer);
+    }
+}
+
+/// What the engine makes of a copy of a block (G7 · S14, D31).
+enum Judgement {
+    Valid,
+    /// The block is invalid, in every copy, and why.
+    Invalid(String),
+    /// Something the block's id does not cover is wrong: this copy is bad, and the block may be
+    /// valid.
+    BadCopy,
 }
 
 /// A validator's engine. See the module documentation.
@@ -387,7 +509,8 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     last_tick: Duration,
     /// Checked messages for a height the core has not started, with who delivered them.
     buffered: Vec<(Option<PeerId>, Checked)>,
-    /// Validators seen at the next height, and a peer that delivered one of their messages.
+    /// Validators whose verified messages were for a height above this node's, and the peer that
+    /// delivered the last of each.
     ahead: BTreeMap<ValidatorId, PeerId>,
     /// The voters of `Commit` votes for a block at the current height, by round and block, this
     /// node's own included: a quorum means the block is decided (D37).
@@ -412,9 +535,16 @@ pub struct Engine<S: StateStore, V: VoteSigner> {
     refused: u64,
     refused_by: BTreeMap<&'static str, u64>,
     unsigned: u64,
+    signer_unreachable: u64,
+    /// Own messages the signer did not answer, to ask for again at `retry_at` (D18).
+    unsent: Vec<Unsent>,
+    retry_at: Option<Duration>,
     proposed: Option<(u64, u32, BlockId)>,
     evidence: usize,
     invalid_proposals: usize,
+    /// Each validator's bond, from the genesis allocations: what a slash consumes (G7 · S4).
+    bonds: BTreeMap<ValidatorId, Resource>,
+    slashes: usize,
     /// Set when the engine failed inside a call that cannot return the error (a catch-up's
     /// apply); the driver checks it and stops.
     fault: Option<String>,
@@ -461,7 +591,17 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if genesis.chain_spec != Some(set.spec_id()) {
             return Err(EngineError::WrongChainSpec);
         }
-        let (expected, _) = Ledger::open(MemoryStore::new(), params).genesis(&genesis)?;
+        // The chain's authority: the ledger judges slashes, and a genesis with bonds, under it.
+        let authority: Arc<dyn Authority> = Arc::new(SetAuthority::new(set.clone()));
+        ledger.set_authority(authority.clone());
+        let mut reference = Ledger::open(MemoryStore::new(), params);
+        reference.set_authority(authority);
+        let (expected, _) = reference.genesis(&genesis)?;
+        let bonds = genesis
+            .allocations
+            .iter()
+            .filter_map(|resource| bond_validator(resource).map(|v| (v, resource.clone())))
+            .collect();
         match ledger.store().block(0)? {
             None if ledger.tip()?.is_none() => {
                 ledger.init_genesis(&genesis)?;
@@ -482,12 +622,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 let workers = ledger.workers();
                 let (applied, validation) = ledger.apply_block_on(&decided.block, workers);
                 meter.checked(decided.block.id(), &validation);
-                applied.map_err(|e| {
+                let burned = applied.map_err(|e| {
                     EngineError::Inconsistent(format!(
                         "the decided block {height} does not apply: {e}"
                     ))
                 })?;
-                meter.committed(&decided.block, false);
+                meter.committed(&decided.block, false, burned);
                 tip = decided.block.header.clone();
             }
             if decided.block.id() == tip.id() {
@@ -508,10 +648,12 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             // Below the tip: the ledger moved on without it (a lost store); the certificate is
             // assembled again.
         }
+        // The state the node starts on, sized once: the first sample of its growth (S9, D20).
+        meter.sized(ledger.store().sizes()?);
 
         let mut engine = Engine {
             pipeline: Pipeline::new(set.clone()),
-            mempool: Mempool::new(params, caps),
+            mempool: Mempool::new(caps),
             set,
             me,
             timeouts,
@@ -548,12 +690,24 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             refused_by: BTreeMap::new(),
             proposed: None,
             unsigned: 0,
+            signer_unreachable: 0,
+            unsent: Vec::new(),
+            retry_at: None,
             evidence: 0,
             invalid_proposals: 0,
+            bonds,
+            slashes: 0,
             fault: None,
             meter,
         };
-        engine.evidence = engine.store.evidence()?.len();
+        let kept = engine.store.evidence()?;
+        engine.evidence = kept.len();
+        for evidence in &kept {
+            // Counted against its offender's cap. A store from before the cap may hold more: all
+            // of it stays, and no more is taken (G7 D32).
+            engine.pipeline.hold_evidence(evidence);
+            engine.slash(evidence)?;
+        }
         engine.invalid_proposals = engine.store.invalid_proposals()?.len();
         if engine.tip_commit.is_none() && engine.tip.height == 0 {
             engine.sign_genesis(now)?;
@@ -605,6 +759,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         &self.ledger
     }
 
+    /// The `Commit` certificate of the tip, once the engine holds one: kept from the decision,
+    /// or assembled again after a restart from the `Commit` votes it hears. What a certified
+    /// snapshot of the ledger carries (G7 · S10, D21).
+    pub fn tip_commit(&self) -> Option<&QuorumCertificate> {
+        self.tip_commit.as_ref()
+    }
+
     /// The mempool, read-only.
     pub fn mempool(&self) -> &Mempool {
         &self.mempool
@@ -613,6 +774,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// The engine's timeouts, as configured.
     pub fn timeouts(&self) -> Timeouts {
         self.timeouts
+    }
+
+    /// How many proposed blocks of the current height this node remembers the proposal of, or
+    /// where to fetch: those its core keeps, so at most two for each round reached and two for
+    /// each voter's one round above (G7 D32). For diagnosis, and for the test of that bound.
+    pub fn known_proposals(&self) -> usize {
+        self.proposals.len().max(self.sources.len())
     }
 
     /// The evidence kept, in slot order.
@@ -640,9 +808,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             mempool: self.mempool.len(),
             evidence: self.evidence,
             invalid_proposals: self.invalid_proposals,
+            slashes: self.slashes,
             refused: self.refused,
             refused_by: self.refused_by.clone(),
             unsigned: self.unsigned,
+            signer_unreachable: self.signer_unreachable,
             proposed: self.proposed,
             catching_up: self.catching_up,
             catch_ups: self.catch_ups,
@@ -713,6 +883,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if let Some(start) = self.start_at {
             next = next.min(start);
         }
+        if let Some(retry) = self.retry_at {
+            next = next.min(retry);
+        }
         if let Some(retry) = self.catch_up_retry_at() {
             next = next.min(retry);
         }
@@ -736,6 +909,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         if self.start_at.is_some_and(|start| start <= now.mono) {
             self.start_height(now)?;
+        }
+        if self.retry_at.is_some_and(|retry| retry <= now.mono) {
+            self.send_unsent(now)?;
         }
         if self.next_rebroadcast <= now.mono {
             self.rebroadcast(now)?;
@@ -785,11 +961,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                         return Ok(Propagation::Forward);
                     }
                     PipelineRefusal::Duplicate => {}
-                    PipelineRefusal::OutsideWindow { height, current } => {
-                        if height > current {
-                            self.want_catch_up(now, relay);
-                        }
-                    }
+                    PipelineRefusal::OutsideWindow { .. } => {}
+                    PipelineRefusal::EnoughEvidence { .. } => {}
+                    PipelineRefusal::Ahead { voter, .. } => self.saw_ahead(now, voter, relay),
                     PipelineRefusal::Undecodable(_) => self.penalize(author, Offence::Malformed),
                     _ => self.penalize(author, Offence::InvalidSignature),
                 }
@@ -813,9 +987,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             .is_some_and(|r| r.terms().transport == author.id)
     }
 
-    /// A transaction from gossip. A refusal is the mempool's answer, not a fault.
-    pub fn on_transaction(&mut self, bytes: &[u8]) -> Result<TxId, MempoolRefusal> {
-        self.mempool.admit(&self.ledger, bytes)
+    /// A transaction from gossip (G7 D23): `bytes` is the gossip payload, `author` the peer
+    /// whose envelope signature carried it. Returns whether the network should forward it: only
+    /// a transaction the pool admits now. Anything refused is withheld, and its author penalised
+    /// only when the refusal is its own fault whatever the tip ([`transaction_offence`]); a
+    /// refusal is otherwise the mempool's answer, not a fault, and costs no one.
+    pub fn on_transaction(&mut self, author: PeerId, bytes: &[u8]) -> Propagation {
+        match self.mempool.admit(&self.ledger, bytes) {
+            Ok(_) => Propagation::Forward,
+            Err(refusal) => {
+                if let Some(offence) = transaction_offence(&refusal) {
+                    self.penalize(author, offence);
+                }
+                Propagation::Withhold
+            }
+        }
     }
 
     /// A transaction submitted to this node: admitted, then published.
@@ -843,21 +1029,56 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         }
         if block.id() != id || block.compute_tx_root() != block.header.tx_root {
-            if let Some(peer) = from {
-                self.penalize(peer, Offence::BadBlockResponse);
-            }
+            self.bad_copy(now, from, id);
             return Ok(());
         }
-        self.awaiting.remove(&id);
-        let valid = self.judge(&block)?;
-        self.candidates.insert(id, block);
-        self.feed(
-            now,
-            Input::Verdict {
-                block_id: id,
-                valid,
-            },
-        )
+        match self.take_body(now, from, block)? {
+            Some(verdict) => self.feed(now, verdict),
+            None => Ok(()),
+        }
+    }
+
+    /// Judges `block`, a body whose id and `tx_root` are its header's, and keeps it: the verdict
+    /// for the core. None for a bad copy, which is not kept, so this node never hands it on; the
+    /// block is asked of the other sources.
+    fn take_body(
+        &mut self,
+        now: Now,
+        from: Option<PeerId>,
+        block: Block,
+    ) -> Result<Option<Input>, EngineError> {
+        let block_id = block.id();
+        let valid = match self.assess(&block)? {
+            Judgement::Valid => true,
+            Judgement::Invalid(reason) => {
+                self.record_invalid(block_id, reason)?;
+                false
+            }
+            Judgement::BadCopy => {
+                self.bad_copy(now, from, block_id);
+                return Ok(None);
+            }
+        };
+        self.awaiting.remove(&block_id);
+        self.candidates.insert(block_id, block);
+        Ok(Some(Input::Verdict { block_id, valid }))
+    }
+
+    /// A copy of `id` that is not the block its leader could have built: its sender, if it has
+    /// one, is penalised and not asked for this block again, and the other sources are asked at
+    /// once rather than at the next re-broadcast, since a round waits for the body. Each sender
+    /// can do this once for a block, so it cannot hold the body back for good.
+    ///
+    /// Safe to penalise: an honest node hands over only copies it has judged, here, and every
+    /// node judges a copy the same.
+    fn bad_copy(&mut self, now: Now, from: Option<PeerId>, id: BlockId) {
+        self.candidates.remove(&id);
+        self.awaiting.insert(id);
+        if let Some(peer) = from {
+            self.penalize(peer, Offence::BadBlockResponse);
+            self.sources.entry(id).or_default().drop_bad(peer);
+        }
+        self.fetch(now, id);
     }
 
     /// The answer to a peer's block request.
@@ -946,12 +1167,34 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
 
     /// Starts the core for the height after the tip, re-delivers own kept proposals there, and
     /// replays what was buffered for it.
+    ///
+    /// If the signer does not answer for what it signed here, the height waits (see the module
+    /// documentation): no core runs, messages for it are buffered, and it is tried again
+    /// [`SIGNER_RETRY`] later.
     fn start_height(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
-        self.start_at = None;
         self.value_wanted = None;
-        let signed = self.signer.signed_at(height).map_err(EngineError::Signer)?;
-        let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed)?;
+        let signed = match self.signer.signed_at(height) {
+            Ok(signed) => signed,
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                // No core runs here: every path to a height start has just committed (which
+                // clears the core) or never had one. Cleared again all the same, so a deferral
+                // can never leave another height's core taking this height's messages.
+                self.core = None;
+                self.start_at = Some(now.mono + SIGNER_RETRY);
+                return Ok(());
+            }
+            Err(error) => return Err(EngineError::Signer(error)),
+        };
+        self.start_at = None;
+        // The valid value kept before a crash, with its body, so this validator can re-propose the
+        // block it may be locked on (G7 D29).
+        let valid = self.store.valid(height)?.map(|(block, proof)| {
+            self.candidates.insert(proof.block_id, block);
+            proof
+        });
+        let (core, outputs) = Core::new(self.set.clone(), self.me, height, signed, valid)?;
         self.core = Some(core);
         self.run(now, outputs)?;
 
@@ -981,12 +1224,49 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             phase: VotePhase::Commit,
             block_id: self.tip.id(),
         };
-        if let Some(vote) = self.sign(&request)? {
-            let bytes = ConsensusMessage::Vote(vote).encode();
-            self.effects.push(Effect::PublishConsensus(bytes.clone()));
-            self.deliver_own(now, &bytes)?;
+        match self.sign(&request)? {
+            Asked::Signed(vote) => {
+                let bytes = ConsensusMessage::Vote(vote).encode();
+                self.effects.push(Effect::PublishConsensus(bytes.clone()));
+                self.deliver_own(now, &bytes)?;
+            }
+            Asked::Unanswered => self.keep_unsent(now, Unsent::Genesis),
+            Asked::Refused => {}
         }
         Ok(())
+    }
+
+    /// Keeps a message the signer did not answer, to ask for again in [`SIGNER_RETRY`] (D18).
+    fn keep_unsent(&mut self, now: Now, unsent: Unsent) {
+        self.unsent.push(unsent);
+        self.retry_at.get_or_insert(now.mono + SIGNER_RETRY);
+    }
+
+    /// Asks the signer again for the messages it did not answer that are still current: the
+    /// genesis vote while the tip is genesis; a core's vote or proposal while the core is at its
+    /// height and round. The rest came too late and are dropped. One still unanswered is kept
+    /// again, for the next retry (D18).
+    fn send_unsent(&mut self, now: Now) -> Result<(), EngineError> {
+        self.retry_at = None;
+        for unsent in std::mem::take(&mut self.unsent) {
+            match unsent {
+                Unsent::Genesis if self.tip.height == 0 => self.sign_genesis(now)?,
+                Unsent::Core(output) if self.current(&output) => self.run(now, vec![*output])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a vote or proposal the core asked for is still for the core's height and round.
+    fn current(&self, output: &Output) -> bool {
+        let request = match output {
+            Output::Vote(request) | Output::Propose { vote: request, .. } => request,
+            _ => return false,
+        };
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.height() == request.height && core.round() == request.round)
     }
 
     /// Makes `decided` the tip: written to the consensus store, applied by the ledger, the
@@ -998,13 +1278,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             .ledger
             .apply_block_on(&decided.block, self.ledger.workers());
         self.meter.checked(decided.block.id(), &validation);
-        applied?;
-        self.meter.committed(&decided.block, by_core);
+        let burned = applied?;
+        self.meter.committed(&decided.block, by_core, burned);
+        // The state's growth, one sample per committed height (S9, D20): two counts the store
+        // keeps and a file's length, so cheap enough for every block.
+        self.meter.sized(self.ledger.store().sizes()?);
         self.mempool.committed(&self.ledger, &decided.block)?;
         self.tip = decided.block.header;
         self.tip_commit = Some(decided.commit);
         self.tip_votes.clear();
         self.core = None;
+        // What the signer did not answer was for this height, or for genesis: too late now.
+        self.unsent.clear();
         self.candidates.clear();
         self.sources.clear();
         self.proposals.clear();
@@ -1035,6 +1320,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         if let Checked::Evidence(evidence) = checked {
             if self.store.save_evidence(evidence.evidence())? {
                 self.evidence += 1;
+                self.slash(evidence.evidence())?;
             }
             return Ok(());
         }
@@ -1048,10 +1334,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
         if height == current + 1 {
             if let (Some(peer), Some(voter)) = (relay, checked_voter(&checked)) {
-                self.ahead.insert(voter, peer);
-                if self.ahead.len() > self.set.max_faulty() {
-                    self.want_catch_up(now, peer);
-                }
+                self.saw_ahead(now, voter, peer);
             }
             self.buffer(relay, checked);
             return Ok(());
@@ -1064,12 +1347,10 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         }
         let memory = Pipeline::memory(&checked);
+        let mut proposed = None;
         let input = match checked {
             Checked::Proposal { proposal, header } => {
-                self.learn_sources(relay, &header);
-                self.proposals
-                    .entry(header.id())
-                    .or_insert_with(|| (proposal.vote().clone(), header));
+                proposed = Some((proposal.vote().clone(), header));
                 Input::Proposal(proposal)
             }
             Checked::Vote(vote) => {
@@ -1083,7 +1364,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         };
         match core.handle(input) {
-            Ok(outputs) => self.run(now, outputs),
+            Ok(outputs) => {
+                // Learnt before the outputs run: they may ask for the body. And only from a
+                // proposal the core kept, so a leader signing ever more of them leaves nothing
+                // here (G7 D32).
+                if let Some((pre_prepare, header)) = proposed {
+                    self.learn_sources(relay, &header);
+                    self.proposals
+                        .entry(header.id())
+                        .or_insert((pre_prepare, header));
+                }
+                self.run(now, outputs)
+            }
             // Dropped by the keeper's bound: forgotten, so its voter's next re-broadcast is
             // checked again and counted once its round is kept (D38).
             Err(Ignored::Stale) => {
@@ -1115,8 +1407,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let (builder, me) = (transport(&header.proposer), transport(&self.me));
         let sources = self.sources.entry(header.id()).or_default();
         for peer in relay.into_iter().chain(builder) {
-            if Some(peer) != me && !sources.peers.contains(&peer) {
-                sources.peers.push(peer);
+            if Some(peer) != me {
+                sources.add(peer);
             }
         }
     }
@@ -1135,10 +1427,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }) else {
             return;
         };
-        if let Some(sources) = self.sources.get_mut(&vote.block_id)
-            && !sources.peers.contains(&peer)
-        {
-            sources.peers.push(peer);
+        if let Some(sources) = self.sources.get_mut(&vote.block_id) {
+            sources.add(peer);
         }
     }
 
@@ -1237,25 +1527,31 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 valid_round,
                 proof,
             } => {
-                if let Some(input) = self.propose(&vote, valid_round, proof)? {
+                if let Some(input) = self.propose(now, vote, valid_round, proof)? {
                     back.push(input);
                 }
             }
-            Output::Vote(request) => {
-                if let Some(vote) = self.sign(&request)? {
+            Output::Vote(request) => match self.sign(&request)? {
+                Asked::Signed(vote) => {
                     let bytes = ConsensusMessage::Vote(vote).encode();
                     self.effects.push(Effect::PublishConsensus(bytes.clone()));
                     back.extend(self.own_input(&bytes)?);
                 }
+                Asked::Unanswered => {
+                    self.keep_unsent(now, Unsent::Core(Box::new(Output::Vote(request))));
+                }
+                Asked::Refused => {}
+            },
+            // Durable before the next output, the precommit that locks the block, is signed.
+            Output::KeepValid(proof) => {
+                let block = self.candidates.get(&proof.block_id).ok_or_else(|| {
+                    EngineError::Inconsistent("a valid block whose body is not held".into())
+                })?;
+                self.store.save_valid(block, &proof)?;
             }
             Output::Validate(id) => {
-                if let Some(block) = self.candidates.get(&id) {
-                    let block = block.clone();
-                    let valid = self.judge(&block)?;
-                    back.push(Input::Verdict {
-                        block_id: id,
-                        valid,
-                    });
+                if let Some(block) = self.candidates.get(&id).cloned() {
+                    back.extend(self.take_body(now, None, block)?);
                 } else {
                     self.awaiting.insert(id);
                     self.fetch(now, id);
@@ -1283,18 +1579,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 )?;
                 self.start_at = Some(now.mono + self.timeouts.commit);
             }
-            Output::Evidence(evidence) => {
-                if self.store.save_evidence(&evidence)? {
-                    self.evidence += 1;
-                    let bytes = ConsensusMessage::Evidence(evidence).encode();
-                    self.effects.push(Effect::PublishConsensus(bytes));
-                }
-            }
+            Output::Evidence(evidence) => self.keep_evidence(evidence)?,
             // Kept, then let go by the keeper's bound: forgotten, so the voter's re-broadcast is
-            // checked again and counted once its round is reached (D41).
+            // checked again and counted once its round is reached (D41). What this node knows of a
+            // proposal let go goes with it, or a leader proposing at ever higher rounds would
+            // leave a header and a signature here for each (G7 D32).
             Output::Dropped(memories) => {
                 for memory in memories {
                     self.pipeline.forget(memory);
+                }
+                if let Some(core) = &self.core {
+                    self.proposals.retain(|id, _| core.holds_proposal(*id));
+                    self.sources.retain(|id, _| core.holds_proposal(*id));
                 }
             }
         }
@@ -1322,8 +1618,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let commit = self.tip_commit.clone().ok_or_else(|| {
             EngineError::Inconsistent("a value without the tip's certificate".into())
         })?;
-        let proposal = self.proposal(now, commit);
-        let block = match self.ledger.propose(self.mempool.select(), proposal.clone()) {
+        let proposal = self.proposal(now, commit)?;
+        let selected = self.mempool.select(&self.ledger)?;
+        let block = match self.ledger.propose(selected, proposal.clone()) {
             Ok(block) => block,
             Err(BlockError::Invalid(_)) => self.ledger.propose(Vec::new(), proposal)?,
             Err(error) => return Err(error.into()),
@@ -1333,28 +1630,36 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(Input::Value { round, block_id })
     }
 
-    /// A proposer's choices beyond the transactions: the causal stamp advances shard 0's counter
-    /// and the HLC to at least the wall clock; the advisory timestamp never goes back (D8).
-    fn proposal(&self, now: Now, commit: QuorumCertificate) -> Proposal {
-        let mut causal_stamp = self.tip.causal_stamp.clone();
-        *causal_stamp
-            .vclock
-            .entry(hux_state::ledger::SHARD)
-            .or_default() += 1;
-        causal_stamp.hlc = causal_stamp.hlc.saturating_add(1).max(now.wall_ms);
-        Proposal {
+    /// A proposer's choices beyond the transactions: the causal stamp is the one the ledger
+    /// requires of a block on the tip (G7 plan D5: shard 0's counter plus one, nothing else), with
+    /// the HLC advanced to at least the wall clock; the advisory timestamp never goes back (D8).
+    ///
+    /// Fails only if the tip's causal counter is exhausted: 2^64 − 1 heights from a genesis
+    /// counter of 0, so in practice only a genesis that starts it at the maximum. No block can
+    /// follow such a tip, and the engine says so rather than propose one the ledger refuses.
+    fn proposal(&self, now: Now, commit: QuorumCertificate) -> Result<Proposal, EngineError> {
+        let vclock = CausalStamp::successor_vclock(&self.tip.causal_stamp).ok_or_else(|| {
+            EngineError::Inconsistent("the causal counter is exhausted: no block can follow".into())
+        })?;
+        let causal_stamp = CausalStamp {
+            vclock,
+            hlc: self.tip.causal_stamp.hlc.saturating_add(1).max(now.wall_ms),
+        };
+        Ok(Proposal {
             qc: commit,
             proposer: self.me,
             causal_stamp,
             timestamp: self.tip.timestamp.max(now.wall_ms / 1_000),
-        }
+        })
     }
 
     /// Signs and sends a proposal for a block the core chose: the block is kept before the
-    /// signature, the envelope after (D26).
+    /// signature, the envelope after (D26). One the signer does not answer is kept, to ask for
+    /// again (D18).
     fn propose(
         &mut self,
-        request: &VoteRequest,
+        now: Now,
+        request: VoteRequest,
         valid_round: Option<u32>,
         proof: Option<QuorumCertificate>,
     ) -> Result<Option<Input>, EngineError> {
@@ -1366,8 +1671,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 EngineError::Inconsistent("the core proposes a block whose body is not held".into())
             })?;
         self.store.save_block(&block)?;
-        let Some(vote) = self.sign(request)? else {
-            return Ok(None);
+        let vote = match self.sign(&request)? {
+            Asked::Signed(vote) => vote,
+            Asked::Refused => return Ok(None),
+            Asked::Unanswered => {
+                let output = Output::Propose {
+                    vote: request,
+                    valid_round,
+                    proof,
+                };
+                self.keep_unsent(now, Unsent::Core(Box::new(output)));
+                return Ok(None);
+            }
         };
         self.proposed = Some((vote.height, vote.round, vote.block_id));
         let envelope = ProposalEnvelope::new(vote, valid_round, proof, block.header)
@@ -1378,31 +1693,25 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.own_input(&bytes)
     }
 
-    /// Asks the signer for a vote. A refusal or a missing key is counted and gives no vote; a
-    /// failing log stops the engine.
-    fn sign(&mut self, request: &VoteRequest) -> Result<Option<Vote>, EngineError> {
+    /// Asks the signer for a vote. A refusal or a missing key is counted and gives no vote; so
+    /// is a signer that does not answer, whose caller keeps the request to ask again (D18). A
+    /// failing log, or a signer for another validator, stops the engine.
+    fn sign(&mut self, request: &VoteRequest) -> Result<Asked, EngineError> {
         let slot = Slot::new(request.height, request.round, request.phase);
         match self.signer.sign(slot, request.block_id) {
-            Ok(vote) => Ok(Some(vote)),
-            Err(error @ (SignerError::Backend(_) | SignerError::Corrupt(_))) => {
-                Err(EngineError::Signer(error))
+            Ok(vote) => Ok(Asked::Signed(vote)),
+            Err(
+                error @ (SignerError::Backend(_)
+                | SignerError::Corrupt(_)
+                | SignerError::WrongStore(_)),
+            ) => Err(EngineError::Signer(error)),
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                Ok(Asked::Unanswered)
             }
             Err(_) => {
                 self.unsigned += 1;
-                Ok(None)
-            }
-        }
-    }
-
-    /// Whether `block` is a valid value for the current height (the module documentation's
-    /// rules), recording it if not (D34). Adopts its parent certificate as the tip's if that is
-    /// still missing.
-    fn judge(&mut self, block: &Block) -> Result<bool, EngineError> {
-        match self.assess(block)? {
-            Ok(()) => Ok(true),
-            Err(reason) => {
-                self.record_invalid(block.id(), reason)?;
-                Ok(false)
+                Ok(Asked::Refused)
             }
         }
     }
@@ -1426,22 +1735,77 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(())
     }
 
-    /// The module documentation's rules for a valid block: `Ok(Ok(()))` if `block` is valid,
-    /// `Ok(Err(reason))` if not, and an error only for this node's own failures. Adopts the
-    /// block's parent certificate as the tip's if that is still missing.
-    fn assess(&mut self, block: &Block) -> Result<Result<(), String>, EngineError> {
+    /// Keeps `evidence` this node found, and if it is new, gossips it and slashes its offender.
+    /// Once enough is held against the offender, nothing is done with more (G7 D32).
+    fn keep_evidence(&mut self, evidence: Evidence) -> Result<(), EngineError> {
+        if self.pipeline.hold_evidence(&evidence) && self.store.save_evidence(&evidence)? {
+            self.evidence += 1;
+            self.slash(&evidence)?;
+            let bytes = ConsensusMessage::Evidence(evidence).encode();
+            self.effects.push(Effect::PublishConsensus(bytes));
+        }
+        Ok(())
+    }
+
+    /// `block`, refused for its causal stamp, made into evidence against its proposer: the
+    /// leader's `PrePrepare` for it, its header, and the tip's header, its parent (G7 · S4;
+    /// ADR-0027 §3). Nothing is made if no envelope for it was seen (an own block, or a block
+    /// only fetched), or if its `PrePrepare` is not its builder's (a re-proposal, which convicts
+    /// the block's builder, whose own `PrePrepare` this node may not hold).
+    fn convict_regression(&mut self, block: &Block) -> Result<(), EngineError> {
+        let Some((pre_prepare, header)) = self.proposals.get(&block.id()).cloned() else {
+            return Ok(());
+        };
+        match CausalRegression::new(pre_prepare, header, self.tip.clone()) {
+            Ok(regression) => self.keep_evidence(Evidence::CausalRegression(Box::new(regression))),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Submits the slash `evidence` calls for, if its offender's bond is still live: built,
+    /// admitted to the mempool and published (see the module documentation). A refusal by the
+    /// mempool is not an error: the same slash may already be pooled from another node, or
+    /// another slash of the same bond. (Never `Full`: the caps do not apply to a slash, S6.) The liveness check is a saving, not a guard: a slash of a
+    /// burned bond is refused by the mempool anyway (`InputNotLive`), after building it and
+    /// verifying its evidence.
+    fn slash(&mut self, evidence: &Evidence) -> Result<(), EngineError> {
+        let Some(bond) = self.bonds.get(&evidence.offender()) else {
+            return Ok(());
+        };
+        if self.ledger.store().resource(&bond.commitment())?.is_none() {
+            return Ok(());
+        }
+        let tx = builder::slash(self.ledger.params().network, bond, evidence.clone())
+            .map_err(|e| EngineError::Inconsistent(format!("a slash could not be built: {e}")))?;
+        let bytes = tx.encode();
+        if self.mempool.admit(&self.ledger, &bytes).is_ok() {
+            self.slashes += 1;
+            self.effects.push(Effect::PublishTransaction(bytes));
+        }
+        Ok(())
+    }
+
+    /// The module documentation's rules for a valid block, and an error only for this node's own
+    /// failures. Adopts a valid block's parent certificate as the tip's if that is still missing.
+    ///
+    /// What is wrong is the block's only if it is wrong in every copy. The parent's certificate
+    /// and the transactions' witnesses are not under the block's id, so whoever sent this copy
+    /// may have damaged them: then it is the copy that is bad (G7 D31).
+    fn assess(&mut self, block: &Block) -> Result<Judgement, EngineError> {
         if block.header.height != self.height() {
-            return Ok(Err(format!(
+            return Ok(Judgement::Invalid(format!(
                 "the block is for height {}, not {}",
                 block.header.height,
                 self.height()
             )));
         }
         if !self.set.contains(&block.header.proposer) {
-            return Ok(Err("the block's proposer is not a validator".into()));
+            return Ok(Judgement::Invalid(
+                "the block's proposer is not a validator".into(),
+            ));
         }
         let Some(parent) = block.qc.clone() else {
-            return Ok(Err("the block carries no parent certificate".into()));
+            return Ok(Judgement::BadCopy);
         };
         // Its signatures and quorum here; that it names the tip is the ledger's check 3.
         let start = Instant::now();
@@ -1449,13 +1813,22 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.meter.judged(block.id(), start.elapsed());
         let parent = match parent {
             Ok(parent) => parent,
-            Err(e) => return Ok(Err(format!("the parent certificate: {e}"))),
+            Err(_) => return Ok(Judgement::BadCopy),
         };
         let (checked, validation) = self.ledger.check_block_on(block, self.ledger.workers());
         self.meter.checked(block.id(), &validation);
         match checked {
             Ok(_) => {}
-            Err(BlockError::Invalid(why)) => return Ok(Err(format!("the ledger: {why}"))),
+            Err(BlockError::Invalid(why)) => {
+                if matches!(why, InvalidBlock::CausalRegression(_)) {
+                    self.convict_regression(block)?;
+                }
+                return Ok(if why.holds_for_every_copy() {
+                    Judgement::Invalid(format!("the ledger: {why}"))
+                } else {
+                    Judgement::BadCopy
+                });
+            }
             Err(BlockError::Store(e)) => return Err(e.into()),
         }
         if self.tip_commit.is_none() {
@@ -1470,7 +1843,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.tip_commit = Some(commit);
             self.tip_votes.clear();
         }
-        Ok(Ok(()))
+        Ok(Judgement::Valid)
     }
 
     /// The pipeline's check of a consensus message at the current height, timed for the meter
@@ -1484,7 +1857,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let verified = matches!(
             &checked,
             Ok(_)
-                | Err(PipelineRefusal::BadSignature { .. }
+                | Err(PipelineRefusal::Ahead { .. }
+                    | PipelineRefusal::BadSignature { .. }
                     | PipelineRefusal::Proposal(_)
                     | PipelineRefusal::Evidence(_))
         );
@@ -1525,37 +1899,69 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
     }
 
-    /// Re-publishes own messages at the current height and own `Commit` votes at the tip's,
-    /// and asks again for bodies still missing (D26) whose last fetch has ended (D39).
+    /// Re-publishes own `Commit` votes at the tip's height, own messages of the core's current
+    /// round (its votes and its proposal), and own `Commit` votes for a block, not `nil`, of
+    /// any earlier round at the height (G7 D22); and asks again for bodies still missing (D26)
+    /// whose last fetch has ended (D39).
+    ///
+    /// The rest of earlier rounds is not re-sent: re-sending every round grew each interval's
+    /// burst with every failed round, while the chain was already struggling (G6 D42). A peer
+    /// behind by rounds reaches this one by the round skip (`f + 1` messages from a later
+    /// round), and a lock from an earlier round travels inside the proposal that names it, as
+    /// its proof (G6 D1). A precommit for a block is kept because a decision is a quorum of
+    /// precommits at *any* round (Algorithm 1, line 49): validators that precommitted a block in
+    /// one round, each missing the others' precommits before moving on, would otherwise never
+    /// learn that round decided, and with one of them gone ahead and `f` silent, no later round
+    /// could reach a quorum either. A validator precommits a block only on a quorum of prevotes
+    /// for it, so these are few. With no core (between a commit and the next height's start, or
+    /// while the signer does not answer) nothing at the height is re-sent.
     fn rebroadcast(&mut self, now: Now) -> Result<(), EngineError> {
         let height = self.height();
-        let below = self
-            .signer
-            .signed_at(self.tip.height)
-            .map_err(EngineError::Signer)?;
+        let below = self.signed_or_skip(self.tip.height)?;
         for vote in below.into_iter().filter(|v| v.phase == VotePhase::Commit) {
             self.effects.push(Effect::PublishConsensus(
                 ConsensusMessage::Vote(vote).encode(),
             ));
         }
-        let current = self.signer.signed_at(height).map_err(EngineError::Signer)?;
-        for vote in current
-            .into_iter()
-            .filter(|v| v.phase != VotePhase::PrePrepare)
-        {
-            self.effects.push(Effect::PublishConsensus(
-                ConsensusMessage::Vote(vote).encode(),
-            ));
-        }
-        for envelope in self.store.proposals(height)? {
-            self.effects.push(Effect::PublishConsensus(
-                ConsensusMessage::Proposal(envelope).encode(),
-            ));
+        // Asked even with no core, so a signer that stopped answering is counted (D18).
+        let current = self.signed_or_skip(height)?;
+        if let Some(round) = self.core.as_ref().map(Core::round) {
+            for vote in current
+                .into_iter()
+                .filter(|v| v.phase != VotePhase::PrePrepare)
+                .filter(|v| {
+                    v.round == round || (v.phase == VotePhase::Commit && v.block_id != BlockId::NIL)
+                })
+            {
+                self.effects.push(Effect::PublishConsensus(
+                    ConsensusMessage::Vote(vote).encode(),
+                ));
+            }
+            for envelope in self.store.proposals(height)? {
+                if envelope.pre_prepare().round == round {
+                    self.effects.push(Effect::PublishConsensus(
+                        ConsensusMessage::Proposal(envelope).encode(),
+                    ));
+                }
+            }
         }
         for id in self.awaiting.clone() {
             self.fetch(now, id);
         }
         Ok(())
+    }
+
+    /// What the signer signed at `height`, for a re-broadcast: none if it does not answer
+    /// (counted; the next interval asks again, D18), the engine stopped if its log fails.
+    fn signed_or_skip(&mut self, height: u64) -> Result<Vec<Vote>, EngineError> {
+        match self.signer.signed_at(height) {
+            Ok(votes) => Ok(votes),
+            Err(SignerError::Unavailable(_)) => {
+                self.signer_unreachable += 1;
+                Ok(Vec::new())
+            }
+            Err(error) => Err(EngineError::Signer(error)),
+        }
     }
 
     /// Counts a `Commit` vote for a block at the current height; notes when the first quorum
@@ -1625,6 +2031,21 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         peers
     }
 
+    /// Notes that `voter` signed a message for a height above this node's, which `peer`
+    /// delivered, and asks for a catch-up once `f + 1` validators have: one of them is honest,
+    /// so the height here is decided. Fewer prove nothing, and must cost nothing: a catch-up
+    /// stops the node until the peer answers, for up to [`Timeouts::catch_up_request`], so if one
+    /// faulty validator's word started it, that validator and a silent peer could keep a node
+    /// from voting for good (G7 · S14, D30).
+    fn saw_ahead(&mut self, now: Now, voter: ValidatorId, peer: PeerId) {
+        self.ahead.insert(voter, peer);
+        if self.ahead.len() > self.set.max_faulty() {
+            self.want_catch_up(now, peer);
+        }
+    }
+
+    /// Asks for a catch-up from `peer`, unless one runs or the last one ended less than
+    /// [`Timeouts::catch_up`] ago.
     fn want_catch_up(&mut self, now: Now, peer: PeerId) {
         let rested = self
             .last_catch_up
@@ -1643,6 +2064,36 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 }
 
+/// The offence a gossip author committed by sending a transaction the mempool refused for
+/// `refusal`, if any (G7 D23).
+///
+/// An honest node publishes only transactions its own pool admitted, and the network forwards
+/// its envelope unchanged, so two refusals are always the author's fault: bytes that are not a
+/// canonical, bounded transaction (`Malformed`), and a signature the transaction carries that
+/// does not verify (`InvalidSignature`): a witness under the owner key its input's commitment
+/// fixes, a slash's evidence under the chain's validator set, or a quorum signature under its
+/// signer's registered key. The STF reaches these only once every input is live (check 10
+/// follows the state's checks), and the verdict is then the same at every honest node whatever
+/// its tip: the keys are the input's own or the set's, fixed for the chain's life in v1. The
+/// evidence is counted with the signatures because a slash is fee-exempt and outside the pool's
+/// caps (G7 D17): forged ones would otherwise cost their sender nothing. Every other refusal can
+/// be honest: a copy already pooled, a full pool, a conflict with a pooled transaction, and a
+/// transaction invalid against this node's tip, which may be behind or ahead of the author's.
+pub fn transaction_offence(refusal: &MempoolRefusal) -> Option<Offence> {
+    match refusal {
+        MempoolRefusal::Undecodable(_) => Some(Offence::Malformed),
+        MempoolRefusal::Invalid(StfError::Invalid(
+            InvalidTx::BadWitness { .. }
+            | InvalidTx::BadEvidence { .. }
+            | InvalidTx::QuorumBadSignature { .. },
+        )) => Some(Offence::InvalidSignature),
+        MempoolRefusal::Duplicate
+        | MempoolRefusal::Full { .. }
+        | MempoolRefusal::Conflict { .. }
+        | MempoolRefusal::Invalid(_) => None,
+    }
+}
+
 /// A stable name for each kind of pipeline refusal, as [`Status::refused_by`] counts them.
 pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
     match refusal {
@@ -1650,6 +2101,7 @@ pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
         PipelineRefusal::Duplicate => "duplicate",
         PipelineRefusal::NotMember(_) => "not_member",
         PipelineRefusal::OutsideWindow { .. } => "outside_window",
+        PipelineRefusal::Ahead { .. } => "ahead",
         PipelineRefusal::NoKeyForEpoch { .. } => "no_key_for_epoch",
         PipelineRefusal::WrongSuite { .. } => "wrong_suite",
         PipelineRefusal::BadSignature { .. } => "bad_signature",
@@ -1658,6 +2110,7 @@ pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
         PipelineRefusal::WrongProposer { .. } => "wrong_proposer",
         PipelineRefusal::Proposal(_) => "proposal",
         PipelineRefusal::Evidence(_) => "evidence",
+        PipelineRefusal::EnoughEvidence { .. } => "enough_evidence",
     }
 }
 

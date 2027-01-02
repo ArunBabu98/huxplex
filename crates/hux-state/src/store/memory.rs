@@ -10,8 +10,8 @@ use hux_types::consensus::{Block, BlockHeader, Nullifier, Resource, ResourceComm
 use hux_types::codec::Codec;
 
 use super::{
-    Pruned, SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends, check_prune,
-    check_restore, strip_witnesses,
+    Pruned, SetKind, SetRoots, StateChanges, StateStore, StoreSizes, Visit, check_extends,
+    check_prune, check_restore, strip_witnesses,
 };
 use crate::{
     error::StoreError,
@@ -126,6 +126,15 @@ impl StateStore for MemoryStore {
 
     fn pruned_through(&self) -> Result<Option<u64>, StoreError> {
         Ok(self.pruned_through)
+    }
+
+    /// The two sets' lengths; nothing is on disk.
+    fn sizes(&self) -> Result<StoreSizes, StoreError> {
+        Ok(StoreSizes {
+            resources: self.resources.len() as u64,
+            spent: self.spent.len() as u64,
+            disk_bytes: None,
+        })
     }
 
     fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError> {

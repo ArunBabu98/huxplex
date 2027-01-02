@@ -13,6 +13,7 @@
 //! | a mixed-phase QC | `a_certificate_verifies_only_in_its_own_phase` |
 //! | a wrong network | `a_vote_verifies_only_on_the_sets_network` |
 //! | registration signed and checked with SLH-DSA | `the_set_verifies_every_registration` |
+//! | causal-regression evidence convicts on the proposer's own signature, and only that (G7 · S2) | `a_causal_regression_convicts_on_the_proposers_signature` |
 //!
 //! And the set's arithmetic: `quorums_intersect_in_an_honest_validator` (for every `n` up to the
 //! codec's bound) and `the_leader_rotates_round_robin`.
@@ -33,8 +34,9 @@ use hux_crypto::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        BlockId, ChainName, ChainSpec, DoubleSign, Evidence, MAX_VALIDATORS, QuorumCertificate,
-        RegistrationTerms, ValidatorId, ValidatorRegistration, Vote, VotePhase, vote::QcError,
+        BlockHeader, BlockId, CausalRegression, CausalStamp, ChainName, ChainSpec, DoubleSign,
+        Evidence, MAX_VALIDATORS, QuorumCertificate, RegistrationTerms, ValidatorId,
+        ValidatorRegistration, Vote, VotePhase, vote::QcError,
     },
 };
 
@@ -68,6 +70,11 @@ fn register(n: u8, network: Network) -> ValidatorRegistration {
         chain: ChainName::new("devnet-s1").unwrap(),
         epoch_heights: EPOCH,
         transport: [0xC0 ^ n; 32],
+        tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+        tx_key: Keypair::generate(SignatureSchemeId::Dilithium2, [0xE0 ^ n; 32])
+            .unwrap()
+            .public_key()
+            .clone(),
         vote_suite: vote_suite(),
         vote_keys: (0..EPOCHS)
             .map(|e| vote_keypair(n, e).public_key().clone())
@@ -563,5 +570,103 @@ fn evidence_convicts_only_with_both_signatures() {
             vote: 0,
             refusal: VoteRefusal::NotMember(id(9))
         })
+    );
+}
+
+// ─── Causal regression (G7 · S2) ─────────────────────────────────────────────────────────────
+
+/// A header at `height` on `parent`, proposed by validator `proposer`, its shard-0 counter
+/// `counter`.
+fn header_on(parent: BlockId, height: u64, counter: u64, proposer: u8) -> BlockHeader {
+    BlockHeader {
+        suite: vote_suite(),
+        height,
+        shard_id: 0,
+        parent,
+        state_root: [0x51; 32],
+        tx_root: [0; 32],
+        causal_stamp: CausalStamp {
+            vclock: std::collections::BTreeMap::from([(0, counter)]),
+            hlc: 1_800_000_000_000 + height,
+        },
+        proposer: ValidatorId::from_identity_key(identity(proposer).public_key()),
+        timestamp: 1_800_000_000 + height,
+    }
+}
+
+#[test]
+fn a_causal_regression_convicts_on_the_proposers_signature() {
+    // Validator 1 proposes at height 15 (key epoch 1) on the block at 14, repeating its counter.
+    let parent = header_on(block(0x0F), 14, 14, 2);
+    let proposed = header_on(parent.id(), 15, 14, 1);
+    let regression = |pre_prepare: Vote, proposed: &BlockHeader| {
+        Evidence::CausalRegression(Box::new(
+            CausalRegression::new(pre_prepare, proposed.clone(), parent.clone()).unwrap(),
+        ))
+    };
+    let honest_signature = vote(1, 15, 0, VotePhase::PrePrepare, proposed.id());
+    let e = regression(honest_signature.clone(), &proposed);
+    let verified = verify_evidence(set(), e.clone()).unwrap();
+    assert_eq!(verified.evidence(), &e);
+    assert_eq!(e.offender(), id(1));
+
+    // Another validator's signature under validator 1's name, or validator 1's key of another
+    // epoch, or its signature on another network: no conviction.
+    let mut forged = honest_signature.clone();
+    forged.sig = vote(2, 15, 0, VotePhase::PrePrepare, proposed.id()).sig;
+    assert_eq!(
+        verify_evidence(set(), regression(forged, &proposed)),
+        Err(EvidenceRefusal::PrePrepare(VoteRefusal::BadSignature {
+            voter: id(1)
+        }))
+    );
+    let other_epoch = vote_with(
+        1,
+        0,
+        Network::Testnet,
+        15,
+        0,
+        VotePhase::PrePrepare,
+        proposed.id(),
+    );
+    assert_eq!(
+        verify_evidence(set(), regression(other_epoch, &proposed)),
+        Err(EvidenceRefusal::PrePrepare(VoteRefusal::BadSignature {
+            voter: id(1)
+        }))
+    );
+    let elsewhere = vote_with(
+        1,
+        1,
+        Network::Mainnet,
+        15,
+        0,
+        VotePhase::PrePrepare,
+        proposed.id(),
+    );
+    assert_eq!(
+        verify_evidence(set(), regression(elsewhere, &proposed)),
+        Err(EvidenceRefusal::PrePrepare(VoteRefusal::BadSignature {
+            voter: id(1)
+        }))
+    );
+
+    // A non-member's regressing proposal is not evidence against anyone in the set.
+    let outsider = 9;
+    let theirs = header_on(parent.id(), 15, 14, outsider);
+    let signed = vote_with(
+        outsider,
+        1,
+        Network::Testnet,
+        15,
+        0,
+        VotePhase::PrePrepare,
+        theirs.id(),
+    );
+    assert_eq!(
+        verify_evidence(set(), regression(signed, &theirs)),
+        Err(EvidenceRefusal::PrePrepare(VoteRefusal::NotMember(id(
+            outsider
+        ))))
     );
 }

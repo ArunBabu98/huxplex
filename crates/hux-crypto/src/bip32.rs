@@ -1,4 +1,19 @@
+//! BIP32 hierarchical derivation of keygen seeds, by key purpose ([crypto spec
+//! §4.1](../../../docs/15-specifications/02-cryptography-spec.md); ADR-0014, ADR-0018).
+//!
+//! One 64-byte master seed gives every key a validator or a wallet holds, each at its own
+//! hardened path `m/44'/931931'/{purpose}'/{account}'/{index}'`:
+//! - **ML-DSA-44** keys take the 32-byte BIP32 child private key as their keygen seed, unchanged
+//!   ([`derive_mldsa_seed_at`]).
+//! - **SLH-DSA-SHAKE-128s** keys need a 48-byte seed (`SK.seed ‖ SK.prf ‖ PK.seed`, FIPS 205), so
+//!   the same 32-byte child is expanded by HKDF-SHA-256 under a label of its own
+//!   ([`derive_slh_dsa_seed_at`]; G7 plan D7, ADR-0027 §6). This closes open item 3: the `Identity`
+//!   key has an HD path.
+
 use bip32::{DerivationPath, XPrv};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::Zeroizing;
 
 /// The BIP44 `account'` level of the Huxplex derivation path, repurposed as a **key purpose**.
 ///
@@ -67,6 +82,65 @@ pub fn derive_mldsa_seed_at(
     account: u32,
     index: u32,
 ) -> [u8; 32] {
+    // The child private key is the ML-DSA keygen seed, byte for byte, as it has been since G0.
+    *child_key(bytes, purpose, account, index)
+}
+
+/// The label HKDF expands an SLH-DSA seed under (crypto spec §4.1). Its own string, so no other
+/// HKDF use in the protocol (the KEM's `ML-KEM-768-v1-DERIVE`, the hybrid combiner's
+/// `X25519-MLKEM768-v1-COMBINE`) can produce the same bytes from the same input.
+pub const SLH_DSA_SEED_INFO: &[u8] = b"huxplex:bip32:slh-dsa-seed:v1";
+
+/// The length of an SLH-DSA-SHAKE-128s keygen seed: `3n` with `n = 16` (FIPS 205, Algorithm 18).
+pub const SLH_DSA_SEED_LEN: usize = 48;
+
+/// Derives a 48-byte SLH-DSA-SHAKE-128s keygen seed at
+/// `m/44'/931931'/{purpose}'/{account}'/{index}'` (G7 plan D7; ADR-0027 §6).
+///
+/// The path is walked exactly as for ML-DSA ([`derive_mldsa_seed_at`]), hardened at every level.
+/// Its 32-byte child private key is then **expanded**, never truncated or padded:
+///
+/// ```text
+/// seed = HKDF-SHA-256(salt = none, IKM = child private key, info = SLH_DSA_SEED_INFO, L = 48)
+/// ```
+///
+/// Why this construction:
+/// - **No new primitive.** HKDF-SHA-256 is already the protocol's key-derivation function (crypto
+///   spec §2), used by the KEM; BIP32 itself is HMAC-SHA-512.
+/// - **Full strength.** The child key carries up to 256 bits of the master seed's entropy, and
+///   SLH-DSA-128s targets 128-bit security, so the expansion loses nothing that matters.
+/// - **Separated from ML-DSA.** An ML-DSA key at the same path uses the child key raw; this seed
+///   is its HKDF image under a label of its own, so the two keys share no seed bytes, and neither
+///   reveals the other.
+///
+/// The `Identity` key, the one SLH-DSA key a validator holds, is derived at
+/// `m/44'/931931'/2'/0'/0'` (`hux_signer::keygen::identity_seed`).
+///
+/// # Panics
+///
+/// As [`derive_mldsa_seed_at`]: if `account` or `index` exceeds [`MAX_HARDENED_INDEX`].
+pub fn derive_slh_dsa_seed_at(
+    bytes: [u8; 64],
+    purpose: KeyPurpose,
+    account: u32,
+    index: u32,
+) -> Zeroizing<[u8; SLH_DSA_SEED_LEN]> {
+    let child = child_key(bytes, purpose, account, index);
+    let mut seed = Zeroizing::new([0u8; SLH_DSA_SEED_LEN]);
+    Hkdf::<Sha256>::new(None, child.as_slice())
+        .expand(SLH_DSA_SEED_INFO, seed.as_mut_slice())
+        .expect("48 bytes is far below HKDF-SHA-256's 255 × 32-byte limit");
+    seed
+}
+
+/// The 32-byte BIP32 child private key at `m/44'/931931'/{purpose}'/{account}'/{index}'`: the one
+/// walk both seed derivations share, so they can never disagree on a path.
+fn child_key(
+    bytes: [u8; 64],
+    purpose: KeyPurpose,
+    account: u32,
+    index: u32,
+) -> Zeroizing<[u8; 32]> {
     assert!(
         account <= MAX_HARDENED_INDEX && index <= MAX_HARDENED_INDEX,
         "a hardened BIP32 index is at most 2^31 - 1"
@@ -75,11 +149,9 @@ pub fn derive_mldsa_seed_at(
     let path: DerivationPath = path_str.parse().expect("Invalid path string");
     let child_xprv = XPrv::derive_from_path(&bytes, &path).expect("BIP32 derivation failed");
 
-    // 4. Extract the 32-byte private key to use as the ML-DSA entropy
-    let mut mldsa_seed = [0u8; 32];
-    mldsa_seed.copy_from_slice(&child_xprv.private_key().to_bytes());
-
-    mldsa_seed
+    let mut child = Zeroizing::new([0u8; 32]);
+    child.copy_from_slice(&child_xprv.private_key().to_bytes());
+    child
 }
 
 /// Derives a transaction-purpose ML-DSA seed — `m/44'/931931'/0'/0'/{index}'`.

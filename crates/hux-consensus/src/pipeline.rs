@@ -10,15 +10,37 @@
 //! | 1–2 · canonical, bounded decode; a `QuorumCert` suite | [`Refusal::Undecodable`] (the decoder itself refuses another role, so a relabelled role never decodes) |
 //! | — · a message seen before | [`Refusal::Duplicate`], before any signature work |
 //! | 3 · the voter is in the set | [`Refusal::NotMember`] |
-//! | 4 · the height is in the node's window, `current − 1 ..= current + 1` | [`Refusal::OutsideWindow`] |
+//! | 4 · the height is not below the node's window, `current − 1 ..= current + 1` | [`Refusal::OutsideWindow`] |
 //! | 5 · the voter registered a key for the height's epoch | [`Refusal::NoKeyForEpoch`] |
 //! | — · the vote's suite is the one it registered | [`Refusal::WrongSuite`] |
 //! | 6 · the signature verifies under that key, the vote's own phase and the network | [`Refusal::BadSignature`] |
 //! | 7 · an envelope: the round's leader, a fresh block built by its signer, the proof-of-lock | [`Refusal::NotLeader`], [`Refusal::WrongProposer`], [`Refusal::Proposal`] |
+//! | 8 · the height is not above the window | [`Refusal::Ahead`], naming the signer |
 //!
 //! A `PrePrepare` travels only inside an envelope ([`Refusal::LoneProposal`]), and a lone
 //! `PrePrepare` for `nil` is refused at the envelope's decode. Evidence is checked by its two
-//! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]).
+//! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]); above it, it is
+//! [`Refusal::OutsideWindow`], unverified.
+//!
+//! # Evidence already held
+//!
+//! Evidence is wanted once for each slot, and at most [`EVIDENCE_CAP`](crate::EVIDENCE_CAP) times
+//! against one validator (G7 · S14, D32). A second piece for a slot is a [`Refusal::Duplicate`]
+//! whichever two blocks it names, and one more against a validator at the cap is
+//! [`Refusal::EnoughEvidence`]; both before any signature work. Unlike other messages, held slots
+//! are not forgotten as the height moves: evidence about a past height can come at any time. The
+//! node gives the pipeline what its store holds, at start, and what it finds itself
+//! ([`Pipeline::hold_evidence`]), so one count covers every way evidence reaches the store.
+//!
+//! # Above the window
+//!
+//! A vote or proposal above the window is no use to the core, but it is how a node learns that it
+//! is behind, and a node that acts on it stops to sync. So it goes through every check before it
+//! is refused, and [`Refusal::Ahead`] means a validator really signed it (G7 · S14, D30). It is
+//! not remembered: remembered, its copy would be a duplicate once the node reached its height
+//! (D38's loss again). So a copy is verified each time it comes, as any message of the current
+//! height is the first time: one signature for a vote, and its certificate too for a proposal
+//! that carries one.
 //!
 //! # Duplicates and conflicts
 //!
@@ -46,12 +68,13 @@ use std::{collections::BTreeSet, sync::Arc};
 use hux_types::{
     codec::{Codec, CodecError},
     consensus::{
-        BlockHeader, BlockId, ConsensusMessage, Evidence, ProposalEnvelope, ValidatorId, Vote,
-        VotePhase,
+        BlockHeader, BlockId, ConsensusMessage, Evidence, EvidenceSlot, ProposalEnvelope,
+        ValidatorId, Vote, VotePhase,
     },
 };
 
 use crate::{
+    evidence::{Docket, Need},
     qc::{
         EvidenceRefusal, ProposalRefusal, VerifiedEvidence, VerifiedProposal, VerifiedVote,
         VoteRefusal, verify_evidence, verify_proposal, verify_vote,
@@ -71,8 +94,16 @@ pub enum Refusal {
     Duplicate,
     #[error("{0:?} is not in the validator set")]
     NotMember(ValidatorId),
+    /// Below the window; or evidence above it. Nothing was verified.
     #[error("height {height} is outside the window around {current}")]
     OutsideWindow { height: u64, current: u64 },
+    /// A vote or proposal above the window that passed every other step: `voter` did sign it.
+    #[error("{voter:?} signed at height {height}, above the window around {current}")]
+    Ahead {
+        voter: ValidatorId,
+        height: u64,
+        current: u64,
+    },
     #[error("{voter:?} registered no key for epoch {epoch}")]
     NoKeyForEpoch { voter: ValidatorId, epoch: u64 },
     #[error("{voter:?}'s vote is under a suite it did not register")]
@@ -95,6 +126,10 @@ pub enum Refusal {
     Proposal(ProposalRefusal),
     #[error("the evidence: {0}")]
     Evidence(EvidenceRefusal),
+    /// As much evidence against `offender` is held as is wanted ([`crate::EVIDENCE_CAP`]).
+    /// Nothing was verified, and it is no fault of whoever sent it: another node may hold less.
+    #[error("enough evidence against {offender:?} is held")]
+    EnoughEvidence { offender: ValidatorId },
 }
 
 /// A message that passed every step, ready for the core (or, for evidence, for the node's store).
@@ -126,33 +161,12 @@ enum Seen {
         block: BlockId,
         valid_round: Option<u32>,
     },
-    Evidence {
-        height: u64,
-        round: u32,
-        phase: u8,
-        offender: ValidatorId,
-        blocks: (BlockId, BlockId),
-    },
 }
 
 impl Seen {
     fn height(&self) -> u64 {
         match self {
-            Seen::Vote { height, .. }
-            | Seen::Proposal { height, .. }
-            | Seen::Evidence { height, .. } => *height,
-        }
-    }
-
-    fn evidence(evidence: &Evidence) -> Self {
-        let Evidence::DoubleSign(double) = evidence;
-        let (a, b) = double.votes();
-        Seen::Evidence {
-            height: a.height,
-            round: a.round,
-            phase: u8::from(a.phase),
-            offender: a.voter,
-            blocks: (a.block_id, b.block_id),
+            Seen::Vote { height, .. } | Seen::Proposal { height, .. } => *height,
         }
     }
 
@@ -171,22 +185,30 @@ impl Seen {
 /// [`Pipeline::forget`] when the message was not kept downstream (D38), or was kept and later
 /// let go (D41, [`crate::Output::Dropped`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Memory(Seen);
+pub struct Memory(Remembered);
+
+/// Where a message is remembered: with the messages of its height, or, for evidence, by its slot
+/// for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remembered {
+    Message(Seen),
+    Evidence(EvidenceSlot),
+}
 
 impl Memory {
     /// What [`Pipeline::check`] remembered of this prevote or precommit.
     pub(crate) fn of_vote(vote: &VerifiedVote) -> Self {
-        Memory(Seen::vote(vote.vote()))
+        Memory(Remembered::Message(Seen::vote(vote.vote())))
     }
 
     /// What [`Pipeline::check`] remembered of this proposal.
     pub(crate) fn of_proposal(proposal: &VerifiedProposal) -> Self {
-        Memory(Seen::Proposal {
+        Memory(Remembered::Message(Seen::Proposal {
             height: proposal.height(),
             round: proposal.round(),
             block: proposal.block_id(),
             valid_round: proposal.valid_round(),
-        })
+        }))
     }
 }
 
@@ -195,6 +217,8 @@ impl Memory {
 pub struct Pipeline {
     set: Arc<ValidatorSet>,
     seen: BTreeSet<Seen>,
+    /// The evidence held (D32).
+    evidence: Docket,
 }
 
 impl Pipeline {
@@ -202,6 +226,7 @@ impl Pipeline {
         Pipeline {
             set,
             seen: BTreeSet::new(),
+            evidence: Docket::default(),
         }
     }
 
@@ -227,9 +252,9 @@ impl Pipeline {
                 (seen, self.proposal(current, envelope)?)
             }
             ConsensusMessage::Evidence(evidence) => {
-                let seen = Seen::evidence(&evidence);
-                self.fresh(&seen)?;
-                (seen, Checked::Evidence(self.evidence(current, evidence)?))
+                let checked = self.evidence(current, evidence)?;
+                self.evidence.hold(checked.evidence().slot());
+                return Ok(Checked::Evidence(checked));
             }
         };
         if self.seen.len() >= SEEN_CAP {
@@ -244,14 +269,26 @@ impl Pipeline {
         match message {
             Checked::Vote(vote) => Memory::of_vote(vote),
             Checked::Proposal { proposal, .. } => Memory::of_proposal(proposal),
-            Checked::Evidence(evidence) => Memory(Seen::evidence(evidence.evidence())),
+            Checked::Evidence(evidence) => Memory(Remembered::Evidence(evidence.evidence().slot())),
         }
     }
 
     /// Forgets a message it let through, so a later copy is checked again instead of refused as
     /// a duplicate: for a message the node did not keep (D38), or kept and then let go (D41).
     pub fn forget(&mut self, memory: Memory) {
-        self.seen.remove(&memory.0);
+        match memory.0 {
+            Remembered::Message(seen) => {
+                self.seen.remove(&seen);
+            }
+            Remembered::Evidence(slot) => self.evidence.forget(&slot),
+        }
+    }
+
+    /// Counts evidence that did not come through [`Self::check`]: what the node's store holds,
+    /// when it starts, and what the node found itself. Returns whether it is wanted, so to be
+    /// kept and passed on: not if its slot is held, or enough against its offender is (D32).
+    pub fn hold_evidence(&mut self, evidence: &Evidence) -> bool {
+        self.evidence.hold(evidence.slot())
     }
 
     /// Forgets messages below `height`: the window has moved past them.
@@ -266,8 +303,9 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Steps 3–4 for a voter at a height.
-    fn member_in_window(
+    /// Steps 3–4 for a voter at a height, which is its sender's word until its signature has
+    /// verified: nothing may be added to it.
+    fn member_not_below(
         &self,
         current: u64,
         voter: ValidatorId,
@@ -276,8 +314,20 @@ impl Pipeline {
         if !self.set.contains(&voter) {
             return Err(Refusal::NotMember(voter));
         }
-        if height + 1 < current || height > current + 1 {
+        if height < current.saturating_sub(1) {
             return Err(Refusal::OutsideWindow { height, current });
+        }
+        Ok(())
+    }
+
+    /// Step 8, for a message whose every signature has verified.
+    fn not_ahead(current: u64, voter: ValidatorId, height: u64) -> Result<(), Refusal> {
+        if height > current.saturating_add(1) {
+            return Err(Refusal::Ahead {
+                voter,
+                height,
+                current,
+            });
         }
         Ok(())
     }
@@ -286,14 +336,17 @@ impl Pipeline {
         if vote.phase == VotePhase::PrePrepare {
             return Err(Refusal::LoneProposal);
         }
-        self.member_in_window(current, vote.voter, vote.height)?;
-        verify_vote(&self.set, vote).map_err(signature_refusal)
+        let (voter, height) = (vote.voter, vote.height);
+        self.member_not_below(current, voter, height)?;
+        let vote = verify_vote(&self.set, vote).map_err(signature_refusal)?;
+        Self::not_ahead(current, voter, height)?;
+        Ok(vote)
     }
 
     fn proposal(&self, current: u64, envelope: ProposalEnvelope) -> Result<Checked, Refusal> {
         let (pre_prepare, valid_round, proof, header) = envelope.into_parts();
         let (signer, height, round) = (pre_prepare.voter, pre_prepare.height, pre_prepare.round);
-        self.member_in_window(current, signer, height)?;
+        self.member_not_below(current, signer, height)?;
         // D1: a fresh block is built by the leader that proposes it; a re-proposed one keeps the
         // header an earlier round's leader built.
         if valid_round.is_none() && header.proposer != signer {
@@ -319,6 +372,7 @@ impl Pipeline {
                 }
             })?;
         debug_assert_eq!((proposal.height(), proposal.round()), (height, round));
+        Self::not_ahead(current, signer, height)?;
         Ok(Checked::Proposal { proposal, header })
     }
 
@@ -332,6 +386,12 @@ impl Pipeline {
                 height: evidence.height(),
                 current,
             });
+        }
+        // Before the signatures: what is not wanted costs no more than its decode.
+        match self.evidence.need(&evidence.slot()) {
+            Need::Wanted => {}
+            Need::Held => return Err(Refusal::Duplicate),
+            Need::Enough => return Err(Refusal::EnoughEvidence { offender }),
         }
         verify_evidence(&self.set, evidence).map_err(Refusal::Evidence)
     }

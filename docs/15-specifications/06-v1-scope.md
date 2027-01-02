@@ -90,7 +90,12 @@ A v1 release is "done" when **all** of these are true and tested:
       double-sign evidence is detected, verified, gossiped and persisted. No stake moves (v1 has
       no staking), and a causal regression is an invalid proposal, refused by every honest
       validator and recorded locally, which no other node can check without the parent state
-      ([04 §10](04-consensus-spec.md))
+      ([04 §10](04-consensus-spec.md)). **G7 · S2 (2026-12-29):** the stamp is exact, so a causal
+      regression is now evidence, `Evidence::CausalRegression`, checkable from two headers and
+      the validator set. **G7 · S4 (2026-12-29):** both kinds of evidence are slashed: a node
+      turns evidence it keeps into a transaction that burns the offender's genesis bond, once
+      (G7-E2 live from G6's two-faced validator, G7-E3 from headers alone). Built; the box closes
+      with G7 in CI
 - [x] Round-robin / classical-randomness leader (LB-VRF deferred): **built at G6**,
       `leader(h, r) = validators[(h + r) mod n]`; G6, CI 2026-12-29
 - [x] libp2p/QUIC transport + PQ-hybrid handshake + signed gossip/DHT
@@ -100,8 +105,15 @@ A v1 release is "done" when **all** of these are true and tested:
       a devnet of separate processes is G7's
 
 ### Economy (minimal, on-chain but simple)
-- [ ] Basic staking with HUX; slashing wired to the conditions above
-- [ ] Burn-based fee accounting (the $PLEX/HUX burn research instrument)
+- [ ] Basic staking with HUX; slashing wired to the conditions above: **built at G7 · S4**
+      (2026-12-29), closing with G7. Each validator bonded at genesis with HUX under the stake
+      logic, one bond each, unspendable by its owner; evidence of either condition burns it
+      whole, in a transaction carrying the evidence (`LogicProof` kind 4). Votes are not
+      stake-weighted and nothing unbonds in v1 ([03 §3.3, §5](03-hrm-state-transition.md))
+- [ ] Burn-based fee accounting (the $PLEX/HUX burn research instrument): **built at G7 · S3**
+      (2026-12-29), closing with G7. A fee of `gas_price ×` fee-model's scalar weight, paid by a
+      HUX imbalance and burned whole; every other label conserved; each block's burn metered
+      (`hux_burned_total`). G7-E1 holds it ([03 §2.1](03-hrm-state-transition.md) check 9)
 - [ ] Soulbound merit (SNTNC) accrual MAY exist **only** as an off-critical-path, opt-in record
       ([ADR-0007](../adr/0007-sentience-framing.md)) — it MUST NOT affect consensus
 
@@ -115,7 +127,10 @@ A v1 release is "done" when **all** of these are true and tested:
       The speedup is measured by G4-T5 and printed in CI on every architecture; the PQ signature
       overhead and block time are metered per height by G6 and rendered as OpenMetrics text
       (G6-T5); serving them is G7's
-- [ ] Basic governance parameter voting (param changes only)
+- [ ] Basic governance parameter voting (param changes only): **built at G7 · S5** in the ledger
+      and the node: the gas price, `min_bond` and the per-block limits live in state, changed by
+      a quorum of validators' `Transaction` keys, in force from the next block
+      ([03 §3.4](03-hrm-state-transition.md)). Ticked when G7 closes in CI
 
 ## 3. Explicitly OUT of scope for v1
 

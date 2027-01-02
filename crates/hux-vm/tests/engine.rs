@@ -212,13 +212,16 @@ fn g4_t2_the_native_stack_does_not_grow_with_the_guest() {
     let bytes = program.build();
     let loaded = INTERPRETER.load(&bytes).expect("valid");
     // Run on a host thread with a 64 KiB native stack. Were the interpreter to recurse with the
-    // guest, this thread would overflow its stack and abort the test process.
+    // guest, this thread would overflow its stack and abort the test process. The view is built
+    // here, before it: the first call signs the fixture's transaction, which needs a larger stack
+    // than that thread has, and no other test need have made that call yet.
+    let view = view();
     let outcome = std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
             (
-                loaded.run(view(), u64::MAX).outcome,
-                loaded.run(view(), 10_000).outcome,
+                loaded.run(view, u64::MAX).outcome,
+                loaded.run(view, 10_000).outcome,
             )
         })
         .expect("a thread")
@@ -226,7 +229,7 @@ fn g4_t2_the_native_stack_does_not_grow_with_the_guest() {
         .expect("no panic");
     assert_eq!(outcome, (Outcome::StackExhausted, Outcome::OutOfGas));
     assert_eq!(
-        reference::run(&bytes, view(), u64::MAX, &V1).outcome,
+        reference::run(&bytes, view, u64::MAX, &V1).outcome,
         Outcome::StackExhausted
     );
 }

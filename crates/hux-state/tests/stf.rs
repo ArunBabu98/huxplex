@@ -5,7 +5,7 @@
 //!
 //! | Test | Property |
 //! |---|---|
-//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them |
+//! | every error | each [`InvalidTx`] variant is produced by the one fault it names, on an otherwise valid transaction; an exhaustive `match` makes a new variant without a case a compile error. Program logic's variants (G4 · S7) on a state with programs deployed and resources under them; the fee's (G7 · S3) under a price; slashes' (S4) on a staked chain; parameter changes' (S5) on a chain keeping its parameters in state |
 //! | application | a valid transfer moves exactly its inputs and outputs, and the root tracks the sets |
 //! | weight | the builder's sealed weight is the computed weight, at every varint width |
 //! | genesis | allocation obeys D8 like any output, and is all-or-nothing |
@@ -25,11 +25,11 @@ use hux_crypto::{
 };
 use hux_state::{
     builder,
-    logic::{code_logic, spender_binding},
-    params::LedgerParams,
+    logic::{bond, code_logic, parameters_resource, spender_binding},
+    params::{LedgerParams, WeightCoefficients, WeightLimits, WeightTotals},
     smt::reference_root,
     state::PendingState,
-    stf::{Dimension, InvalidTx, StateView, StfError, validate},
+    stf::{Dimension, InvalidTx, StateView, StfError, validate, validate_under},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::consensus::{LogicProof, Nullifier, Resource, ResourceCommitment, TxBody};
@@ -62,6 +62,7 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::NoInputs => "NoInputs",
         InvalidTx::NullifierCount { .. } => "NullifierCount",
         InvalidTx::ProofCount { .. } => "ProofCount",
+        InvalidTx::SlashShape => "SlashShape",
         InvalidTx::DuplicateInput { .. } => "DuplicateInput",
         InvalidTx::DuplicateNullifier { .. } => "DuplicateNullifier",
         InvalidTx::DuplicateOutput { .. } => "DuplicateOutput",
@@ -75,23 +76,38 @@ fn name(error: &InvalidTx) -> &'static str {
         InvalidTx::ProgramNotDeployed { .. } => "ProgramNotDeployed",
         InvalidTx::MalformedOwner { .. } => "MalformedOwner",
         InvalidTx::MissingWitness { .. } => "MissingWitness",
+        InvalidTx::SlashNotOffender { .. } => "SlashNotOffender",
         InvalidTx::OutputEphemeral { .. } => "OutputEphemeral",
         InvalidTx::OutputSuiteMismatch { .. } => "OutputSuiteMismatch",
         InvalidTx::OutputTooLarge { .. } => "OutputTooLarge",
         InvalidTx::OutputProgramUnavailable { .. } => "OutputProgramUnavailable",
         InvalidTx::OutputMalformedOwner { .. } => "OutputMalformedOwner",
+        InvalidTx::OutputBond { .. } => "OutputBond",
+        InvalidTx::OutputMalformedBond { .. } => "OutputMalformedBond",
         InvalidTx::NonCanonicalCode { .. } => "NonCanonicalCode",
         InvalidTx::InvalidProgram { .. } => "InvalidProgram",
         InvalidTx::OutputNotFresh { .. } => "OutputNotFresh",
         InvalidTx::OutputAlreadySpent { .. } => "OutputAlreadySpent",
         InvalidTx::Unbalanced { .. } => "Unbalanced",
         InvalidTx::BalanceOverflow { .. } => "BalanceOverflow",
+        InvalidTx::FeeOverflow => "FeeOverflow",
+        InvalidTx::Underpaid { .. } => "Underpaid",
         InvalidTx::BadWitness { .. } => "BadWitness",
+        InvalidTx::BadEvidence { .. } => "BadEvidence",
         InvalidTx::ProgramRejected { .. } => "ProgramRejected",
         InvalidTx::ProgramTrapped { .. } => "ProgramTrapped",
         InvalidTx::OutOfGas { .. } => "OutOfGas",
         InvalidTx::StackExhausted { .. } => "StackExhausted",
         InvalidTx::GasMismatch { .. } => "GasMismatch",
+        InvalidTx::QuorumShape => "QuorumShape",
+        InvalidTx::OutputParameters { .. } => "OutputParameters",
+        InvalidTx::OutputMalformedParameters { .. } => "OutputMalformedParameters",
+        InvalidTx::ParametersUnsafe { .. } => "ParametersUnsafe",
+        InvalidTx::QuorumUnsorted { .. } => "QuorumUnsorted",
+        InvalidTx::QuorumDuplicateSigner { .. } => "QuorumDuplicateSigner",
+        InvalidTx::QuorumNonValidator { .. } => "QuorumNonValidator",
+        InvalidTx::QuorumShort { .. } => "QuorumShort",
+        InvalidTx::QuorumBadSignature { .. } => "QuorumBadSignature",
         InvalidTx::UnusedWitness { .. } => "UnusedWitness",
     }
 }
@@ -454,6 +470,36 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         ),
         InvalidTx::BalanceOverflow { label: HUX },
     );
+    // 9, the fee (G7 · S3, D2). `HUX` here is a test label, not the fee asset, so under a price
+    // the control transaction burns nothing and owes the price times its scalar weight. G7-E1
+    // (`tests/fee.rs`) covers burning the fee asset itself.
+    let priced = LedgerParams { gas_price: 3, ..p };
+    let control = build(&[a.clone()], &[alice], split(), none);
+    let due = 3 * p
+        .coefficients
+        .scalar(&WeightTotals::from(control.body.weight));
+    expect(
+        refused(&priced, &pending, &control),
+        InvalidTx::Underpaid {
+            fee: due,
+            burned: 0,
+        },
+    );
+    // A fee past u128: only parameters far outside any sane limit reach it, and they must not
+    // wrap it into a small one.
+    let absurd = LedgerParams {
+        gas_price: u64::MAX,
+        coefficients: WeightCoefficients {
+            bytes: u64::MAX,
+            ..p.coefficients
+        },
+        tx_limits: WeightLimits {
+            scalar: u128::MAX,
+            ..p.tx_limits
+        },
+        ..p
+    };
+    expect(refused(&absurd, &pending, &control), InvalidTx::FeeOverflow);
 
     // 10. Signatures.
     expect(
@@ -533,6 +579,160 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         },
     );
 
+    // G7 · S4: slashes and bonds, on the staked chain under its test authority. The control is a
+    // valid slash: validator 0's bond, burned on validator 0's double-sign.
+    let alice_coin = owned(alice, HUX, 100, 1);
+    let staked = stake::staked_ledger(vec![alice_coin.clone()]);
+    let sp = stake::staked_params();
+    let view = PendingState::open(staked.store()).unwrap();
+    let under = |tx: &hux_types::consensus::Transaction| -> InvalidTx {
+        match validate_under(&sp, staked.authority(), &view, tx) {
+            Err(StfError::Invalid(e)) => e,
+            other => panic!("not a verdict of invalidity: {other:?}"),
+        }
+    };
+    let slash = |bond: &Resource, evidence| builder::slash(NET, bond, evidence).unwrap();
+    validate_under(
+        &sp,
+        staked.authority(),
+        &view,
+        &slash(&stake::bond_of(0), stake::double_sign(0, 3)),
+    )
+    .unwrap();
+    // 3. A slash carrying a witness: it must stand alone, so nothing can be paid from the bond.
+    let mut signed = slash(&stake::bond_of(0), stake::double_sign(0, 3));
+    signed.witnesses.push(signed_witness(alice));
+    expect(under(&signed), InvalidTx::SlashShape);
+    // 6. Validator 0's evidence against validator 1's bond.
+    expect(
+        under(&slash(&stake::bond_of(1), stake::double_sign(0, 3))),
+        InvalidTx::SlashNotOffender { input: 0 },
+    );
+    // 8. A transfer creating a bond: bonds are genesis's.
+    expect(
+        under(&transfer(
+            std::slice::from_ref(&alice_coin),
+            &[alice],
+            vec![bond(suite(), stake::validator(0), 100, 77)],
+        )),
+        InvalidTx::OutputBond { output: 0 },
+    );
+    // 8, at genesis: a bond that is not HUX is not a bond.
+    let malformed = Resource {
+        label: GOLD,
+        ..stake::bond_of(0)
+    };
+    let empty = MemoryStore::new();
+    let mut fresh = PendingState::open(&empty).unwrap();
+    match fresh.allocate(&sp, &[malformed]) {
+        Err(StfError::Invalid(e)) => expect(e, InvalidTx::OutputMalformedBond { output: 0 }),
+        other => panic!("a malformed bond allocated: {other:?}"),
+    }
+    // 10. Validator 0's "double-sign" signed with validator 1's key: well formed, unconvicting.
+    expect(
+        under(&slash(&stake::bond_of(0), stake::double_sign_by(1, 0, 3))),
+        InvalidTx::BadEvidence { input: 0 },
+    );
+
+    // G7 · S5: parameter changes, on the governed chain (the staked chain with its parameters in
+    // state). The control is a valid change, by validators 0, 1 and 2: three of four, a quorum.
+    let governed = governance::governed_ledger(vec![alice_coin.clone()]);
+    let gview = PendingState::open(governed.store()).unwrap();
+    let gunder = |tx: &hux_types::consensus::Transaction| -> InvalidTx {
+        match validate_under(&sp, governed.authority(), &gview, tx) {
+            Err(StfError::Invalid(e)) => e,
+            other => panic!("not a verdict of invalidity: {other:?}"),
+        }
+    };
+    let current = governance::parameters_at_genesis();
+    let next = governance::priced(2);
+    validate_under(
+        &sp,
+        governed.authority(),
+        &gview,
+        &governance::change(&current, &next, &[0, 1, 2]),
+    )
+    .unwrap();
+    // 3. A change carrying a witness no signer made: it must stand alone, one witness a signer.
+    let mut padded = governance::change(&current, &next, &[0, 1, 2]);
+    padded.witnesses.push(signed_witness(alice));
+    expect(gunder(&padded), InvalidTx::QuorumShape);
+    // 8. A transfer creating a parameters resource: only a change renews them.
+    expect(
+        gunder(&transfer(
+            std::slice::from_ref(&alice_coin),
+            &[alice],
+            vec![parameters_resource(suite(), &next, 9)],
+        )),
+        InvalidTx::OutputParameters { output: 0 },
+    );
+    // 8, at genesis: parameters of quantity 2 are not the parameters.
+    let doubled = Resource {
+        quantity: 2,
+        ..governance::parameters_at_genesis()
+    };
+    let mut fresh = PendingState::open(&empty).unwrap();
+    match fresh.allocate(&sp, &[doubled]) {
+        Err(StfError::Invalid(e)) => expect(e, InvalidTx::OutputMalformedParameters { output: 0 }),
+        other => panic!("malformed parameters allocated: {other:?}"),
+    }
+    // 8. Block limits one byte below a transaction's: governance could be shut out.
+    let mut cramped = governance::genesis_parameters();
+    cramped.block_limits.bytes = sp.tx_limits.bytes - 1;
+    expect(
+        gunder(&governance::change(&current, &cramped, &[0, 1, 2])),
+        InvalidTx::ParametersUnsafe {
+            output: 0,
+            dimension: Dimension::Bytes,
+        },
+    );
+    // 10. Signers out of order; one twice; one who is no validator; too few; a forged signature.
+    use governance::{change_as_given, signer};
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(1), signer(0), signer(2)],
+        )),
+        InvalidTx::QuorumUnsorted { signer: 1 },
+    );
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(0), signer(1), signer(2)],
+        )),
+        InvalidTx::QuorumDuplicateSigner { signer: 1 },
+    );
+    let outsider = (
+        hux_types::consensus::ValidatorId([0xEE; 32]),
+        stake::tx_key(9),
+    );
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(1), signer(2), outsider],
+        )),
+        InvalidTx::QuorumNonValidator { signer: 3 },
+    );
+    expect(
+        gunder(&governance::change(&current, &next, &[0, 1])),
+        InvalidTx::QuorumShort {
+            signers: 2,
+            needed: 3,
+        },
+    );
+    let forged = (stake::validator(2), stake::tx_key(3));
+    expect(
+        gunder(&change_as_given(
+            &current,
+            &next,
+            &[signer(0), signer(1), forged],
+        )),
+        InvalidTx::QuorumBadSignature { signer: 2 },
+    );
+
     // Every variant but one has been produced. UnsupportedSuite cannot be reached while suite v1
     // is the only version and resolves for every role; it is reachable the day a second version
     // registers a row this build does not implement.
@@ -544,7 +744,10 @@ fn every_invalid_tx_variant_is_produced_by_its_own_fault() {
         );
     }
     produced.insert("UnsupportedSuite");
-    assert_eq!(produced.len(), 35, "variants produced: {produced:?}");
+
+    // 51 since G7 · S5 added the nine above (42 at G7 · S4, which added five; 37 at G7 · S3,
+    // which added `FeeOverflow` and `Underpaid`; 35 at G4 · S7).
+    assert_eq!(produced.len(), 51, "variants produced: {produced:?}");
 }
 
 #[test]
@@ -636,4 +839,10 @@ fn the_state_root_is_the_reference_root_of_the_two_sets() {
         reference_root(&commitments)
     );
     assert!(w.store.spent_nullifiers().is_empty());
+}
+
+/// A real ML-DSA signature by `keypair` over arbitrary bytes: a witness of the right shape that
+/// nothing asked for.
+fn signed_witness(keypair: &Keypair) -> hux_crypto::signature::Signature {
+    keypair.sign(b"not a body", None).unwrap()
 }

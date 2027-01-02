@@ -11,6 +11,11 @@
 > added (§2), and the path a vote or certificate is verified on is §5.2
 > ([04-consensus-spec](04-consensus-spec.md), [ADR-0026](../adr/0026-g6-consensus-foundations.md)).
 >
+> **G7 · S1 (2026-12-29):** the `Identity` key has an HD path: SLH-DSA seeds are the HKDF-SHA-256
+> expansion of the BIP32 child (§4.1, KAT §7.1a), closing open item 3. A registration binds a
+> `Transaction` key (§4.1 rule 4), which a validator derives per chain
+> ([ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §6).
+>
 > Keywords are per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
 ## 1. Algorithm suite v1
@@ -96,9 +101,9 @@ These are asserted by tests and MUST hold for suite v1.
 | Seed (keygen input) | **48** | `SK.seed ‖ SK.prf ‖ PK.seed`, FIPS 205 Algorithm 18 order |
 | Signing randomness | **16** | `opt_rand`; hedged, from the CSPRNG (§3) |
 
-> There is no BIP32 path for a 48-byte seed yet: `Keypair::generate` (32 bytes) refuses
-> SLH-DSA rather than stretching or truncating, and `Keypair::generate_from_seed` takes the 48.
-> The `Identity` key's derivation is an open item.
+> `Keypair::generate` (32 bytes) refuses SLH-DSA rather than stretching or truncating, and
+> `Keypair::generate_from_seed` takes the 48. The 48 come from the HD tree by an explicit,
+> labelled expansion (§4.1, `derive_slh_dsa_seed_at`; G7 · S1), never from padding a 32-byte seed.
 
 ### ML-KEM-768 (`src/crypto/kem.rs`)
 | Item | Const | Size |
@@ -146,9 +151,10 @@ state that used it.
 | `huxplex:txroot:node:v1` | `left (32) ‖ right (32)` | a `tx_root` node; an odd last node is promoted, not duplicated | G3 |
 | `huxplex:state-root:v1` | `commitment_root (32) ‖ nullifier_root (32)` | `BlockHeader.state_root` | G3 |
 | `huxplex:spender-binding:v1` | the network name (`"mainnet"`, `"testnet"`) | the v1 transparent `spender_binding` | G3 |
-| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, and `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4) | G3 |
+| `huxplex:builtin-logic:v1` | the builtin's name (`"signature"`; `"code"` since G4; `"stake"`, `"parameters"` since G7) | a builtin logic's `logic_ref`: `SIGNATURE_LOGIC_V1`, `CODE_LOGIC_V1` for code resources ([ADR-0025](../adr/0025-g4-huxvm-foundations.md) §4), `STAKE_LOGIC_V1` for bonds ([03 §3.3](03-hrm-state-transition.md), ADR-0027 §3), and `PARAMETERS_LOGIC_V1` for the parameters resource ([03 §3.4](03-hrm-state-transition.md), ADR-0027 §4) | G3 |
 | `huxplex:program-hash:v1` | anything a program passes to the HuxVM host's `hash` | a program's own digests; never equal to a ledger value | G4 |
 | `huxplex:chain-spec:v1` | `Codec(ChainSpec)` | the chain-spec id, the `label` of the genesis chain-spec marker; the marker's `logic_ref` is `builtin-logic` over `"chain-spec"` ([01 §3.6](01-data-model-and-encoding.md), [04 §2.3](04-consensus-spec.md)) | G6 |
+| `huxplex:label:v1` | a protocol-named label's name (`"HUX"`; `"parameters"` since G7 · S5) | `HUX_LABEL`, the fee asset's label, `9633bcc1…56275914` ([03 §2.1](03-hrm-state-transition.md) check 9; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §2); `PARAMETERS_LABEL`, the parameters resource's, `799727b0…e40d4872` ([03 §3.4](03-hrm-state-transition.md)) | G7 |
 
 The tree shapes the G3 rows hash are defined in [ADR-0024](../adr/0024-g3-ledger-foundations.md)
 §3 (the sparse Merkle set) and the [G3 plan](../18-implementation-plan/06-g3-hrm-state.md),
@@ -193,6 +199,22 @@ ML-DSA-44 is used with the **context** (domain-separation) parameter of the FIPS
   amendment), so one seed never gives two chains the same vote key. `account = 0` reproduces the
   pre-G6 path byte for byte (`derive_mldsa_seed_at`).
 - Output: the **32-byte** BIP32 child private key, used directly as the ML-DSA-44 keygen seed.
+- **SLH-DSA-SHAKE-128s seeds** (48 bytes; G7 · S1, ADR-0027 §6) walk the same path, and the
+  32-byte child private key is expanded, never truncated or padded:
+  `seed = HKDF-SHA-256(salt = none, IKM = child, info = "huxplex:bip32:slh-dsa-seed:v1", L = 48)`
+  (`derive_slh_dsa_seed_at`). HKDF-SHA-256 is already this suite's KDF (§1); the label is its own,
+  so the seed shares no bytes with the ML-DSA seed at the same path, nor with any other HKDF
+  output in the protocol (§5's KEM prefixes). KAT: §7.1a.
+- **A validator's keys** (one master seed is one validator; `hux_signer::keygen`):
+
+  | Key | Path | Scheme |
+  |---|---|---|
+  | `Identity` | `m/44'/931931'/2'/0'/0'` | SLH-DSA-SHAKE-128s, seed by the expansion above |
+  | `QuorumCert`, chain `c`, epoch `e` | `m/44'/931931'/1'/{c}'/{e}'` | ML-DSA-44 |
+  | `Transaction`, chain `c` | `m/44'/931931'/0'/{c}'/0'` | ML-DSA-44 |
+
+  Chain 0's `Transaction` key is the seed's first wallet path (rule 3), so a validator's master
+  seed MUST NOT also be used as a wallet: it is ADR-0014's cold tier, held offline.
 - This derivation is deterministic: the same `(seed, purpose, index)` MUST always yield the same
   key.
 
@@ -218,7 +240,10 @@ Rules:
    (`validator:registration:v1`) MUST be able to bind more than one purpose. **Built at G6**
    ([04 §2.3](04-consensus-spec.md)): a `ValidatorRegistration` binds the `Identity` key that
    signs it (its SHAKE-256 digest is the `ValidatorId`), the `Transport` `PeerId`, and 1 to 256
-   `QuorumCert` vote keys, one per epoch, all under one SLH-DSA-SHAKE-128s signature.
+   `QuorumCert` vote keys, one per epoch, all under one SLH-DSA-SHAKE-128s signature. **G7 · S1**
+   adds one `Transaction` key (ADR-0027 §6), the validator's witness on a parameter change; it may
+   not be one of the registration's vote keys, and a chain spec refuses any key two validators
+   register, whatever the role.
 
 ### 4.2 ML-KEM-768 session key (`src/crypto/kem.rs`)
 After `decapsulate`/`encapsulate` produce a 32-byte shared secret `ss`, the directional session
@@ -442,6 +467,19 @@ index: 0
      private_key.len() == 2560
    (same seed MUST reproduce identical pk and sk)
 ```
+
+### 7.1a SLH-DSA seed derivation KAT (G7 · S1)
+```
+master_seed: the §7.1 seed
+path: m/44'/931931'/2'/0'/0'   (the validator's Identity key)
+=> derive_slh_dsa_seed_at(master_seed, Identity, 0, 0) -> 48-byte seed:
+     27c7b123406e588629552b93664c4efaf8d225332d1ffc62059cec375e2fe94a
+     6b48a0437c0999cc49017d8e8d1065f3
+```
+Computed by an independent implementation (hardened-only BIP32 over secp256k1 and HKDF-SHA-256,
+from Python's standard library), which also reproduces the pinned `QuorumCert` vector
+`hd_quorumcert_chain1_epoch2.hex`. Pinned in `crates/hux-crypto/tests/vectors/hd_identity_slh_dsa_seed.hex`
+(`test_identity_seed_matches_the_independent_vector`) and in `crates/hux-signer/tests/keygen.rs`.
 
 ### 7.2 Sign/verify KAT
 ```

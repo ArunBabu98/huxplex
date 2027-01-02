@@ -9,6 +9,10 @@
 //! | a decision drops own blocks and proposals at or below its height | `a_decision_drops_what_it_settles` |
 //! | own proposals come back by height, in round order | `proposals_come_back_in_round_order` |
 //! | evidence is kept once per slot | `evidence_is_kept_once_per_slot` |
+//! | a causal regression and a double-sign at one `(height, round, validator)` are two slots, both kept across a reopen (G7 · S2) | `a_regression_and_a_double_sign_are_kept_apart` |
+//! | the valid value survives a reopen, and goes with its height (G7 D29) | `the_valid_value_lasts_as_long_as_its_height` |
+//! | a store from before D29 is opened as it is (G7 D29) | `a_store_without_the_valid_table_gains_it` |
+//! | a proof for another block is refused (G7 D29) | `a_valid_value_whose_proof_is_for_another_block_is_corrupt` |
 //! | an invalid proposal is kept once per leader's slot, survives a reopen, and must be a `PrePrepare` for its header (D34) | `d34_an_invalid_proposal_is_kept_once_per_slot` |
 
 mod common;
@@ -21,8 +25,8 @@ use hux_crypto::{
 use hux_node::{ConsensusStore, ConsensusStoreError, InvalidProposal};
 use hux_state::ledger::Proposal;
 use hux_types::consensus::{
-    Block, BlockId, CommittedBlock, DoubleSign, Evidence, ProposalEnvelope, QuorumCertificate,
-    Vote, VotePhase,
+    Block, BlockId, CausalRegression, CommittedBlock, DoubleSign, Evidence, ProposalEnvelope,
+    QuorumCertificate, StampFault, Vote, VotePhase,
 };
 
 fn qc_suite() -> AlgoSuite {
@@ -199,6 +203,77 @@ fn a_decision_drops_what_it_settles() {
 }
 
 #[test]
+fn the_valid_value_lasts_as_long_as_its_height() {
+    let fixture = Fixture::new("valid");
+    let decided = |height: u64| {
+        let block = fixture.block_at(height);
+        CommittedBlock {
+            commit: Fixture::certificate(&fixture.chain, height, 0, VotePhase::Commit, block.id()),
+            block,
+        }
+    };
+    let three = fixture.block_at(3);
+    let proof = |round| {
+        let id = fixture.block_at(3).id();
+        Fixture::certificate(&fixture.chain, 3, round, VotePhase::Prepare, id)
+    };
+    let (older, newer) = (proof(0), proof(2));
+    let mut store = fixture.open();
+    assert_eq!(store.valid(3).unwrap(), None);
+    store.save_valid(&three, &older).unwrap();
+    store.save_valid(&three, &newer).unwrap();
+    drop(store);
+
+    // The newer one, across a reopen, and only at its own height.
+    let mut store = fixture.open();
+    let kept = Some((three, newer));
+    assert_eq!(store.valid(3).unwrap(), kept);
+    assert_eq!(store.valid(4).unwrap(), None);
+    // The tip below is written again when its certificate comes late: height 3 goes on.
+    store.set_tip(&decided(2)).unwrap();
+    assert_eq!(store.valid(3).unwrap(), kept);
+    store.set_tip(&decided(3)).unwrap();
+    assert_eq!(store.valid(3).unwrap(), None);
+}
+
+#[test]
+fn a_store_without_the_valid_table_gains_it() {
+    let fixture = Fixture::new("valid-table");
+    let decided = CommittedBlock {
+        commit: Fixture::certificate(&fixture.chain, 1, 0, VotePhase::Commit, fixture.block.id()),
+        block: fixture.block.clone(),
+    };
+    fixture.open().set_tip(&decided).unwrap();
+    {
+        // As a build from before D29 left it.
+        let db = redb::Database::open(fixture.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        assert!(txn.delete_table(hux_node::store::tables::VALID).unwrap());
+        txn.commit().unwrap();
+    }
+    let mut store = fixture.open();
+    assert_eq!(store.tip().unwrap(), Some(decided));
+    assert_eq!(store.valid(2).unwrap(), None);
+    let two = fixture.block_at(2);
+    let proof = Fixture::certificate(&fixture.chain, 2, 0, VotePhase::Prepare, two.id());
+    store.save_valid(&two, &proof).unwrap();
+    assert_eq!(store.valid(2).unwrap(), Some((two, proof)));
+}
+
+#[test]
+fn a_valid_value_whose_proof_is_for_another_block_is_corrupt() {
+    let fixture = Fixture::new("valid-proof");
+    let (two, three) = (fixture.block_at(2), fixture.block_at(3));
+    let proof = Fixture::certificate(&fixture.chain, 3, 0, VotePhase::Prepare, three.id());
+    let mut store = fixture.open();
+    store.save_valid(&two, &proof).unwrap();
+    assert!(matches!(
+        store.valid(2),
+        Err(ConsensusStoreError::Corrupt(_))
+    ));
+}
+
+#[test]
 fn proposals_come_back_in_round_order() {
     let fixture = Fixture::new("rounds");
     let block = fixture.block_at(5);
@@ -250,6 +325,50 @@ fn evidence_is_kept_once_per_slot() {
     assert!(!store.save_evidence(&other).unwrap());
     drop(store);
     assert_eq!(fixture.open().evidence().unwrap(), vec![evidence]);
+}
+
+#[test]
+fn a_regression_and_a_double_sign_are_kept_apart() {
+    let fixture = Fixture::new("regression");
+    // The fixture block repeats genesis's stamp, so validator 0's proposal of it regresses.
+    let genesis = memory_ledger()
+        .init_genesis(&fixture.chain.genesis)
+        .unwrap();
+    let pre_prepare = fixture.envelope(&fixture.block, 1).pre_prepare().clone();
+    let regression = CausalRegression::new(
+        pre_prepare.clone(),
+        fixture.block.header.clone(),
+        genesis.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        regression.fault(),
+        StampFault::NotNext {
+            expected: genesis.causal_stamp.vclock[&0] + 1,
+            actual: Some(genesis.causal_stamp.vclock[&0]),
+        }
+    );
+    let regression = Evidence::CausalRegression(Box::new(regression));
+    // And at the same height and round, validator 0 equivocates with a second PrePrepare.
+    let mut other = fixture.block.clone();
+    other.header.timestamp += 1;
+    let double = Evidence::DoubleSign(
+        DoubleSign::new(
+            pre_prepare,
+            fixture.envelope(&other, 1).pre_prepare().clone(),
+        )
+        .unwrap(),
+    );
+    let mut store = fixture.open();
+    assert!(store.save_evidence(&double).unwrap());
+    assert!(
+        store.save_evidence(&regression).unwrap(),
+        "a regression is its own slot, not the PrePrepare double-sign's"
+    );
+    assert!(!store.save_evidence(&regression).unwrap(), "once per slot");
+    drop(store);
+    // In slot order: the double-sign's phase code sorts below the regression's tag.
+    assert_eq!(fixture.open().evidence().unwrap(), vec![double, regression]);
 }
 
 #[test]

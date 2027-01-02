@@ -41,7 +41,7 @@ WIRE=crates/hux-network/tests/wire
 STATE=crates/hux-state/tests/vectors
 TARGETS=(
   "decode_resource|Resource|$CONSENSUS/resource_v1.hex"
-  "decode_transaction|Transaction|$CONSENSUS/transaction_v1.hex"
+  "decode_transaction|Transaction|$CONSENSUS/transaction_v1.hex $CONSENSUS/transaction_slash_v1.hex $CONSENSUS/transaction_parameters_v1.hex"
   "decode_block_header|BlockHeader|$CONSENSUS/header_v1.hex"
   "decode_block|Block|$CONSENSUS/block_v1.hex $CONSENSUS/genesis_v1.hex"
   "decode_vote|Vote|$CONSENSUS/vote_v1.hex"
@@ -51,10 +51,12 @@ TARGETS=(
   "decode_snapshot|Snapshot|$STATE/snapshot_v1.hex"
   "decode_validator_registration|ValidatorRegistration|$CONSENSUS/registration_v1.hex"
   "decode_chain_spec|ChainSpec|$CONSENSUS/chain_spec_v1.hex"
-  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex"
+  "decode_evidence|Evidence|$CONSENSUS/evidence_v1.hex $CONSENSUS/evidence_causal_regression_v1.hex"
   "decode_consensus_message|ConsensusMessage|$CONSENSUS/consensus_proposal_v1.hex"
   "decode_block_request|BlockRequest|$CONSENSUS/block_request_committed_v1.hex"
   "decode_block_response|BlockResponse|$CONSENSUS/block_response_committed_v1.hex"
+  "decode_validator_address|ValidatorAddress|$WIRE/validator_address_v1.hex"
+  "decode_certified_snapshot|CertifiedSnapshot|crates/hux-node/tests/golden/certified_snapshot_v1.hex"
 )
 
 # The oracle targets (G4 · S10): each holds consensus code to an independent implementation of
@@ -64,19 +66,25 @@ TARGETS=(
 # the canary's label
 #
 # The seeds are hex like the decoders' (globs are expanded). A canary seed must reach the target's
-# comparison: a program accepted, a program run to its exit, a valid block validated both ways.
+# comparison: a program accepted, a program run to its exit, a valid block validated both ways,
+# a configuration accepted, a request read whole.
 VM_VECTORS="crates/hux-vm/tests/conformance/vectors/rv64ui/*.hex crates/hux-vm/tests/conformance/vectors/rv64um/*.hex crates/hux-vm/tests/vectors/*.hxrv.hex"
 VM_CANARY="crates/hux-vm/tests/vectors/hashlock-rust-v1.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64ui/add.hxrv.hex crates/hux-vm/tests/conformance/vectors/rv64um/mulw.hxrv.hex"
 ORACLES=(
   "vm_validate|vm::validate|$VM_VECTORS|$VM_CANARY|vm_validate:accepted"
   "vm_execute|vm::execute|$VM_VECTORS|$VM_CANARY|vm_execute:exited"
   "parallel_block|parallel::block|fuzz/seeds/parallel_block/*.hex|fuzz/seeds/parallel_block/*.hex|parallel_block:valid"
+  "economy_block|economy::block|fuzz/seeds/economy_block/*.hex|fuzz/seeds/economy_block/*.hex|economy_block:valid"
   "consensus_sim|consensus::sim|fuzz/seeds/consensus_sim/*.hex|fuzz/seeds/consensus_sim/*.hex|consensus_sim:decided"
+  "parse_config|node::config|fuzz/seeds/parse_config/*.hex|fuzz/seeds/parse_config/*.hex|parse_config:accepted"
+  "parse_http|node::request|fuzz/seeds/parse_http/*.hex|fuzz/seeds/parse_http/*.hex|parse_http:complete"
 )
 
-# Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness and
-# libFuzzer's binding. Anything else new is a dependency nobody reviewed — `check` refuses it.
-FUZZ_ONLY_PACKAGES=(hux-fuzz libfuzzer-sys arbitrary)
+# Packages fuzz/Cargo.lock may contain that the shipped root Cargo.lock does not: the harness,
+# libFuzzer's binding, and the `toml` crate with its own dependencies, the oracle the node's
+# configuration subset is held to (G7 · S8, plan D19; no shipped crate parses TOML with it).
+# Anything else new is a dependency nobody reviewed — `check` refuses it.
+FUZZ_ONLY_PACKAGES=(hux-fuzz libfuzzer-sys arbitrary toml toml_parser toml_datetime winnow serde_spanned)
 
 # Must match `CANARY_MARKER` in fuzz/src/lib.rs.
 CANARY_MARKER='HUX-FUZZ-CANARY'

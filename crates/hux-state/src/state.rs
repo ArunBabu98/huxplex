@@ -45,12 +45,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use hux_types::consensus::{BlockId, Hash32, Nullifier, Resource, ResourceCommitment, Transaction};
 
 use crate::{
+    authority::{Authority, NoAuthority},
     error::StoreError,
     logic::spender_binding,
     parallel::TxMemo,
     params::LedgerParams,
     smt::{Batch, Change, Key, SparseMerkleSet},
-    stf::{CheckedTx, InvalidTx, StateView, StfError, check_new_resource, validate_with},
+    stf::{CheckedTx, Creation, InvalidTx, StateView, StfError, check_new_resource, validate_with},
     store::{CommitmentNodes, NullifierNodes, SetRoots, StateChanges, StateStore},
 };
 
@@ -67,6 +68,8 @@ pub struct PendingState<'s, S: StateStore + ?Sized> {
     commitment_batch: Batch,
     /// NullifierSet changes recorded since the tree last caught up.
     nullifier_batch: Batch,
+    /// The HUX the applied transactions burned (G7 · S3), for [`StateChanges::burned`].
+    burned: u128,
 }
 
 impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
@@ -84,6 +87,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
             nullifiers: SparseMerkleSet::at(base.nullifiers),
             commitment_batch: Batch::new(),
             nullifier_batch: Batch::new(),
+            burned: 0,
         })
     }
 
@@ -104,7 +108,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
     }
 
     /// Validates `tx` against this overlay and, if valid, applies it. An invalid transaction
-    /// changes nothing.
+    /// changes nothing. Under [`NoAuthority`]: see [`Self::apply_under`].
     pub fn apply(
         &mut self,
         params: &LedgerParams,
@@ -121,7 +125,20 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
         tx: &Transaction,
         memo: Option<&TxMemo>,
     ) -> Result<CheckedTx, StfError> {
-        let checked = validate_with(params, self, tx, memo)?;
+        self.apply_under(params, &NoAuthority, tx, memo)
+    }
+
+    /// [`Self::apply_with`] under the chain's `authority`, which checks a slash's evidence
+    /// (G7 · S4, D8): how the ledger applies a block.
+    pub fn apply_under(
+        &mut self,
+        params: &LedgerParams,
+        authority: &dyn Authority,
+        tx: &Transaction,
+        memo: Option<&TxMemo>,
+    ) -> Result<CheckedTx, StfError> {
+        let checked = validate_with(params, authority, self, tx, memo)?;
+        self.burned = self.burned.saturating_add(checked.burned);
         for (commitment, nullifier) in tx.body.consumed.iter().zip(&tx.body.nullifiers) {
             self.consume(commitment, nullifier)?;
         }
@@ -146,8 +163,15 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
                 .suite
                 .signature_scheme()
                 .map_err(|_| InvalidTx::UnsupportedSuite)?;
-            check_new_resource(params, self, resource.suite, scheme, resource)
-                .map_err(|error| error.at(output))?;
+            check_new_resource(
+                params,
+                self,
+                resource.suite,
+                scheme,
+                resource,
+                Creation::Genesis,
+            )
+            .map_err(|error| error.at(output))?;
             if !seen.insert(resource.commitment()) {
                 return Err(InvalidTx::DuplicateOutput { output }.into());
             }
@@ -193,6 +217,7 @@ impl<'s, S: StateStore + ?Sized> PendingState<'s, S> {
             nullifier_nodes,
             resources,
             spent: self.spent,
+            burned: self.burned,
         })
     }
 

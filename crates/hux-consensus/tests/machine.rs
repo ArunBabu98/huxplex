@@ -15,7 +15,8 @@ mod common;
 
 use common::*;
 use hux_consensus::{
-    Core, CoreError, Ignored, Input, Output, Step, VoteRequest, verify_proposal, verify_qc,
+    Core, CoreError, EVIDENCE_CAP, Ignored, Input, Output, QcRefusal, Step, VoteRequest,
+    verify_proposal, verify_qc,
 };
 use hux_types::consensus::{Evidence, ValidatorId, VotePhase};
 
@@ -299,8 +300,12 @@ fn line_42_a_polka_known_only_after_precommitting_sets_only_the_valid_value() {
     feed(&mut core, [timeout(H, 0, Step::Prevote)]);
     assert_eq!(core.step(), Step::Precommit);
     // The verdict completes line 36's condition in the precommit step: A becomes the valid
-    // value, but there is no second precommit and no lock.
-    assert_eq!(core.handle(verdict(A, true)).unwrap(), vec![]);
+    // value, to be kept, but there is no second precommit and no lock.
+    let out = core.handle(verdict(A, true)).unwrap();
+    assert!(
+        matches!(&out[..], [Output::KeepValid(proof)] if (proof.round, proof.block_id) == (0, A)),
+        "{out:?}"
+    );
     assert_eq!(core.valid(), Some((0, A)));
     assert_eq!(core.lock(), None);
     assert_eq!(core.own_vote(0, PRECOMMIT), Some(NIL));
@@ -608,6 +613,122 @@ fn a_double_vote_is_reported_once_and_its_first_conflict_counted() {
     assert_eq!(core.step(), Step::Precommit);
 }
 
+/// D32: a voter that signs two ways at ever more rounds is reported [`EVIDENCE_CAP`] times in a
+/// height, not once for each, and its votes are still counted as D30 says.
+#[test]
+fn d32_one_voter_is_reported_a_bounded_number_of_times() {
+    let (mut core, _) = core(0, H);
+    let rounds = u32::try_from(EVIDENCE_CAP).unwrap() + 4;
+    let reported: Vec<bool> = (1..=rounds)
+        .map(|r| {
+            feed(
+                &mut core,
+                [vote(1, H, r, PREVOTE, A), vote(1, H, r, PREVOTE, B)],
+            )
+            .iter()
+            .any(|o| matches!(o, Output::Evidence(_)))
+        })
+        .collect();
+    let (within, past) = reported.split_at(EVIDENCE_CAP);
+    assert!(within.iter().all(|r| *r), "{reported:?}");
+    assert!(past.iter().all(|r| !r), "{reported:?}");
+    assert_eq!(
+        core.voters(rounds, PREVOTE),
+        vec![(v(1), A), (v(1), B)],
+        "both votes are kept past the cap"
+    );
+    // Another voter's count is its own.
+    let out = feed(
+        &mut core,
+        [vote(2, H, 0, PREVOTE, A), vote(2, H, 0, PREVOTE, B)],
+    );
+    assert!(matches!(out.as_slice(), [Output::Evidence(_)]), "{out:?}");
+}
+
+// ── A round is validated once it is reached (G7 D32) ───────────────────────────────────────────
+
+/// The blocks the core asked the ledger about among `outputs`.
+fn validated(outputs: &[Output]) -> Vec<hux_types::consensus::BlockId> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Validate(block) => Some(*block),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D32: one validator can propose at every round it leads, all at once. None of its blocks is
+/// fetched or executed while the core is below their rounds.
+#[test]
+fn d32_proposals_for_rounds_not_reached_are_not_validated() {
+    let (mut core, _) = core(0, H);
+    // Every fourth round has the same leader.
+    for (k, block) in [A, B, C, A, B].into_iter().enumerate() {
+        let round = 1 + 4 * u32::try_from(k).unwrap();
+        let out = feed(&mut core, [propose(H, round, block, None)]);
+        assert_eq!(validated(&out), vec![], "round {round}");
+        assert!(core.holds_proposal(block), "the newest is kept");
+        assert_eq!(core.round(), 0);
+    }
+    assert!(!core.holds_proposal(C), "round 9's was replaced");
+}
+
+/// D32: once the core gets to a round, by a timeout or by a skip, it asks about the proposals
+/// that were waiting there, each block once.
+#[test]
+fn d32_a_waiting_proposal_is_validated_when_its_round_is_reached() {
+    // By timeoutPrecommit, from round 0 to round 1.
+    let (mut first, _) = core(0, H);
+    assert_eq!(
+        validated(&feed(&mut first, [propose(H, 1, A, None)])),
+        vec![]
+    );
+    let out = feed(&mut first, [timeout(H, 0, Step::Precommit)]);
+    assert_eq!((first.round(), validated(&out)), (1, vec![A]));
+    let out = feed(&mut first, [verdict(A, true)]);
+    assert!(out.contains(&ask(H, 1, PREVOTE, A)), "{out:?}");
+
+    // By a skip to round 1, then to round 2, whose leader proposes two blocks: both are kept, as
+    // line 49 may decide either (D30), so both are asked about.
+    let (mut second, _) = core(0, H);
+    let out = feed(
+        &mut second,
+        [propose(H, 1, A, None), propose(H, 2, B, None)],
+    );
+    // f + 1 validators are ahead, the (f + 1)-th highest at round 1.
+    assert_eq!((second.round(), validated(&out)), (1, vec![A]));
+    let out = feed(
+        &mut second,
+        [
+            propose(H, 2, C, None),
+            propose(H, 2, B, Some(0)),
+            vote(leader(H, 1), H, 3, PREVOTE, NIL),
+        ],
+    );
+    assert_eq!(
+        (second.round(), validated(&out)),
+        (2, vec![B, C]),
+        "each once, the leader's first first"
+    );
+}
+
+/// D32 costs no decision: a whole round's messages that arrive while the core is below it move
+/// it there, and the block is then validated and decided.
+#[test]
+fn d32_a_round_decided_ahead_is_still_decided() {
+    let (mut core, _) = core(0, H);
+    let out = feed(&mut core, [propose(H, 1, A, None)]);
+    assert_eq!(validated(&out), vec![]);
+    let out = feed(&mut core, [1, 2, 3].map(|i| vote(i, H, 1, PRECOMMIT, A)));
+    assert_eq!((core.round(), validated(&out)), (1, vec![A]));
+    let out = feed(&mut core, [verdict(A, true)]);
+    assert!(
+        matches!(out.last(), Some(Output::Decide(d)) if (d.round, d.block_id) == (1, A)),
+        "{out:?}"
+    );
+}
+
 /// G6-T1's stall (D30): this node holds a two-faced voter's `nil` precommit first; another node
 /// decided with that voter's precommit for the block. Counted, the conflict completes the same
 /// quorum here.
@@ -738,16 +859,16 @@ fn a_restored_vote_is_never_asked_for_again() {
 fn a_core_starts_only_for_a_member_with_its_own_consistent_votes() {
     let stranger = ValidatorId([0x11; 32]);
     assert_eq!(
-        Core::new(set(), stranger, H, vec![]).err(),
+        Core::new(set(), stranger, H, vec![], None).err(),
         Some(CoreError::NotMember(stranger))
     );
     assert_eq!(
-        Core::new(set(), v(0), H, vec![signed(1, H, 0, PREVOTE, A)]).err(),
+        Core::new(set(), v(0), H, vec![signed(1, H, 0, PREVOTE, A)], None).err(),
         Some(CoreError::ForeignVote),
         "another validator's vote"
     );
     assert_eq!(
-        Core::new(set(), v(0), H, vec![signed(0, H + 1, 0, PREVOTE, A)]).err(),
+        Core::new(set(), v(0), H, vec![signed(0, H + 1, 0, PREVOTE, A)], None).err(),
         Some(CoreError::ForeignVote),
         "another height's vote"
     );
@@ -756,9 +877,122 @@ fn a_core_starts_only_for_a_member_with_its_own_consistent_votes() {
             set(),
             v(0),
             H,
-            vec![signed(0, H, 0, PREVOTE, A), signed(0, H, 0, PREVOTE, B)]
+            vec![signed(0, H, 0, PREVOTE, A), signed(0, H, 0, PREVOTE, B)],
+            None
         )
         .err(),
         Some(CoreError::ConflictingVotes)
+    );
+}
+
+// ── The valid value across a restart (G7 D29) ─────────────────────────────────────────────────
+
+#[test]
+fn the_valid_value_is_kept_before_the_precommit_that_locks_it() {
+    let (mut core, _) = core(0, H);
+    feed(&mut core, [propose(H, 0, A, None), verdict(A, true)]);
+    let out = feed(&mut core, [0, 1, 2].map(|i| vote(i, H, 0, PREVOTE, A)));
+    let keep = out
+        .iter()
+        .position(|o| {
+            // A signature differs each time it is made, so the proof is checked, not compared.
+            matches!(o, Output::KeepValid(proof)
+                if (proof.height, proof.round, proof.block_id) == (H, 0, A)
+                    && verify_qc(&set(), proof.clone(), PREVOTE).is_ok())
+        })
+        .expect("the proof is kept");
+    let lock = out
+        .iter()
+        .position(|o| *o == ask(H, 0, PRECOMMIT, A))
+        .expect("the block is locked");
+    assert!(keep < lock, "{out:?}");
+}
+
+#[test]
+fn a_restarted_leader_re_proposes_the_valid_value_it_kept() {
+    // Position 2 leads round 1. It was locked on A at round 0 when it crashed.
+    let proof = certificate(&[0, 1, 2], H, 0, PREVOTE, A);
+    let votes = [(0, PREVOTE, A), (0, PRECOMMIT, A)];
+    let (mut core, _) = resumed_with(2, H, &votes, Some(proof.clone()));
+    assert_eq!((core.lock(), core.valid()), (Some((0, A)), Some((0, A))));
+    let out = core.handle(timeout(H, 0, Step::Precommit)).unwrap();
+    assert_eq!(
+        out.first(),
+        Some(&Output::Propose {
+            vote: VoteRequest {
+                height: H,
+                round: 1,
+                phase: VotePhase::PrePrepare,
+                block_id: A
+            },
+            valid_round: Some(0),
+            proof: Some(proof),
+        })
+    );
+}
+
+#[test]
+fn a_valid_value_from_this_round_or_later_is_not_re_proposed() {
+    // A crash between keeping the proof and signing anything at its round restarts the core
+    // below it. Position 1 leads round 0: `vr = 2` there would be refused by everyone, so it
+    // asks for a value. Position 2 leads round 1, and the proof is of round 1 itself.
+    let proof = |round| Some(certificate(&[0, 1, 2], H, round, PREVOTE, A));
+    let (_, out) = resumed_with(1, H, &[], proof(2));
+    assert!(
+        out.contains(&Output::GetValue {
+            height: H,
+            round: 0
+        }),
+        "{out:?}"
+    );
+    let (mut core, _) = resumed_with(2, H, &[(0, PREVOTE, NIL)], proof(1));
+    let out = core.handle(timeout(H, 0, Step::Precommit)).unwrap();
+    assert!(
+        out.contains(&Output::GetValue {
+            height: H,
+            round: 1
+        }),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_older_polka_does_not_replace_a_newer_valid_value() {
+    let newer = certificate(&[0, 1, 2], H, 2, PREVOTE, B);
+    let (mut core, _) = resumed_with(0, H, &[], Some(newer));
+    feed(&mut core, [propose(H, 0, A, None), verdict(A, true)]);
+    let out = feed(&mut core, [0, 1, 2].map(|i| vote(i, H, 0, PREVOTE, A)));
+    // It still locks A, as line 36 says, and its newer proof stays.
+    assert!(out.contains(&ask(H, 0, PRECOMMIT, A)), "{out:?}");
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::KeepValid(_))),
+        "{out:?}"
+    );
+    assert_eq!(core.valid(), Some((2, B)));
+}
+
+#[test]
+fn a_kept_valid_value_is_verified_again() {
+    let start = |proof| Core::new(set(), v(0), H, vec![], Some(proof)).err();
+    assert_eq!(
+        start(certificate(&[0, 1, 2], H + 1, 0, PREVOTE, A)),
+        Some(CoreError::ForeignValidValue {
+            height: H + 1,
+            current: H
+        })
+    );
+    assert_eq!(
+        start(certificate(&[0, 1, 2], H, 0, PRECOMMIT, A)),
+        Some(CoreError::RestoreValidValue(QcRefusal::WrongPhase {
+            expected: PREVOTE,
+            actual: PRECOMMIT
+        }))
+    );
+    assert_eq!(
+        start(certificate(&[0, 1], H, 0, PREVOTE, A)),
+        Some(CoreError::RestoreValidValue(QcRefusal::ShortQuorum {
+            signers: 2,
+            quorum: 3
+        }))
     );
 }

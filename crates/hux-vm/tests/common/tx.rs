@@ -28,7 +28,8 @@ use hux_vm::host::TxView;
 
 /// The network the fixture's witnesses sign for.
 pub const NETWORK: Network = Network::Testnet;
-/// The fixture's one label.
+/// The fixture's one label. A test label, named before G7 gave HUX a label of its own: not the
+/// fee asset (`hux_state::fee::hux_label`), which this crate, below the ledger, never sees.
 pub const HUX: Hash32 = [0xA1; 32];
 /// A stand-in for a deployed program's id, the inputs' `logic_ref`.
 pub const PROGRAM: Hash32 = [0xC0; 32];

@@ -161,6 +161,10 @@ pub struct Validation {
     pub signatures: usize,
     /// Their time, summed over the workers: CPU time spent verifying, not wall time.
     pub verify_time: Duration,
+    /// The whole check's wall time, from the call to its verdict: what validating the block
+    /// cost here on `workers` threads, the commit that may follow left out (G7 · S9, plan D11).
+    /// A meter, measured with the system clock; nothing decided reads it.
+    pub time: Duration,
 }
 
 /// One transaction's resolved content (phase 1).

@@ -206,12 +206,29 @@ the same `PeerId` as the restarted node. Test:
   replayed over its successor forever (G5-T5 "nor replayed after expiry"). `seq` defaults to the
   publisher's clock in microseconds. *(Added 2026-10-08, before the G2a freeze closed in CI; the
   golden vector was re-cut.)*
-- The DHT **key MUST be the signer's `PeerId`** — `SHAKE-256(signer_pk)[..32]` — and equal the
-  record key; `value` is its dialable address(es). *(Tightened from SHOULD, 2026-10-07: it is what
-  stops a peer publishing under another's key — G5-T5.)*
-- A node MUST validate a record — decode, verify, network, key — before storing it **and** again
-  before using one it fetched (prevents routing-table poisoning — **G5-T5**, against a live DHT).
-  Inbound records are filtered by the node, never stored by the DHT on its own.
+- **Two kinds of record**, told apart by the key. *(Amended 2026-12-30, G7 · S10, plan D21: the
+  validator record is added; the peer record is unchanged.)*
+  - **A peer's record.** The DHT **key MUST be the signer's `PeerId`** — `SHAKE-256(signer_pk)[..32]`
+    — and equal the record key; `value` is its dialable address(es). *(Tightened from SHOULD,
+    2026-10-07: it is what stops a peer publishing under another's key — G5-T5.)*
+  - **A validator's record.** The key is the 14 bytes `hux/validator/` followed by the
+    validator's 32-byte `ValidatorId`. It MUST be signed by the `Transaction` key the validator's
+    registration in the chain spec binds (ADR-0027 §6), and its `value` is the canonical encoding
+    of `{ peer: [u8; 32], address: String }`: the validator's node's `PeerId`, which MUST be the
+    registration's transport identity, and its socket address as text, in the one form Rust's
+    `SocketAddr` prints; the whole value is at most 128 bytes. A node that does not know the validator set holds no
+    validator record. The `Transaction` key never reaches the node, so the record is signed
+    offline (`hux-node record`) and published by the node once it has a peer, and again every
+    minute (the same signed bytes). A joining node needs one bootstrap peer and finds every
+    validator by looking these records up.
+- A node MUST validate a record before storing it **and** again before using one it fetched
+  (prevents routing-table poisoning — **G5-T5**, against a live DHT): decode, the key it is stored
+  or sought under, network, then by kind. A peer's: signature, key. A validator's: the validator
+  set held, the id a member's, the signer its registered `Transaction` key, the signature, the
+  address, the `PeerId` its registered transport identity. Each refusal is named
+  (`hux_network::record::RecordRefusal`). Inbound records are filtered by the node, never stored
+  by the DHT on its own; a peer that stores an invalid one with it is penalised
+  (`InvalidRecord`).
 
 ## 5. Messaging (GossipSub)
 - Topics per crypto spec §6.2: `huxplex/shard/{id}/blocks`, `huxplex/shard/{id}/mempool`,
@@ -233,7 +250,9 @@ the same `PeerId` as the restarted node. Test:
   delivering peer is penalised (§3). This is what bounds amplification (**G5-T3**).
 - **Judged topics** (G6 plan D40). A valid envelope can carry a payload the network already
   carried, re-signed by whoever re-sends it, and only the application can tell. On a topic the
-  application judges (`NodeConfig::judged_topics`; the validator judges `huxplex/consensus`), a
+  application judges (`NodeConfig::judged_topics`; the validator judges `huxplex/consensus`
+  and, from G7 · S11, `huxplex/shard/0/mempool`, forwarding only what its pool admits: G7 plan
+  D23), a
   message whose envelope verifies is held unforwarded until the application answers: `Forward`
   relays it to the mesh, `Withhold` drops it and penalises no one. A message unanswered while in
   GossipSub's message cache is never forwarded, and one whose event the application could not

@@ -25,6 +25,14 @@
 //! so one writer. The committed roots and tip are therefore cached in memory: nothing else can
 //! move them.
 //!
+//! # Memory
+//!
+//! redb caches the pages it reads and writes, by default up to 1 GiB **per open file**. A ledger
+//! keeps every block, so under that default a node's memory follows its ledger's size for the
+//! first gigabyte: growth no operator asked for, and one that hides a real leak. The cache is
+//! capped at [`CACHE_BYTES`] instead (G7 · S13, D27). A cap changes what is read from the file
+//! again, never what is read: the file is the state, the cache only a copy of some of its pages.
+//!
 //! # On-disk format, version 1
 //!
 //! Tables, by name ([`tables`]). Keys sort as redb compares them: arrays element by element,
@@ -49,17 +57,17 @@
 //! is a migration, not a fork. The consensus encodings it embeds are the [`Codec`]'s, so a
 //! stored block re-encodes to the bytes that were hashed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hux_types::{
     codec::Codec,
     consensus::{Block, BlockHeader, Nullifier, Resource, ResourceCommitment},
 };
-use redb::{Database, Durability, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use super::{
-    Pruned, SetKind, SetRoots, StateChanges, StateStore, Visit, check_extends, check_prune,
-    check_restore, strip_witnesses,
+    Pruned, SetKind, SetRoots, StateChanges, StateStore, StoreSizes, Visit, check_extends,
+    check_prune, check_restore, strip_witnesses,
 };
 use crate::{
     error::StoreError,
@@ -68,6 +76,11 @@ use crate::{
 
 /// The format this build reads and writes, stored under `meta["format"]`.
 pub const FORMAT: &[u8] = b"huxplex-state/1";
+
+/// The most memory redb's page cache may take for one ledger: 64 MiB (G7 · S13, D27; see the
+/// module documentation). Room for the upper levels of both trees and the blocks being checked,
+/// which are what each commit reads again.
+pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The tables of format version 1. Public as the format's documentation, and so tools and tests
 /// can inspect a store with redb directly.
@@ -100,6 +113,8 @@ const META_PRUNED_THROUGH: &str = "pruned_through";
 /// Committed ledger state in a redb file.
 pub struct RedbStore {
     db: Database,
+    /// Where the file is: for [`StateStore::sizes`]'s disk size.
+    path: PathBuf,
     /// The committed roots, as stored under `meta["roots"]`.
     roots: SetRoots,
     /// The committed tip, as stored under `meta["tip"]`.
@@ -128,7 +143,10 @@ impl RedbStore {
         if !path.exists() {
             create(path)?;
         }
-        let db = Database::open(path).map_err(backend)?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .open(path)
+            .map_err(backend)?;
         let (roots, tip, pruned_through) = {
             let txn = db.begin_read().map_err(backend)?;
             // Every table exists from creation on; a missing one means this is not our file.
@@ -171,6 +189,7 @@ impl RedbStore {
         };
         Ok(RedbStore {
             db,
+            path: path.to_path_buf(),
             roots,
             tip,
             pruned_through,
@@ -328,6 +347,20 @@ impl StateStore for RedbStore {
 
     fn pruned_through(&self) -> Result<Option<u64>, StoreError> {
         Ok(self.pruned_through)
+    }
+
+    /// The two set tables' lengths, read in one transaction (redb keeps each in the table's
+    /// B-tree header, so neither is a scan), and the file's length. A file the filesystem cannot
+    /// stat gives `disk_bytes: None` rather than an error: a meter must not stop the node.
+    fn sizes(&self) -> Result<StoreSizes, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let resources = txn.open_table(RESOURCES).map_err(backend)?;
+        let spent = txn.open_table(SPENT).map_err(backend)?;
+        Ok(StoreSizes {
+            resources: resources.len().map_err(backend)?,
+            spent: spent.len().map_err(backend)?,
+            disk_bytes: std::fs::metadata(&self.path).ok().map(|m| m.len()),
+        })
     }
 
     fn prune_witnesses(&mut self, through: u64) -> Result<Pruned, StoreError> {

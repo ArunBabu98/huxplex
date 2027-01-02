@@ -11,37 +11,81 @@
 //! | messages for the next height, arriving between heights, are held and replayed into it | `messages_for_the_next_height_wait_for_it` |
 //! | a decision kept above the ledger's tip (a crash between the writes) is applied at start | `a_decision_kept_above_the_ledger_is_applied_at_start` |
 //! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
-//! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
+//! | a block the ledger refuses gets a `nil` prevote at once; one whose only copy has a short parent certificate gets it when the propose timeout fires (G7 D31) | `a_block_the_ledger_refuses_gets_a_nil_prevote`, `a_short_parent_certificate_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | a copy damaged where the block's id does not reach costs the peer, gives no verdict and no record, and the other sources are asked at once, that peer never again (G7 D31) | `d31_a_damaged_copy_costs_its_sender_and_is_asked_of_another` |
+//! | four engines: a leader that hands one validator a damaged copy, lets the others lock and falls silent does not halt the chain (G7 D31) | `d31_a_leader_cannot_halt_the_chain_with_a_damaged_copy` |
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
+//! | a gossiped transaction is forwarded only when admitted; junk and bad signatures cost its author, nothing else costs anyone (G7 D23) | `d23_a_gossiped_transaction_is_forwarded_only_when_admitted` |
+//! | a re-broadcast re-sends own messages of the current round and own precommits for a block of earlier rounds, with own `Commit` votes at the tip; no earlier proposal, prevote or `nil` precommit (G7 D22) | `d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block` |
 //! | a consensus message is forwarded when new, a copy only when its signer re-sends it, nothing refused (D40) | `d40_a_copy_is_forwarded_only_when_its_signer_sends_it` |
 //! | a vote the keeper dropped as stale is counted when its voter sends it again (D38) | `d38_a_vote_dropped_as_stale_is_counted_when_it_comes_again` |
 //! | a vote the keeper let go for its voter's higher round is counted when it comes again (D41) | `d41_a_vote_replaced_by_a_higher_round_is_counted_when_it_comes_again` |
 //! | a block judged invalid is recorded with the leader's `PrePrepare`, its header and why; a valid one is not (D34) | `d34_an_invalid_proposal_is_recorded_with_why` |
-//! | `f + 1` validators at the next height, or a message above the window, ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
+//! | signed messages of `f + 1` validators above the node's height ask for a catch-up, one at a time | `a_node_behind_asks_to_catch_up` |
+//! | forged messages above the window, in every validator's name, ask for none and cost their author; nor does one validator signing any number of heights; a second one does (G7 D30) | `d30_neither_forged_messages_nor_one_validator_start_a_catch_up` |
 //! | a double vote is kept and published as evidence, once | `a_double_vote_is_kept_and_published_as_evidence` |
 //! | a refused message costs its gossip author, by what was wrong; a repeat costs nothing | `refusals_cost_the_author_not_the_relay` |
 //! | a valid block gets a prevote for it, and its parent certificate is adopted | `a_valid_block_gets_a_prevote_for_it` |
 //! | D20's replay: 64 heights over real ledgers, pinned by `state_root` and tip `BlockId` | `d20_a_64_height_chain_over_real_ledgers_is_pinned` |
+//!
+//! **G7 · S4** — slashing ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D3, D4;
+//! ADR-0027 §3), on chains bonded at genesis (`Chain::bonded`):
+//!
+//! | What | Test |
+//! |---|---|
+//! | the engine's authority is its validator set: the chain it names, its members, evidence verified under their keys | `the_set_authority_names_the_chain_and_verifies_evidence_under_the_set` |
+//! | evidence against one validator is kept and passed on up to a cap, found and received together, across a restart (G7 D32) | `d32_evidence_against_one_validator_is_kept_and_forwarded_up_to_a_cap` |
+//! | a proposal for a round not reached costs no fetch, no execution and no record, and only kept proposals are remembered (G7 D32) | `d32_proposals_for_rounds_not_reached_cost_no_body` |
+//! | **G7-E2**, deterministically: a double vote becomes a slash at once; it is gossiped, committed once, burns the offender's bond on every ledger and no honest one; later evidence against it is kept but slashes nothing; every meter reports the one slash, at its height and in `hux_slashes_total` (G7 · S9) | `g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once` |
+//! | on an unbonded chain evidence is kept and published as before, and nothing slashed | `evidence_on_an_unbonded_chain_slashes_nothing` |
+//! | **G7-E3**: a block the ledger refuses for its causal stamp becomes evidence against its proposer, from the `PrePrepare`, its header and the tip's header, and a slash of its bond | `g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed` |
+//! | evidence received by gossip is slashed by a node that saw neither vote, once | `received_evidence_is_slashed_by_a_node_that_never_saw_the_offence` |
+//! | evidence kept before a restart is slashed again on opening | `evidence_kept_before_a_restart_is_slashed_on_opening` |
+//! | a block refused for anything else convicts no one | `a_block_refused_for_another_reason_convicts_no_one` |
+//!
+//! **G7 · S5**: parameters in state, changed by a quorum of validators
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D6; ADR-0027 §4), on chains
+//! keeping them from genesis (`Chain::governed`):
+//!
+//! | What | Test |
+//! |---|---|
+//! | a quorum signer's key is the `Transaction` key its registration binds; the state's quorum is consensus's | `the_set_authority_gives_each_validator_its_registered_transaction_key` |
+//! | **G7-E4** through consensus: a change submitted to one node is committed by all, with a payment the new price would refuse beside it; from the next block every node judges under the new price, and refuses that payment; every meter reports the one change, at its height and in `hux_parameter_changes_total` (G7 · S9) | `g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block` |
+//!
+//! **G7 · S7**: the signer in a process of its own, which may not answer
+//! ([plan](../../../docs/18-implementation-plan/09-g7-devnet.md) D18):
+//!
+//! | What | Test |
+//! |---|---|
+//! | a signer that stops answering between heights costs the validator its votes, never the engine: the next height waits, its core cleared, retried every `SIGNER_RETRY`; answered again, the chain goes on | `g7_s7_an_unreachable_signer_costs_votes_not_the_engine` |
+//! | a signer lost mid-height, the height already started: the proposal and votes it does not answer are asked for again every `SIGNER_RETRY` while the round lasts, each counted; no round can time out without them, and the engine never faults; answering again, the height is decided within two retries | `g7_s7_a_signer_lost_mid_height_costs_its_votes_not_the_engine` |
+//! | a signer down at a validator's first start: the genesis vote (block 1 carries its certificate) and the first height wait for it, asked for again; once it answers, the chain begins | `g7_s7_a_signer_down_at_the_first_start_is_waited_for` |
+//! | a signer for another validator stops the engine | `a_signer_for_another_validator_stops_the_engine` |
 
 mod common;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, payment};
-use hux_consensus::verify_qc;
+use common::{Chain, Damage, Harness, NET, TempDir, agree, memory_ledger, params, payment};
+use hux_consensus::{EVIDENCE_CAP, verify_qc};
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
-use hux_node::{ConsensusStore, Effect, Engine, Now};
+use hux_node::{ConsensusStore, Effect, Engine, Now, Refusal, authority::SetAuthority};
 use hux_state::{
+    authority::{Authority, quorum},
+    builder,
     ledger::{Ledger, Proposal},
+    params::Parameters,
+    stf::{InvalidTx, StfError},
     store::{StateStore, redb::RedbStore},
 };
 use hux_types::{
     codec::Codec,
     consensus::{
         Block, BlockId, BlockRequest, BlockResponse, ChainSpec, CommittedBlock, ConsensusMessage,
-        Evidence, ProposalEnvelope, QuorumCertificate, TxId, Vote, VotePhase,
+        DoubleSign, Evidence, LogicProof, ProposalEnvelope, QuorumCertificate, Transaction, TxId,
+        ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -293,7 +337,12 @@ const NOW: Now = Now {
 
 impl Verdict {
     fn new() -> Verdict {
-        let chain = Arc::new(Chain::new(4, "devnet-s7-verdict"));
+        Self::on(Chain::new(4, "devnet-s7-verdict"))
+    }
+
+    /// [`Verdict::new`] on `chain`: a bonded one, for a conviction that slashes (G7 · S4).
+    fn on(chain: Chain) -> Verdict {
+        let chain = Arc::new(chain);
         let leader = chain
             .keys
             .iter()
@@ -310,8 +359,7 @@ impl Verdict {
         )
         .unwrap();
         engine.take_effects();
-        let mut ledger = memory_ledger();
-        ledger.init_genesis(&chain.genesis).unwrap();
+        let ledger = chain.genesis_ledger();
         Verdict {
             chain,
             engine,
@@ -343,15 +391,20 @@ impl Verdict {
         QuorumCertificate::from_votes(&votes).unwrap()
     }
 
-    /// Block 1 built by the leader on `parent`.
+    /// Block 1 built by the leader on `parent`, empty.
     fn block(&self, parent: QuorumCertificate) -> Block {
+        self.block_of(parent, Vec::new())
+    }
+
+    /// Block 1 built by the leader on `parent` from `txs`.
+    fn block_of(&self, parent: QuorumCertificate, txs: Vec<Transaction>) -> Block {
         let tip = self.ledger.tip().unwrap().unwrap();
         let mut causal_stamp = tip.causal_stamp.clone();
         *causal_stamp.vclock.entry(0).or_default() += 1;
         causal_stamp.hlc += 1;
         self.ledger
             .propose(
-                Vec::new(),
+                txs,
                 Proposal {
                     qc: parent,
                     proposer: self.chain.keys[self.leader].id,
@@ -432,7 +485,18 @@ fn a_short_parent_certificate_gets_a_nil_prevote() {
     let mut verdict = Verdict::new();
     let block = verdict.block(verdict.genesis_certificate(2));
     verdict.propose(&block);
-    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId([0; 32])));
+    // The certificate is not under the block's id, so the copy is at fault, not yet the block
+    // (G7 D31). No good copy comes, so the round ends as with no body at all: nil, in time.
+    assert_eq!(verdict.deliver(block.id(), block), None);
+    let timeout = Now {
+        mono: common::FAST.propose,
+        wall_ms: NOW.wall_ms,
+    };
+    verdict.engine.tick(timeout).unwrap();
+    assert_eq!(
+        Verdict::prevote(&verdict.engine.take_effects()),
+        Some(BlockId::NIL)
+    );
     assert!(!verdict.engine.status().certified);
 }
 
@@ -455,13 +519,13 @@ fn d34_an_invalid_proposal_is_recorded_with_why() {
     assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
     assert_eq!(verdict.engine.status().invalid_proposals, 0);
 
-    // A short parent certificate, then a root the ledger refuses: each recorded, with why.
-    for (short, why) in [(true, "the parent certificate"), (false, "the ledger")] {
+    // A root, then a shard, the ledger refuses: each recorded, with why. (What may be a bad copy
+    // is not recorded against the leader: `d31_a_damaged_copy_costs_its_sender_…`.)
+    for (shard, why) in [(0, "the ledger: state_root"), (1, "the ledger: shard 1")] {
         let mut verdict = Verdict::new();
-        let mut block = verdict.block(verdict.genesis_certificate(if short { 2 } else { 3 }));
-        if !short {
-            block.header.state_root = [0xEE; 32];
-        }
+        let mut block = verdict.block(verdict.genesis_certificate(3));
+        block.header.shard_id = shard;
+        block.header.state_root = [0xEE; 32];
         verdict.propose(&block);
         assert_eq!(
             verdict.deliver(block.id(), block.clone()),
@@ -514,6 +578,166 @@ fn a_body_that_is_not_the_headers_costs_the_peer() {
     );
     // The right body still counts when it comes.
     assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+}
+
+/// Damage where a block's id does not reach, each keeping the id and the `tx_root`.
+fn damages() -> [(&'static str, Damage); 3] {
+    [
+        ("no parent certificate", |block| block.qc = None),
+        ("a certificate with another's signature", |block| {
+            let qc = block.qc.take().unwrap();
+            let mut votes: Vec<Vote> = qc.votes().collect();
+            votes[0].sig = votes[1].sig.clone();
+            block.qc = Some(QuorumCertificate::from_votes(&votes).unwrap());
+        }),
+        ("an altered witness", |block| {
+            block.body[0].witnesses[0].bytes[17] ^= 1;
+        }),
+    ]
+}
+
+/// A block's id does not cover its parent's certificate or its witnesses, so a peer can hand
+/// over a damaged copy under a good id. Until G7 D31 the engine took the damage for the block's,
+/// and voted against a valid block for good.
+#[test]
+fn d31_a_damaged_copy_costs_its_sender_and_is_asked_of_another() {
+    for (what, damage) in damages() {
+        let mut verdict = Verdict::new();
+        let chain = verdict.chain.clone();
+        let block = verdict.block_of(verdict.genesis_certificate(3), vec![payment(0)]);
+        verdict.propose(&block);
+        let leader = chain.keys[verdict.leader].peer;
+        let voters = [2, 3].map(|k| (verdict.leader + k) % 4);
+        let hear = |verdict: &mut Verdict, v: usize| {
+            let peer = chain.keys[v].peer;
+            let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, block.id());
+            verdict
+                .engine
+                .on_consensus(NOW, peer, peer, &bytes)
+                .unwrap();
+        };
+        hear(&mut verdict, voters[0]);
+        verdict.engine.take_effects();
+        let mut copy = block.clone();
+        damage(&mut copy);
+        assert_eq!(copy.id(), block.id());
+        let hand_over = |verdict: &mut Verdict, v: PeerId, body: &Block| {
+            verdict
+                .engine
+                .on_block(NOW, Some(v), block.id(), Some(body.clone()))
+                .unwrap();
+            verdict.engine.take_effects()
+        };
+        // The sender pays, no vote is cast, and the voter who held the block is asked at once.
+        let penalty = |peer| Effect::Penalize {
+            peer,
+            offence: Offence::BadBlockResponse,
+        };
+        let first = chain.keys[voters[0]].peer;
+        assert_eq!(
+            hand_over(&mut verdict, leader, &copy),
+            vec![
+                penalty(leader),
+                Effect::Fetch {
+                    block: block.id(),
+                    from: vec![first]
+                }
+            ],
+            "{what}"
+        );
+        // Not recorded against the leader: nothing it signed is wrong (D34). Nor handed on.
+        assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
+        assert_eq!(
+            verdict.engine.answer(&BlockRequest::GetBlock(block.id())),
+            BlockResponse::Block(None),
+            "{what}"
+        );
+        // Another bad copy, with no one left to ask: the next voter heard is asked at the next
+        // re-broadcast, and neither sender ever again, whatever it votes.
+        assert_eq!(
+            hand_over(&mut verdict, first, &copy),
+            vec![penalty(first)],
+            "{what}"
+        );
+        hear(&mut verdict, voters[1]);
+        let builder = verdict.leader;
+        hear(&mut verdict, builder);
+        let later = Now {
+            mono: common::FAST.rebroadcast,
+            wall_ms: NOW.wall_ms,
+        };
+        verdict.engine.tick(later).unwrap();
+        let second = chain.keys[voters[1]].peer;
+        assert_eq!(
+            fetches(&verdict.engine.take_effects()),
+            vec![(block.id(), vec![second])],
+            "{what}"
+        );
+        // A good copy is judged as if no other had come.
+        hand_over(&mut verdict, second, &block);
+        let status = verdict.engine.status();
+        assert_eq!(
+            (status.awaiting, status.proposal_verdict),
+            (0, Some((block.id(), Some(true)))),
+            "{what}"
+        );
+    }
+}
+
+/// The attack D31 closes, whole. The leader of height 1 hands validator `victim` a damaged copy
+/// and the other two a good one, votes with them until they lock on its block, and falls silent.
+/// Every later quorum needs the victim, and the locked two accept no other block: a victim that
+/// had condemned the block would have halted the chain for good.
+#[test]
+fn d31_a_leader_cannot_halt_the_chain_with_a_damaged_copy() {
+    for (what, damage) in damages() {
+        let chain = Arc::new(Chain::new(4, "devnet-s14-damaged"));
+        let leader = chain
+            .keys
+            .iter()
+            .position(|k| k.id == chain.set.leader(1, 0))
+            .unwrap();
+        let [victim, a, b] = [1, 2, 3].map(|k| (leader + k) % 4);
+        let mut harness = Harness::memory(chain.clone());
+        harness.damage = Some((leader, victim, damage));
+        harness.submit(leader, &payment(0));
+        // Both of the others have prevoted the block, so each has judged a good copy...
+        let prevoted = |h: &Harness<_>, v: usize| {
+            h.published[v].iter().any(|bytes| {
+                matches!(
+                    ConsensusMessage::decode(bytes),
+                    Ok(ConsensusMessage::Vote(vote))
+                        if (vote.height, vote.phase) == (1, VotePhase::Prepare)
+                            && !vote.block_id.is_nil()
+                )
+            })
+        };
+        harness.run_until(10_000, |h| prevoted(h, a) && prevoted(h, b));
+        // ...and nothing the leader says or holds reaches anyone from here on. Its prevote has.
+        harness.cut = (0..4).map(|to| (to, leader)).collect();
+        harness.run_until(10_000, |h| {
+            [a, b].iter().all(|&v| h.engine(v).status().lock.is_some())
+        });
+        assert!(
+            [a, b].iter().all(|&v| harness.engine(v).tip().height == 0),
+            "{what}: locked, and nothing decided yet"
+        );
+        harness.stop(leader);
+        harness.run_to(5);
+        assert!(agree(&harness, 5), "{what}");
+        let block = harness.engine(victim).ledger().store().block(1).unwrap();
+        assert_eq!(
+            block.unwrap().header.proposer,
+            chain.keys[leader].id,
+            "{what}: the block they locked on was decided"
+        );
+        // Only the leader paid, and only to its victim.
+        assert_eq!(
+            harness.penalties,
+            vec![(victim, chain.keys[leader].peer, Offence::BadBlockResponse)],
+            "{what}"
+        );
+    }
 }
 
 /// D40: what the engine tells the network to forward. A vote or proposal the pipeline lets
@@ -646,6 +870,280 @@ fn d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time() {
     let status = verdict.engine.status();
     assert_eq!(status.awaiting, 0, "the body is held");
     assert_eq!(status.proposal_verdict, Some((block.id(), Some(true))));
+}
+
+/// What `effects` publish on the consensus topic: votes as `(height, round, phase)`, and the
+/// rounds of proposals.
+fn rebroadcast_of(effects: &[Effect]) -> (Vec<(u64, u32, VotePhase)>, Vec<u32>) {
+    let (mut votes, mut proposals) = (Vec::new(), Vec::new());
+    for effect in effects {
+        if let Effect::PublishConsensus(bytes) = effect {
+            match ConsensusMessage::decode(bytes).unwrap() {
+                ConsensusMessage::Vote(vote) => votes.push((vote.height, vote.round, vote.phase)),
+                ConsensusMessage::Proposal(envelope) => {
+                    proposals.push(envelope.pre_prepare().round);
+                }
+                ConsensusMessage::Evidence(_) => {}
+            }
+        }
+    }
+    (votes, proposals)
+}
+
+/// G7 D22: a re-broadcast re-sends own messages of the core's current round, own `Commit`
+/// votes for a block from earlier rounds of the height (a decision is a quorum of precommits
+/// at any round), and own `Commit` votes at the tip's height; nothing else of the rounds the
+/// height has left behind. Here a validator leads a round, proposes, and precommits its block
+/// on a quorum of prevotes for it; skipped on by `f + 1` later votes, it votes `nil` in the next
+/// round, and then in the one after. Each re-broadcast carries the current round's votes, the
+/// precommit for the block and the genesis vote: never the led round's proposal or prevote,
+/// nor a `nil` precommit of a round gone by.
+#[test]
+fn d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block() {
+    use VotePhase::{Commit, Prepare};
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let me = (verdict.leader + 1) % 4;
+    let others: Vec<usize> = (0..4).filter(|&v| v != me).collect();
+    let at = |ms: u64| Now {
+        mono: Duration::from_millis(ms),
+        wall_ms: NOW.wall_ms + ms,
+    };
+    let vote = |verdict: &mut Verdict, ms: u64, v: usize, round, phase, block| {
+        let peer = chain.keys[v].peer;
+        let bytes = vote_bytes(&chain, v, 1, round, phase, block);
+        verdict
+            .engine
+            .on_consensus(at(ms), peer, peer, &bytes)
+            .unwrap();
+    };
+    // What one tick publishes, the votes sorted by height, round and phase.
+    let tick = |verdict: &mut Verdict, ms: u64| {
+        verdict.engine.tick(at(ms)).unwrap();
+        let (mut votes, proposals) = rebroadcast_of(&verdict.engine.take_effects());
+        votes.sort_by_key(|&(h, r, phase)| (h, r, phase == Commit));
+        (votes, proposals)
+    };
+    // Two more genesis votes complete genesis's certificate, so the validator can propose.
+    let genesis = verdict.ledger.tip().unwrap().unwrap().id();
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 0, 0, Commit, genesis);
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    // The first round of height 1 this validator leads.
+    let led = (0..8)
+        .find(|&r| chain.set.leader(1, r) == chain.keys[me].id)
+        .expect("round-robin reaches every validator");
+    assert!(led > 0, "the fixture's validator does not lead round 0");
+
+    // 1. `f + 1` messages from round `led` skip it there before any round-0 timeout, and it
+    //    proposes. Two prevotes for its block, with its own, are a quorum: it precommits the
+    //    block. One precommit besides its own is no quorum, so the round lasts.
+    vote(&mut verdict, 10, others[0], led, Prepare, BlockId::NIL);
+    vote(&mut verdict, 10, others[2], led, Commit, BlockId::NIL);
+    assert_eq!(verdict.engine.status().round, Some(led));
+    let proposed: Vec<BlockId> = verdict
+        .engine
+        .take_effects()
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(bytes) {
+                Ok(ConsensusMessage::Proposal(envelope)) => Some(envelope.pre_prepare().block_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let [block] = proposed[..] else {
+        panic!("one proposal in the round it leads: {proposed:?}");
+    };
+    vote(&mut verdict, 20, others[1], led, Prepare, block);
+    vote(&mut verdict, 20, others[2], led, Prepare, block);
+    let (votes, _) = rebroadcast_of(&verdict.engine.take_effects());
+    assert_eq!(votes, vec![(1, led, Commit)], "it precommits its block");
+    let rebroadcast = common::FAST.rebroadcast.as_millis() as u64;
+    let (votes, proposals) = tick(&mut verdict, rebroadcast);
+    assert_eq!(
+        proposals,
+        vec![led],
+        "its proposal of the current round, re-sent"
+    );
+    assert_eq!(
+        votes,
+        vec![(0, 0, Commit), (1, led, Prepare), (1, led, Commit)],
+        "the genesis vote and the current round's votes"
+    );
+
+    // 2. Skipped on to the next round, where no one proposes: once the propose timeout fires
+    //    it prevotes `nil` (it is locked on its block), and with the two `nil` prevotes that
+    //    skipped it, a quorum, precommits `nil`. The next re-broadcast, alone, keeps the
+    //    precommit for the block, and drops the proposal and prevote of the round it led.
+    let propose_all = 10 * common::FAST.propose.as_millis() as u64;
+    let mut ms = rebroadcast + 10;
+    for round in [led + 1, led + 2] {
+        for &v in &others[..2] {
+            vote(&mut verdict, ms, v, round, Prepare, BlockId::NIL);
+        }
+        assert_eq!(verdict.engine.status().round, Some(round));
+        ms += propose_all;
+        let (votes, _) = tick(&mut verdict, ms);
+        assert!(
+            votes.contains(&(1, round, Prepare)) && votes.contains(&(1, round, Commit)),
+            "its nil votes of round {round}: {votes:?}"
+        );
+        assert_eq!(
+            verdict.engine.status().round,
+            Some(round),
+            "no quorum of precommits: still there"
+        );
+        ms += rebroadcast;
+        let (votes, proposals) = tick(&mut verdict, ms);
+        assert_eq!(
+            proposals,
+            Vec::<u32>::new(),
+            "round {round}: the led round's proposal is not re-sent"
+        );
+        // 3. (round `led + 2`) The `nil` precommit of round `led + 1` is dropped in turn.
+        assert_eq!(
+            votes,
+            vec![
+                (0, 0, Commit),
+                (1, led, Commit),
+                (1, round, Prepare),
+                (1, round, Commit)
+            ],
+            "round {round}: the genesis vote, the precommit for the block, the current round"
+        );
+        ms += 10;
+    }
+}
+
+/// G7 D29: a validator locked on a block when it crashed re-proposes that block when it leads,
+/// with the prevotes that prove it, and serves its body. Before D29 it forgot the proof, built a
+/// block of its own, and then refused it: the lock could hold the height for good.
+#[test]
+fn d29_a_locked_validator_re_proposes_its_block_after_a_restart() {
+    use VotePhase::{Commit, Prepare};
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    // The fixture's validator leads round 1; round 0's leader proposes.
+    let me = (verdict.leader + 1) % 4;
+    assert_eq!(chain.set.leader(1, 1), chain.keys[me].id);
+    let others: Vec<usize> = (0..4).filter(|&v| v != me).collect();
+    let block = verdict.block(verdict.genesis_certificate(3));
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 1, 0, Prepare, block.id());
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    let (votes, _) = rebroadcast_of(&verdict.engine.take_effects());
+    assert_eq!(votes, vec![(1, 0, Commit)], "locked on the block");
+
+    // The crash: all that is left is what its stores and its signer hold.
+    let Verdict {
+        engine, _dir: dir, ..
+    } = verdict;
+    let (ledger, signer, store) = engine.into_parts();
+    let config = chain.config(me, common::FAST);
+    let mut engine = Engine::open(config, ledger, signer, store, NOW).unwrap();
+    let held = BlockResponse::Block(Some(Box::new(block.clone())));
+    assert_eq!(
+        engine.answer(&BlockRequest::GetBlock(block.id())),
+        held,
+        "the body is still served to whoever lacks it"
+    );
+    engine.take_effects();
+
+    // `f + 1` messages from round 1 bring it there, to lead.
+    for &v in &others[..2] {
+        let bytes = vote_bytes(&chain, v, 1, 1, Prepare, BlockId::NIL);
+        let peer = chain.keys[v].peer;
+        engine.on_consensus(NOW, peer, peer, &bytes).unwrap();
+    }
+    let proposed: Vec<ProposalEnvelope> = engine
+        .take_effects()
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PublishConsensus(bytes) => match ConsensusMessage::decode(bytes) {
+                Ok(ConsensusMessage::Proposal(envelope)) => Some(envelope),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let [envelope] = &proposed[..] else {
+        panic!("one proposal in the round it leads: {proposed:?}");
+    };
+    assert_eq!(envelope.pre_prepare().round, 1);
+    assert_eq!(envelope.pre_prepare().block_id, block.id());
+    assert_eq!(envelope.valid_round(), Some(0));
+    let proof = envelope.proof().cloned().expect("the proof-of-lock");
+    verify_qc(&chain.set, proof, Prepare).unwrap();
+    drop(dir);
+}
+
+/// G7 D23: a transaction from gossip is forwarded only when the pool admits it now. A refused
+/// one is withheld; its author is penalised only for bytes that are no transaction or a
+/// signature that does not verify, never for a copy, a conflict or a transaction its tip
+/// cannot take.
+#[test]
+fn d23_a_gossiped_transaction_is_forwarded_only_when_admitted() {
+    let mut verdict = Verdict::new();
+    let author = verdict.chain.keys[2].peer;
+    let gossip = |verdict: &mut Verdict, bytes: Vec<u8>| {
+        let propagation = verdict.engine.on_transaction(author, &bytes);
+        let penalties: Vec<(PeerId, Offence)> = verdict
+            .engine
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Penalize { peer, offence } => Some((peer, offence)),
+                _ => None,
+            })
+            .collect();
+        (propagation, penalties)
+    };
+    let fine = (Propagation::Withhold, vec![]);
+    assert_eq!(
+        gossip(&mut verdict, payment(0).encode()),
+        (Propagation::Forward, vec![]),
+        "admitted: forwarded"
+    );
+    assert_eq!(verdict.engine.status().mempool, 1);
+    assert_eq!(gossip(&mut verdict, payment(0).encode()), fine, "a copy");
+    assert_eq!(
+        gossip(&mut verdict, common::pay_again(1, 0).encode()),
+        fine,
+        "a conflict with the pooled payment"
+    );
+    assert_eq!(
+        gossip(&mut verdict, common::pay(1, common::COINS + 1).encode()),
+        fine,
+        "a coin this tip does not hold"
+    );
+    assert_eq!(
+        gossip(&mut verdict, vec![0xFF; 3]),
+        (Propagation::Withhold, vec![(author, Offence::Malformed)]),
+        "no transaction at all"
+    );
+    assert_eq!(
+        gossip(&mut verdict, common::forged_pay(2, 0).encode()),
+        (
+            Propagation::Withhold,
+            vec![(author, Offence::InvalidSignature)]
+        ),
+        "a witness that does not verify"
+    );
+    assert_eq!(verdict.engine.status().mempool, 1, "only the first held");
 }
 
 #[test]
@@ -816,7 +1314,8 @@ fn a_node_behind_asks_to_catch_up() {
         .on_consensus(NOW, third, third, &bytes)
         .unwrap();
     assert!(catch_ups(&mut verdict).is_empty());
-    // Once it ended, and the interval has passed, a message above the window asks for one.
+    // Once it ended, and the interval has passed, a message above the window asks for one:
+    // three validators are known to be ahead.
     verdict.engine.caught_up(NOW).unwrap();
     let later = Now {
         mono: common::FAST.catch_up,
@@ -837,6 +1336,64 @@ fn a_node_behind_asks_to_catch_up() {
     assert_eq!(
         catch_ups(&mut verdict),
         vec![Effect::CatchUp { peer: third }]
+    );
+}
+
+/// A catch-up stops the node until the peer answers, so what starts one must be proof. Before
+/// G7 D30 any one message above the window did, its signature never checked: a peer could hold a
+/// validator in catch-ups, and out of consensus, for good.
+#[test]
+fn d30_neither_forged_messages_nor_one_validator_start_a_catch_up() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let others: Vec<usize> = (0..4)
+        .filter(|&v| chain.keys[v].id != verdict.engine.me())
+        .collect();
+    let [attacker, relay] = [chain.keys[others[2]].peer, chain.keys[others[1]].peer];
+    let at = |turn: u32| Now {
+        mono: common::FAST.catch_up * turn,
+        wall_ms: NOW.wall_ms,
+    };
+    let block = BlockId([5; 32]);
+    // Forged, in the name of every other validator: signed by the attacker's own key. Each turn
+    // is a whole interval on, so nothing but the rule holds a catch-up back.
+    for (turn, &voter) in (1..).zip(others.iter().cycle().take(6)) {
+        let mut bytes_of = vote_bytes(&chain, voter, 9, turn, VotePhase::Prepare, block);
+        let signature_byte = bytes_of.len() - 1;
+        bytes_of[signature_byte] ^= 1;
+        let heard = verdict
+            .engine
+            .on_consensus(at(turn), attacker, relay, &bytes_of)
+            .unwrap();
+        assert_eq!(heard, Propagation::Withhold);
+        assert_eq!(
+            verdict.engine.take_effects(),
+            vec![Effect::Penalize {
+                peer: attacker,
+                offence: Offence::InvalidSignature
+            }]
+        );
+    }
+    // One validator, faulty for all a node can tell, signs for any height it likes: next to this
+    // node's, above the window, and far above. It proves nothing and costs nothing.
+    for (turn, height) in (7..).zip([2, 3, 9, 15, 9]) {
+        let bytes = vote_bytes(&chain, others[0], height, turn, VotePhase::Commit, block);
+        verdict
+            .engine
+            .on_consensus(at(turn), attacker, relay, &bytes)
+            .unwrap();
+        assert_eq!(verdict.engine.take_effects(), vec![], "at height {height}");
+    }
+    assert_eq!(verdict.engine.status().catch_ups, 0);
+    // A second one, f + 1 in all: one of them is honest, so the node is behind.
+    let bytes = vote_bytes(&chain, others[1], 9, 0, VotePhase::Prepare, block);
+    verdict
+        .engine
+        .on_consensus(at(12), relay, relay, &bytes)
+        .unwrap();
+    assert_eq!(
+        verdict.engine.take_effects(),
+        vec![Effect::CatchUp { peer: relay }]
     );
 }
 
@@ -1123,6 +1680,636 @@ fn a_double_vote_is_kept_and_published_as_evidence() {
     assert_eq!(verdict.engine.status().evidence, 1);
 }
 
+/// `v`'s double prevote at `(1, round)`, as evidence, in bytes.
+fn double_prevote(chain: &Chain, v: usize, round: u32) -> Vec<u8> {
+    let vote = |block| {
+        let bytes = vote_bytes(chain, v, 1, round, VotePhase::Prepare, block);
+        match ConsensusMessage::decode(&bytes) {
+            Ok(ConsensusMessage::Vote(vote)) => vote,
+            other => panic!("not a vote: {other:?}"),
+        }
+    };
+    let double = DoubleSign::new(vote(BlockId([5; 32])), vote(BlockId([6; 32]))).unwrap();
+    ConsensusMessage::Evidence(Evidence::DoubleSign(double)).encode()
+}
+
+/// D32: a validator can make a new, valid piece of evidence against itself at every slot there
+/// is, and before the cap every node wrote each to disk for good and passed it on. Now each keeps
+/// and passes on [`EVIDENCE_CAP`] against one validator, received and found together, across a
+/// restart. More is refused at nobody's cost: whoever sent it may hold less.
+#[test]
+fn d32_evidence_against_one_validator_is_kept_and_forwarded_up_to_a_cap() {
+    let chain = Arc::new(Chain::new(4, "devnet-g7-d32"));
+    let (me, v, other, relay) = (0, 1, 2, chain.keys[3].peer);
+    let dir = TempDir::new("d32");
+    let path = dir.path().join("consensus.redb");
+    let open = || {
+        Engine::open(
+            chain.config(me, common::FAST),
+            memory_ledger(),
+            chain.signer(me, dir.path()),
+            ConsensusStore::open(&path, NET, chain.set.spec_id()).unwrap(),
+            NOW,
+        )
+        .unwrap()
+    };
+    let cap = u32::try_from(EVIDENCE_CAP).unwrap();
+
+    let mut engine = open();
+    engine.take_effects();
+    // All but one received; the slot each is for is free to its offender.
+    for round in 1..cap {
+        let bytes = double_prevote(&chain, v, round);
+        let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        assert_eq!(judged, Propagation::Forward, "piece {round}");
+    }
+    drop(engine);
+
+    // After a restart the count goes on from the store. The last one is found here, from two
+    // votes, and published; the next is found too, and nothing is done with it.
+    let mut engine = open();
+    engine.take_effects();
+    for (round, published) in [(0, 1), (cap, 0)] {
+        for block in [BlockId([5; 32]), BlockId([6; 32])] {
+            let bytes = vote_bytes(&chain, v, 1, round, VotePhase::Prepare, block);
+            engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        }
+        let evidence = engine
+            .take_effects()
+            .iter()
+            .filter(|e| {
+                matches!(e, Effect::PublishConsensus(bytes)
+                    if matches!(ConsensusMessage::decode(bytes), Ok(ConsensusMessage::Evidence(_))))
+            })
+            .count();
+        assert_eq!(evidence, published, "round {round}");
+        assert_eq!(engine.status().evidence, EVIDENCE_CAP);
+    }
+    // Received past the cap: withheld, counted by name, and no one pays.
+    for round in cap + 1..cap + 4 {
+        let bytes = double_prevote(&chain, v, round);
+        let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        assert_eq!(judged, Propagation::Withhold);
+    }
+    assert_eq!(engine.status().refused_by.get("enough_evidence"), Some(&3));
+    assert!(engine.take_effects().is_empty());
+    assert_eq!(engine.evidence().unwrap().len(), EVIDENCE_CAP);
+
+    // Another validator's count is its own.
+    let bytes = double_prevote(&chain, other, 1);
+    let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+    assert_eq!(judged, Propagation::Forward);
+    assert_eq!(engine.evidence().unwrap().len(), EVIDENCE_CAP + 1);
+}
+
+/// D32: a validator can propose at once in every round it leads, and two ways or more in each.
+/// What that leaves at a node is bounded: no body of a round not reached is fetched, executed or
+/// recorded, and only the proposals the core keeps are remembered. Once the round is reached,
+/// the body is fetched from who relayed it.
+#[test]
+fn d32_proposals_for_rounds_not_reached_cost_no_body() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let good = verdict.block(verdict.genesis_certificate(3));
+    let relay = chain.keys[(verdict.leader + 2) % 4].peer;
+    // Each a block of its own, by its timestamp, and one the ledger would refuse.
+    let send = |verdict: &mut Verdict, round: u32, k: u64| {
+        let mut block = good.clone();
+        block.header.timestamp += k;
+        block.header.state_root = [0xEE; 32];
+        let keys = &chain.keys[verdict.leader];
+        let pre_prepare = Vote::sign(
+            &keys.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            round,
+            VotePhase::PrePrepare,
+            block.id(),
+            keys.id,
+        )
+        .unwrap();
+        let envelope = ProposalEnvelope::new(pre_prepare, None, None, block.header.clone());
+        let bytes = ConsensusMessage::Proposal(envelope.unwrap()).encode();
+        verdict
+            .engine
+            .on_consensus(NOW, relay, relay, &bytes)
+            .unwrap();
+        block.id()
+    };
+    // Every fourth round has one leader. Twenty rounds, two blocks in each.
+    let mut last = Vec::new();
+    for k in 1..=20 {
+        let round = 4 * u32::try_from(k).unwrap();
+        last = vec![
+            send(&mut verdict, round, 2 * k),
+            send(&mut verdict, round, 2 * k + 1),
+        ];
+    }
+    assert_eq!(fetches(&verdict.engine.take_effects()), vec![]);
+    assert_eq!(verdict.engine.known_proposals(), 2, "the newest round's");
+    assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
+
+    // In the round the node is in, the leader's first two are kept, and only those are fetched.
+    let mut now = Vec::new();
+    for k in 100..105 {
+        now.push(send(&mut verdict, 0, k));
+    }
+    let asked: Vec<BlockId> = fetches(&verdict.engine.take_effects())
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect();
+    assert_eq!(asked, now[..2]);
+    assert_eq!(verdict.engine.known_proposals(), 4);
+
+    // A second validator at round 80 takes the node there: now both of its blocks are fetched.
+    let voter = (verdict.leader + 3) % 4;
+    let bytes = vote_bytes(&chain, voter, 1, 80, VotePhase::Prepare, BlockId::NIL);
+    let peer = chain.keys[voter].peer;
+    verdict
+        .engine
+        .on_consensus(NOW, peer, peer, &bytes)
+        .unwrap();
+    assert_eq!(verdict.engine.status().round, Some(80));
+    let builder = chain.keys[verdict.leader].peer;
+    assert_eq!(
+        fetches(&verdict.engine.take_effects()),
+        vec![
+            (last[0], vec![relay, builder]),
+            (last[1], vec![relay, builder])
+        ]
+    );
+}
+
+// ─── Slashing (G7 · S4) ──────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_set_authority_names_the_chain_and_verifies_evidence_under_the_set() {
+    let chain = Chain::new(4, "devnet-g7-authority");
+    let authority = SetAuthority::new(chain.set.clone());
+    assert_eq!(authority.chain_spec(), Some(chain.set.spec_id()));
+    assert_eq!(
+        authority.validators(),
+        chain.keys.iter().map(|k| k.id).collect::<Vec<_>>()
+    );
+    // Two prevotes at one slot for two blocks, naming validator 1, signed with `signer`'s key.
+    let double = |signer: usize| {
+        let vote = |block: u8| {
+            Vote::sign(
+                &chain.keys[signer].vote_key(0),
+                qc_suite(),
+                NET,
+                9,
+                0,
+                VotePhase::Prepare,
+                BlockId([block; 32]),
+                chain.keys[1].id,
+            )
+            .unwrap()
+        };
+        Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap())
+    };
+    assert_eq!(authority.verify_evidence(&double(1)), Ok(()));
+    assert!(
+        authority.verify_evidence(&double(2)).is_err(),
+        "signed with another validator's key"
+    );
+}
+
+/// Whether `engine`'s ledger still holds validator `v`'s bond.
+fn holds_bond<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+    chain: &Chain,
+    v: usize,
+) -> bool {
+    let bond = chain.bond(v).expect("a bonded chain");
+    engine
+        .ledger()
+        .store()
+        .resource(&bond.commitment())
+        .unwrap()
+        .is_some()
+}
+
+/// The slashes in `engine`'s chain: each committed transaction whose proof is evidence.
+fn slashes_committed<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+) -> Vec<Transaction> {
+    (1..=engine.tip().height)
+        .flat_map(|h| engine.ledger().store().block(h).unwrap().unwrap().body)
+        .filter(|tx| matches!(tx.body.proofs[..], [LogicProof::Evidence(_)]))
+        .collect()
+}
+
+/// Asserts that `engine`'s meter reports the slashes and parameter changes its ledger holds
+/// (G7 · S9): each at the height of its block, and in `hux_slashes_total` and
+/// `hux_parameter_changes_total`. Recounted here from the blocks, by each transaction's one
+/// proof, and expected to be `(slashes, changes)`.
+fn assert_economy_metered<S: StateStore>(
+    engine: &Engine<S, hux_signer::LocalSigner>,
+    expected: (u32, u32),
+) {
+    let records = engine.meter().records();
+    let mut totals = (0, 0);
+    for height in 1..=engine.tip().height {
+        let block = engine.ledger().store().block(height).unwrap().unwrap();
+        let recount = |is: fn(&[LogicProof]) -> bool| {
+            block.body.iter().filter(|tx| is(&tx.body.proofs)).count() as u32
+        };
+        let here = (
+            recount(|p| matches!(p, [LogicProof::Evidence(_)])),
+            recount(|p| matches!(p, [LogicProof::Quorum { .. }])),
+        );
+        let cost = records
+            .iter()
+            .find(|r| r.height == height)
+            .and_then(|r| r.block.as_ref())
+            .unwrap_or_else(|| panic!("height {height} is not reported"));
+        assert_eq!((cost.slashes, cost.changes), here, "height {height}");
+        totals = (totals.0 + here.0, totals.1 + here.1);
+    }
+    assert_eq!(totals, expected);
+    let text = engine.meter().render();
+    assert!(
+        text.contains(&format!("hux_slashes_total {}\n", expected.0)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("hux_parameter_changes_total {}\n", expected.1)),
+        "{text}"
+    );
+}
+
+#[test]
+fn g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once() {
+    let chain = Arc::new(Chain::bonded(4, "devnet-g7-e2"));
+    let mut harness = Harness::memory(chain.clone());
+    harness.run_to(2);
+    // Validator 3 prevotes two blocks at the height validator 0 is in a round of: evidence there.
+    // (Between heights, messages for the next one are held, one per slot, and the second refused
+    // as a duplicate of the first: `messages_for_the_next_height_wait_for_it`.)
+    const V: usize = 3;
+    harness.run_until(100_000, |h| h.engine(0).status().round.is_some());
+    let height = harness.engine(0).tip().height + 1;
+    for block in [BlockId([5; 32]), BlockId([6; 32])] {
+        let bytes = vote_bytes(&chain, V, height, 0, VotePhase::Prepare, block);
+        harness.inject(0, V, &bytes);
+    }
+    assert_eq!(
+        harness.engine(0).status().slashes,
+        1,
+        "a slash built at once"
+    );
+    // The slash is gossiped and committed: the bond is gone on every ledger.
+    harness.run_until(2_000_000, |h| {
+        h.engines
+            .iter()
+            .flatten()
+            .all(|e| !holds_bond(e, &chain, V))
+    });
+    let tip = harness
+        .engines
+        .iter()
+        .flatten()
+        .map(|e| e.tip().height)
+        .min()
+        .unwrap();
+    assert!(agree(&harness, tip));
+    for engine in harness.engines.iter().flatten() {
+        let committed = slashes_committed(engine);
+        assert_eq!(committed.len(), 1, "one slash committed");
+        assert_eq!(
+            committed[0].body.consumed,
+            vec![chain.bond(V).unwrap().commitment()]
+        );
+        for honest in 0..3 {
+            assert!(holds_bond(engine, &chain, honest), "an honest bond burned");
+        }
+    }
+    // Every node came to keep the evidence; only validator 0 built a slash: the others found it
+    // pooled already, since a slash is published before its evidence.
+    harness.run_until(100_000, |h| {
+        h.engines.iter().flatten().all(|e| e.status().evidence == 1)
+    });
+    let built: usize = harness
+        .engines
+        .iter()
+        .flatten()
+        .map(|e| e.status().slashes)
+        .sum();
+    assert_eq!(built, 1);
+
+    // New evidence against the burned bond is kept, and makes no second slash.
+    harness.run_until(100_000, |h| h.engine(0).status().round.is_some());
+    let height = harness.engine(0).tip().height + 1;
+    for block in [BlockId([7; 32]), BlockId([8; 32])] {
+        let bytes = vote_bytes(&chain, V, height, 0, VotePhase::Prepare, block);
+        harness.inject(0, V, &bytes);
+    }
+    assert_eq!(harness.engine(0).status().evidence, 2);
+    assert_eq!(harness.engine(0).status().slashes, 1);
+    harness.run_to(tip + 2);
+    assert!(agree(&harness, tip + 2));
+    for engine in harness.engines.iter().flatten() {
+        assert_economy_metered(engine, (1, 0));
+    }
+}
+
+#[test]
+fn evidence_on_an_unbonded_chain_slashes_nothing() {
+    // Every chain made before G7 is unbonded: evidence is kept and published as it was, and
+    // nothing more.
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let v = verdict.leader;
+    for block in [BlockId([5; 32]), BlockId([6; 32])] {
+        let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, block);
+        let peer = chain.keys[v].peer;
+        verdict
+            .engine
+            .on_consensus(NOW, peer, peer, &bytes)
+            .unwrap();
+    }
+    assert_eq!(verdict.engine.status().evidence, 1);
+    assert_eq!(verdict.engine.status().slashes, 0);
+    assert!(
+        !verdict
+            .engine
+            .take_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::PublishTransaction(_)))
+    );
+}
+
+#[test]
+fn g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed() {
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-e3"));
+    let chain = verdict.chain.clone();
+    let leader = &chain.keys[verdict.leader];
+    // Block 1 with genesis's stamp repeated: its counter does not follow its parent's.
+    let mut block = verdict.block(verdict.genesis_certificate(3));
+    block.header.causal_stamp = verdict.ledger.tip().unwrap().unwrap().causal_stamp;
+    verdict.propose(&block);
+    verdict
+        .engine
+        .on_block(NOW, Some(leader.peer), block.id(), Some(block.clone()))
+        .unwrap();
+    let effects = verdict.engine.take_effects();
+    assert_eq!(Verdict::prevote(&effects), Some(BlockId::NIL));
+
+    // Evidence against the leader, from the PrePrepare, the header and the tip's header alone.
+    let kept = verdict.engine.evidence().unwrap();
+    assert_eq!(kept.len(), 1);
+    let Evidence::CausalRegression(regression) = &kept[0] else {
+        panic!("not a causal regression: {:?}", kept[0]);
+    };
+    assert_eq!(regression.offender(), leader.id);
+    assert_eq!(regression.header(), &block.header);
+    assert!(
+        effects.iter().any(|e| matches!(e,
+        Effect::PublishConsensus(bytes)
+            if ConsensusMessage::decode(bytes) == Ok(ConsensusMessage::Evidence(kept[0].clone()))))
+    );
+    // And a slash of the leader's bond, admitted and published.
+    let slash = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(bytes).unwrap()),
+            _ => None,
+        })
+        .expect("a slash published");
+    assert_eq!(
+        slash.body.consumed,
+        vec![chain.bond(verdict.leader).unwrap().commitment()]
+    );
+    assert_eq!(
+        slash.body.proofs,
+        vec![LogicProof::Evidence(Box::new(kept[0].clone()))]
+    );
+    assert_eq!(verdict.engine.status().slashes, 1);
+    assert_eq!(verdict.engine.status().mempool, 1);
+    // It is still an invalid proposal, recorded with why (D34).
+    let records = verdict.engine.invalid_proposals().unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].reason.starts_with("the ledger"),
+        "{}",
+        records[0].reason
+    );
+}
+
+#[test]
+fn received_evidence_is_slashed_by_a_node_that_never_saw_the_offence() {
+    // Evidence gossiped to a node that saw neither vote: it keeps it and slashes, once, as the
+    // node that found it would. (In the cluster this path is redundant with the finder's, so
+    // only here does it decide anything.)
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-received"));
+    let chain = verdict.chain.clone();
+    let v = verdict.leader;
+    let vote = |block: u8| {
+        let k = &chain.keys[v];
+        Vote::sign(
+            &k.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            0,
+            VotePhase::Prepare,
+            BlockId([block; 32]),
+            k.id,
+        )
+        .unwrap()
+    };
+    // At the engine's height: evidence far outside its window is not taken, as any message.
+    let evidence = Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap());
+    let bytes = ConsensusMessage::Evidence(evidence.clone()).encode();
+    // Relayed by another validator, not the offender.
+    let relay = chain.keys[(v + 2) % 4].peer;
+    for _ in 0..2 {
+        verdict
+            .engine
+            .on_consensus(NOW, relay, relay, &bytes)
+            .unwrap();
+    }
+    assert_eq!(verdict.engine.evidence().unwrap(), vec![evidence.clone()]);
+    assert_eq!(
+        verdict.engine.status().slashes,
+        1,
+        "once, though it came twice"
+    );
+    let slashes: Vec<Transaction> = verdict
+        .engine
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(&bytes).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(
+        slashes[0].body.consumed,
+        vec![chain.bond(v).unwrap().commitment()]
+    );
+    assert_eq!(
+        slashes[0].body.proofs,
+        vec![LogicProof::Evidence(Box::new(evidence))]
+    );
+}
+
+#[test]
+fn evidence_kept_before_a_restart_is_slashed_on_opening() {
+    // A node that kept evidence and stopped before its slash was committed slashes again when
+    // it opens: the slash is rebuilt from the consensus store, not lost with the mempool.
+    let chain = Arc::new(Chain::bonded(4, "devnet-g7-reopen"));
+    let v = 2;
+    let me = (v + 1) % 4;
+    let k = &chain.keys[v];
+    let vote = |block: u8| {
+        Vote::sign(
+            &k.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            0,
+            VotePhase::Prepare,
+            BlockId([block; 32]),
+            k.id,
+        )
+        .unwrap()
+    };
+    let evidence = Evidence::DoubleSign(DoubleSign::new(vote(1), vote(2)).unwrap());
+    let mut store = chain.memory_store();
+    assert!(store.save_evidence(&evidence).unwrap());
+    let dir = TempDir::new("reopen");
+    let mut engine = Engine::open(
+        chain.config(me, common::FAST),
+        memory_ledger(),
+        chain.signer(me, dir.path()),
+        store,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(engine.status().evidence, 1);
+    assert_eq!(engine.status().slashes, 1);
+    assert_eq!(engine.status().mempool, 1);
+    let slash = engine
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::PublishTransaction(bytes) => Some(Transaction::decode(&bytes).unwrap()),
+            _ => None,
+        })
+        .expect("the slash published on opening");
+    assert_eq!(
+        slash.body.consumed,
+        vec![chain.bond(v).unwrap().commitment()]
+    );
+}
+
+#[test]
+fn a_block_refused_for_another_reason_convicts_no_one() {
+    // A wrong state root is an invalid proposal, not evidence: nothing to slash for.
+    let mut verdict = Verdict::on(Chain::bonded(4, "devnet-g7-no-conviction"));
+    let mut block = verdict.block(verdict.genesis_certificate(3));
+    block.header.state_root = [0xEE; 32];
+    verdict.propose(&block);
+    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId::NIL));
+    assert_eq!(verdict.engine.invalid_proposals().unwrap().len(), 1);
+    assert_eq!(verdict.engine.status().evidence, 0);
+    assert_eq!(verdict.engine.status().slashes, 0);
+}
+
+// ─── G7 · S5: parameters ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_set_authority_gives_each_validator_its_registered_transaction_key() {
+    let chain = Chain::governed(4, "devnet-g7-keys");
+    let authority = SetAuthority::new(chain.set.clone());
+    for keys in &chain.keys {
+        assert_eq!(
+            authority.transaction_key(&keys.id),
+            Some(keys.tx_key().public_key()),
+            "the key the registration binds, and the one the validator holds"
+        );
+        assert_ne!(
+            authority.transaction_key(&keys.id),
+            Some(keys.vote_key(0).public_key()),
+            "never a vote key"
+        );
+    }
+    assert_eq!(authority.transaction_key(&ValidatorId([0xEE; 32])), None);
+    // `hux-state` cannot depend on consensus, so it keeps its own quorum: the same one, for
+    // every set size a chain spec admits.
+    for n in 1..=hux_types::consensus::MAX_VALIDATORS {
+        assert_eq!(quorum(n), hux_consensus::set::quorum(n), "n = {n}");
+    }
+    assert_eq!(quorum(chain.n()), chain.set.quorum());
+}
+
+#[test]
+fn g7_e4_a_parameter_change_is_committed_everywhere_and_binds_the_next_block() {
+    let chain = Arc::new(Chain::governed(4, "devnet-g7-e4"));
+    let mut harness = Harness::memory(chain.clone());
+    harness.run_to(1);
+    // Validators 0, 1 and 2, a quorum of four, raise the price from 0 to 1: every payment here,
+    // which burns nothing, is underpaid under it.
+    let raised = Parameters {
+        gas_price: 1,
+        ..params().governed()
+    };
+    let keys: Vec<_> = (0..3).map(|i| chain.keys[i].tx_key()).collect();
+    let signers: Vec<_> = (0..3).map(|i| (chain.keys[i].id, &keys[i])).collect();
+    let change =
+        builder::change_parameters(NET, chain.parameters().unwrap(), &raised, &signers).unwrap();
+    // Submitted together, so pooled together everywhere: whoever proposes next includes both,
+    // and the payment is valid there, in the block of inclusion, under the old price.
+    let free = payment(0);
+    harness.submit(0, &change);
+    harness.submit(1, &free);
+    harness.run_until(2_000_000, |h| {
+        h.engines
+            .iter()
+            .flatten()
+            .all(|e| e.ledger().parameters().unwrap().gas_price == 1)
+    });
+    let engine = harness.engine(0);
+    let included = (1..=engine.tip().height)
+        .find(|&h| {
+            let block = engine.ledger().store().block(h).unwrap().unwrap();
+            block.body.iter().any(|tx| tx.id() == change.id())
+        })
+        .expect("the change committed");
+    let block = engine.ledger().store().block(included).unwrap().unwrap();
+    assert!(
+        block.body.iter().any(|tx| tx.id() == free.id()),
+        "the payment beside the change, under the old price"
+    );
+    // From the next block on, every node judges under the new price: the same payment, from
+    // another coin, is refused by every pool, and the chain goes on without it.
+    let late = payment(1);
+    for i in 0..chain.n() {
+        assert!(
+            matches!(
+                harness.engine_mut(i).submit(late.encode()),
+                Err(Refusal::Invalid(StfError::Invalid(
+                    InvalidTx::Underpaid { .. }
+                )))
+            ),
+            "validator {i} admitted an underpaid transfer"
+        );
+    }
+    harness.run_to(included + 2);
+    assert!(agree(&harness, included + 2));
+    for engine in harness.engines.iter().flatten() {
+        assert_eq!(
+            engine.ledger().parameters().unwrap(),
+            params().governed_by(&raised)
+        );
+        assert_economy_metered(engine, (0, 1));
+    }
+}
+
 // ─── D20's replay ────────────────────────────────────────────────────────────────────────────
 
 const GOLDEN: &str = "tests/golden/node_replay_v1.txt";
@@ -1204,5 +2391,279 @@ fn d20_a_64_height_chain_over_real_ledgers_is_pinned() {
         text == pinned,
         "the chain moved: what is committed, or when, changed. If deliberate, re-pin with \
          HUX_WRITE_GOLDEN=1 and say why in the commit.\n--- pinned\n{pinned}\n--- now\n{text}"
+    );
+}
+
+// ─── G7 · S7: a signer that does not answer ─────────────────────────────────────────────────
+
+/// A signer that can be switched off: then every call is `Unavailable`, as a signer process
+/// restarting is. With `signs` off, only signing is: what a signer lost mid-height looks like
+/// once the height has started. `wrong` makes every vote request answer `WrongStore` instead.
+struct Switch {
+    inner: hux_signer::LocalSigner,
+    up: Arc<std::sync::atomic::AtomicBool>,
+    signs: Arc<std::sync::atomic::AtomicBool>,
+    wrong: bool,
+}
+
+impl Switch {
+    /// Validator `i`'s signer on a log in `dir`, answering every call until switched off.
+    fn new(chain: &Chain, i: usize, dir: &std::path::Path) -> Switch {
+        Switch {
+            inner: chain.signer(i, dir),
+            up: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            signs: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            wrong: false,
+        }
+    }
+}
+
+impl hux_signer::VoteSigner for Switch {
+    fn sign(
+        &mut self,
+        slot: hux_signer::Slot,
+        block_id: BlockId,
+    ) -> Result<Vote, hux_signer::SignerError> {
+        if self.wrong {
+            return Err(hux_signer::SignerError::WrongStore(
+                "another validator".into(),
+            ));
+        }
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst)
+            || !self.signs.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(hux_signer::SignerError::Unavailable("switched off".into()));
+        }
+        self.inner.sign(slot, block_id)
+    }
+
+    fn signed_at(&self, height: u64) -> Result<Vec<Vote>, hux_signer::SignerError> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(hux_signer::SignerError::Unavailable("switched off".into()));
+        }
+        self.inner.signed_at(height)
+    }
+}
+
+/// One engine alone on virtual time: its effects go nowhere (a validator alone needs no one).
+struct Alone {
+    engine: Engine<hux_state::store::memory::MemoryStore, Switch>,
+    clock: Duration,
+}
+
+impl Alone {
+    /// A one-validator chain's engine on `signer`, at virtual time zero.
+    fn open(chain: &Chain, signer: Switch) -> Alone {
+        let start = Now {
+            mono: Duration::ZERO,
+            wall_ms: common::GENESIS_MS,
+        };
+        let engine = Engine::open(
+            chain.config(0, common::FAST),
+            memory_ledger(),
+            signer,
+            chain.memory_store(),
+            start,
+        )
+        .unwrap();
+        Alone {
+            engine,
+            clock: Duration::ZERO,
+        }
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            mono: self.clock,
+            wall_ms: common::GENESIS_MS + u64::try_from(self.clock.as_millis()).unwrap(),
+        }
+    }
+
+    /// Runs the engine's timers until `done` holds, or until `limit` of virtual time has
+    /// passed. Whether `done` held. Every tick must succeed, the engine never faulting here, and
+    /// leave the next deadline in the future.
+    fn run_until(&mut self, limit: Duration, done: impl Fn(&hux_node::Status) -> bool) -> bool {
+        let end = self.clock + limit;
+        loop {
+            if done(&self.engine.status()) {
+                return true;
+            }
+            let next = self.engine.next_deadline();
+            if next > end {
+                self.clock = end;
+                return done(&self.engine.status());
+            }
+            self.clock = self.clock.max(next);
+            let now = self.now();
+            self.engine.tick(now).expect("the engine faulted");
+            self.engine.take_effects();
+            // Every deadline due was served: one still due would make a driver spin.
+            assert!(
+                self.engine.next_deadline() > self.clock,
+                "the engine's next deadline is not after {:?}",
+                self.clock
+            );
+        }
+    }
+}
+
+#[test]
+fn g7_s7_an_unreachable_signer_costs_votes_not_the_engine() {
+    let chain = Chain::new(1, "devnet-s7-switch");
+    let dir = TempDir::new("s7-switch");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let up = signer.up.clone();
+    let mut alone = Alone::open(&chain, signer);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+
+    // Alone, a validator decides a height in the tick that starts it, so between ticks it is
+    // always between heights: the next height waits for its start, which asks the signer what
+    // it signed there.
+    assert_eq!(alone.engine.status().round, None);
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stalled = alone.engine.status().tip.height;
+    let before = alone.engine.status().signer_unreachable;
+
+    // Five seconds without an answer: every tick succeeds (`run_until` says so), no block is
+    // decided, the engine always holds a retry within `SIGNER_RETRY`, and the retries count.
+    let retry = hux_node::engine::SIGNER_RETRY;
+    for _ in 0..20 {
+        assert!(
+            !alone.run_until(retry, |s| s.tip.height > stalled),
+            "a block without a signer"
+        );
+        assert!(
+            alone.engine.next_deadline() <= alone.clock + retry,
+            "no retry pending at {:?}: next {:?}",
+            alone.clock,
+            alone.engine.next_deadline()
+        );
+    }
+    let status = alone.engine.status();
+    assert_eq!(
+        status.round, None,
+        "a height started without the signer's memory of it"
+    );
+    let retries = status.signer_unreachable - before;
+    assert!(
+        retries >= 20,
+        "{retries} unanswered requests in 20 retry periods of {retry:?}"
+    );
+
+    // Answered again: a block within two retries, and the chain goes on.
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(alone.run_until(retry * 2, |s| s.tip.height > stalled));
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= stalled + 3));
+    let status = alone.engine.status();
+    assert_eq!(status.unsigned, 0, "nothing was refused");
+    assert_eq!(
+        status.signer_unreachable,
+        before + retries,
+        "counted only while away"
+    );
+}
+
+#[test]
+fn g7_s7_a_signer_lost_mid_height_costs_its_votes_not_the_engine() {
+    // The signer answers what it signed, so the height starts, and then signs nothing: the
+    // signer lost after the height began. Alone, the validator's own votes are its quorum, and
+    // no round times out before a quorum of votes is seen: skipped for good, its proposal would
+    // leave the height waiting forever. So the engine asks again, every `SIGNER_RETRY`.
+    let chain = Chain::new(1, "devnet-s7-mid");
+    let dir = TempDir::new("s7-mid");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let signs = signer.signs.clone();
+    let mut alone = Alone::open(&chain, signer);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+    signs.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stalled = alone.engine.status().tip.height;
+
+    // The height starts (the signer answered `signed_at`), and then waits.
+    assert!(
+        alone.run_until(Duration::from_secs(5), |s| s.round.is_some()),
+        "the height never started"
+    );
+    let before = alone.engine.status().signer_unreachable;
+    let retry = hux_node::engine::SIGNER_RETRY;
+    for _ in 0..20 {
+        assert!(
+            !alone.run_until(retry, |s| s.tip.height > stalled),
+            "a block without a vote"
+        );
+        assert!(
+            alone.engine.next_deadline() <= alone.clock + retry,
+            "no retry pending at {:?}",
+            alone.clock
+        );
+    }
+    let status = alone.engine.status();
+    assert_eq!(status.round, Some(0), "the round waits for its votes");
+    assert!(
+        status.signer_unreachable - before >= 20,
+        "{} unanswered requests in 20 retry periods",
+        status.signer_unreachable - before
+    );
+    assert_eq!(status.unsigned, 0, "an absence is not a refusal");
+
+    // Signing again: the proposal asked for again is signed, and the height decided, within two
+    // retries, still in round 0; then the chain goes on.
+    signs.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        alone.run_until(retry * 2, |s| s.tip.height > stalled),
+        "never asked again"
+    );
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= stalled + 3));
+}
+
+#[test]
+fn g7_s7_a_signer_down_at_the_first_start_is_waited_for() {
+    // Down from the first instant: the engine opens (an absence is not a fault), but neither the
+    // genesis `Commit` vote nor the first height's start is answered. Block 1 carries genesis's
+    // certificate, which needs that vote: alone, nothing can be built until it is signed.
+    let chain = Chain::new(1, "devnet-s7-first");
+    let dir = TempDir::new("s7-first");
+    let signer = Switch::new(&chain, 0, dir.path());
+    let up = signer.up.clone();
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut alone = Alone::open(&chain, signer);
+    assert!(!alone.run_until(Duration::from_secs(5), |s| s.tip.height > 0));
+    let status = alone.engine.status();
+    assert!(!status.certified, "genesis certified without its vote");
+    assert!(status.signer_unreachable >= 20, "{status:?}");
+
+    // Up: the genesis vote asked for again is signed, and the chain begins.
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(alone.run_until(Duration::from_secs(30), |s| s.tip.height >= 3));
+}
+
+#[test]
+fn a_signer_for_another_validator_stops_the_engine() {
+    let chain = Chain::new(1, "devnet-s7-wrong");
+    let dir = TempDir::new("s7-wrong");
+    let signer = Switch {
+        wrong: true,
+        ..Switch::new(&chain, 0, dir.path())
+    };
+    let start = Now {
+        mono: Duration::ZERO,
+        wall_ms: common::GENESIS_MS,
+    };
+    // The genesis vote is the first thing asked: a signer for another validator is not an
+    // absence to wait out, and the engine does not open.
+    let opened = Engine::open(
+        chain.config(0, common::FAST),
+        memory_ledger(),
+        signer,
+        chain.memory_store(),
+        start,
+    );
+    assert!(
+        matches!(
+            opened,
+            Err(hux_node::EngineError::Signer(
+                hux_signer::SignerError::WrongStore(_)
+            ))
+        ),
+        "{opened:?}"
     );
 }

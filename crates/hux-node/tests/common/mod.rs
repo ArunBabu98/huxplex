@@ -5,8 +5,15 @@
 #![allow(dead_code)]
 
 pub mod adversary;
+pub mod devnet;
 pub mod live;
+pub mod load;
 pub mod observer;
+pub mod watch;
+
+/// The tests' RV64IM assembler, `hux-vm`'s own: for the soak's program (G7 · S13).
+#[path = "../../../hux-vm/tests/common/asm.rs"]
+pub mod asm;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -28,19 +35,22 @@ use hux_crypto::{
     suite::{AlgoSuite, SigRole, SuiteVersion},
 };
 use hux_network::{peer::PeerId, peers::Offence};
-use hux_node::{Caps, ConsensusStore, Effect, Engine, EngineConfig, Now, Timeouts};
+use hux_node::{
+    Caps, ConsensusStore, Effect, Engine, EngineConfig, Now, Timeouts, authority::SetAuthority,
+};
 use hux_signer::{LocalSigner, SignerError, keygen};
 use hux_state::{
     builder,
+    fee::hux_label,
     ledger::{GenesisConfig, Ledger},
-    logic::owned_resource,
-    params::LedgerParams,
+    logic::{bond, bond_validator, is_parameters, owned_resource, parameters_resource},
+    params::{LedgerParams, Parameters},
     store::{StateStore, memory::MemoryStore},
 };
 use hux_types::{
     codec::Codec,
     consensus::{
-        BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec, Hash32,
+        Block, BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec, Hash32,
         MAX_COMMITTED_BATCH, RegistrationTerms, Resource, Transaction, ValidatorId,
         ValidatorRegistration,
     },
@@ -53,10 +63,20 @@ pub const EPOCH_HEIGHTS: u64 = 1_000;
 pub const EPOCHS: u64 = 2;
 /// The genesis wall clock: the harness's virtual time starts here.
 pub const GENESIS_MS: u64 = 1_800_000_000_000;
+/// A test label, named before G7 gave HUX a label of its own: not the fee asset
+/// (`hux_state::fee::hux_label`), so it is held to exact balance like any other label.
 const HUX: Hash32 = [0xA1; 32];
 /// Coin owners, each given `COINS` genesis coins of 10.
 pub const OWNERS: u8 = 8;
 pub const COINS: u64 = 8;
+/// Each validator's bond on a [`Chain::bonded`] chain (G7 · S4). The devnet's `gas_price` and
+/// `min_bond` are 0, so any bond is enough; this one is distinct from every coin's quantity.
+pub const BOND: u128 = 1_000_000;
+/// Each fee coin on a [`Chain::economy`] chain: HUX, the fee asset, unlike [`coin`]'s label, so
+/// a payment of one can pay its fee (G7 · S6). Distinct from [`BOND`] and every coin.
+pub const FEE_COIN: u128 = 500_000;
+/// Fee coins per owner on a [`Chain::economy`] chain.
+pub const FEE_COINS: u64 = 4;
 
 /// Timeouts short enough for tests, in the devnet's proportions.
 pub const FAST: Timeouts = Timeouts {
@@ -103,6 +123,11 @@ impl Keys {
             chain: chain.clone(),
             epoch_heights,
             transport: peer.id,
+            tx_suite: AlgoSuite::new(SigRole::Transaction, SuiteVersion::V1),
+            tx_key: keygen::transaction_keypair(&keygen::transaction_seed(&master, 0).unwrap())
+                .unwrap()
+                .public_key()
+                .clone(),
             vote_suite: qc_suite(),
             vote_keys: keygen::vote_public_keys(&master, 0, epochs).unwrap(),
         };
@@ -153,6 +178,12 @@ impl Keys {
     /// The vote keypair for `epoch`: what an adversary holding its keys signs with directly.
     pub fn vote_key(&self, epoch: u64) -> Keypair {
         keygen::vote_keypair(&keygen::vote_seed(&self.master, 0, epoch).unwrap()).unwrap()
+    }
+
+    /// The `Transaction` keypair the registration binds (`tx_key`): what the validator signs a
+    /// parameter change with (G7 · S5).
+    pub fn tx_key(&self) -> Keypair {
+        keygen::transaction_keypair(&keygen::transaction_seed(&self.master, 0).unwrap()).unwrap()
     }
 }
 
@@ -234,6 +265,73 @@ impl Chain {
         }
     }
 
+    /// As [`Chain::new`], with each validator bonded at genesis with [`BOND`] HUX under the
+    /// stake logic (G7 · S4, ADR-0027 §3): a chain whose evidence burns stake. Every chain made
+    /// before G7, and every pinned one, stays unbonded.
+    pub fn bonded(n: u8, name: &str) -> Chain {
+        let mut chain = Self::new(n, name);
+        let bonds: Vec<Resource> = chain
+            .keys
+            .iter()
+            .map(|k| bond(tx_suite(), k.id, BOND, 0))
+            .collect();
+        chain.genesis.allocations.extend(bonds);
+        chain
+    }
+
+    /// As [`Chain::new`], keeping its parameters in state from genesis, at [`params`]'s values
+    /// (G7 · S5, ADR-0027 §4): a chain whose validators can change them by a quorum. Every chain
+    /// made before, and every pinned one, keeps none.
+    pub fn governed(n: u8, name: &str) -> Chain {
+        let mut chain = Self::new(n, name);
+        chain
+            .genesis
+            .allocations
+            .push(parameters_resource(tx_suite(), &params().governed(), 0));
+        chain
+    }
+
+    /// The economy's chain (G7 · S6): bonded as [`Chain::bonded`] is; governed as
+    /// [`Chain::governed`] is, but its parameters pricing gas at `gas_price` from genesis; and each
+    /// owner given [`FEE_COINS`] fee coins ([`fee_coin`]), so its payments can pay their fees
+    /// ([`pay_fee`]). A chain that pays fees, slashes and changes its parameters.
+    pub fn economy(n: u8, name: &str, gas_price: u64) -> Chain {
+        let mut chain = Self::bonded(n, name);
+        chain
+            .genesis
+            .allocations
+            .push(parameters_resource(tx_suite(), &priced(gas_price), 0));
+        chain
+            .genesis
+            .allocations
+            .extend((1..=OWNERS).flat_map(|o| (0..FEE_COINS).map(move |i| fee_coin(o, i))));
+        chain
+    }
+
+    /// The parameters resource genesis allocates, if the chain is governed.
+    pub fn parameters(&self) -> Option<&Resource> {
+        self.genesis.allocations.iter().find(|r| is_parameters(r))
+    }
+
+    /// Validator `i`'s bond, if the chain is bonded.
+    pub fn bond(&self, i: usize) -> Option<&Resource> {
+        let id = self.keys[i].id;
+        self.genesis
+            .allocations
+            .iter()
+            .find(|r| bond_validator(r) == Some(id))
+    }
+
+    /// An in-memory ledger at this chain's genesis, under its validator set as an engine's is:
+    /// for a test that builds or judges blocks itself. A bonded genesis needs the set, since
+    /// only a validator's bond is valid in one (G7 · S4).
+    pub fn genesis_ledger(&self) -> Ledger<MemoryStore> {
+        let mut ledger = memory_ledger();
+        ledger.set_authority(Arc::new(SetAuthority::new(self.set.clone())));
+        ledger.init_genesis(&self.genesis).unwrap();
+        ledger
+    }
+
     pub fn n(&self) -> usize {
         self.keys.len()
     }
@@ -309,6 +407,79 @@ pub fn pay(o: u8, i: u64) -> Transaction {
     .unwrap()
 }
 
+/// [`pay`] with its witness made by the next owner's key instead of the coin's owner's: a
+/// transaction whose own signature does not verify, at any tip where the coin is live (G7 D23).
+pub fn forged_pay(o: u8, i: u64) -> Transaction {
+    let to = o % OWNERS + 1;
+    builder::transfer(
+        tx_suite(),
+        NET,
+        &[coin(o, i)],
+        &[&owner_key(to)],
+        vec![owned(&owner_key(to), 10, 10_000 + u64::from(o) * 100 + i)],
+    )
+    .unwrap()
+}
+
+/// [`pay`]'s coin paid again, to its own owner: a double spend that conflicts with [`pay`].
+pub fn pay_again(o: u8, i: u64) -> Transaction {
+    builder::transfer(
+        tx_suite(),
+        NET,
+        &[coin(o, i)],
+        &[&owner_key(o)],
+        vec![owned(&owner_key(o), 10, 20_000 + u64::from(o) * 100 + i)],
+    )
+    .unwrap()
+}
+
+/// The governed parameters at [`params`]'s values, but pricing gas at `gas_price`.
+pub fn priced(gas_price: u64) -> Parameters {
+    Parameters {
+        gas_price,
+        ..params().governed()
+    }
+}
+
+/// Owner `o`'s `i`-th fee coin on a [`Chain::economy`] chain: [`FEE_COIN`] HUX.
+pub fn fee_coin(o: u8, i: u64) -> Resource {
+    let nonce = 50_000 + u64::from(o) * 100 + i;
+    owned_resource(
+        tx_suite(),
+        owner_key(o).public_key(),
+        hux_label(),
+        FEE_COIN,
+        nonce,
+    )
+}
+
+/// Owner `o` pays its `i`-th fee coin to the next owner under a gas price of `gas_price`: all of
+/// the coin but the fee, which burns (G7 · S3, D2). [`builder::paying`] finds the burn, so the
+/// payment pays exactly its own fee; its burn is [`FEE_COIN`] less its one output's quantity.
+/// Independent of every other `pay_fee` of another coin.
+pub fn pay_fee(o: u8, i: u64, gas_price: u64) -> Transaction {
+    let to = owner_key(o % OWNERS + 1);
+    let nonce = 60_000 + u64::from(o) * 100 + i;
+    let under = params().governed_by(&priced(gas_price));
+    builder::paying(&under, |burn| {
+        let left = FEE_COIN.checked_sub(burn).expect("a fee coin pays its fee");
+        builder::transfer(
+            tx_suite(),
+            NET,
+            &[fee_coin(o, i)],
+            &[&owner_key(o)],
+            vec![owned_resource(
+                tx_suite(),
+                to.public_key(),
+                hux_label(),
+                left,
+                nonce,
+            )],
+        )
+    })
+    .unwrap()
+}
+
 /// The `k`-th of the `OWNERS × COINS` independent payments.
 pub fn payment(k: u64) -> Transaction {
     pay((k % u64::from(OWNERS)) as u8 + 1, k / u64::from(OWNERS))
@@ -360,6 +531,9 @@ pub enum Delivery {
     NoBlock(hux_types::consensus::BlockId),
 }
 
+/// What a validator does to a copy of a block before handing it over.
+pub type Damage = fn(&mut Block);
+
 /// Engines over an in-process bus on virtual time: every message is delivered in the order it
 /// was sent, at once; time advances only to the next deadline when nothing is in flight. Single
 /// threaded and seedless, so a run is the same run every time and on every architecture.
@@ -371,6 +545,8 @@ pub struct Harness<S: StateStore> {
     queue: VecDeque<(usize, usize, Delivery)>,
     /// `(to, from)` pairs whose messages are dropped.
     pub cut: Vec<(usize, usize)>,
+    /// A validator that hands over damaged copies of blocks: who, to whom, and the damage.
+    pub damage: Option<(usize, usize, Damage)>,
     /// Offences reported, by the reporter's index.
     pub penalties: Vec<(usize, PeerId, Offence)>,
     /// What each validator published on the consensus topic, by index.
@@ -464,7 +640,14 @@ impl<S: StateStore> Harness<S> {
                                 .as_ref()?
                                 .answer(&BlockRequest::GetBlock(block))
                             {
-                                BlockResponse::Block(Some(b)) => Some((j, *b)),
+                                BlockResponse::Block(Some(mut b)) => {
+                                    if let Some((server, victim, damage)) = self.damage
+                                        && (server, victim) == (j, i)
+                                    {
+                                        damage(&mut b);
+                                    }
+                                    Some((j, *b))
+                                }
                                 _ => None,
                             }
                         });
@@ -537,7 +720,7 @@ impl<S: StateStore> Harness<S> {
                         engine.on_consensus(now, peer, peer, &bytes).unwrap();
                     }
                     Delivery::Transaction(bytes) => {
-                        let _ = engine.on_transaction(&bytes);
+                        engine.on_transaction(peer, &bytes);
                     }
                     Delivery::Block(id, block) => {
                         engine.on_block(now, Some(peer), id, Some(*block)).unwrap();
@@ -602,6 +785,17 @@ impl<S: StateStore> Harness<S> {
         });
     }
 
+    /// Delivers consensus `bytes` to validator `i` now, as sent by validator `from`, ahead of
+    /// anything in flight: a test's own message (a forged vote, an adversary's proposal).
+    pub fn inject(&mut self, i: usize, from: usize, bytes: &[u8]) {
+        let now = self.now();
+        let peer = self.chain.keys[from].peer;
+        self.engine_mut(i)
+            .on_consensus(now, peer, peer, bytes)
+            .unwrap();
+        self.drain(i);
+    }
+
     /// Submits `tx` to validator `i`.
     pub fn submit(&mut self, i: usize, tx: &Transaction) {
         self.engine_mut(i).submit(tx.encode()).unwrap();
@@ -621,6 +815,7 @@ impl<S: StateStore> Harness<S> {
             clock: Duration::ZERO,
             queue: VecDeque::new(),
             cut: Vec::new(),
+            damage: None,
             penalties: Vec::new(),
         }
     }

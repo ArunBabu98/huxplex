@@ -9,7 +9,10 @@
 //! |---|---|---|
 //! | a `Prepare` relabelled `Commit` | `BadSignature` | `g6_t4_a_prepare_replayed_as_a_commit_is_refused` |
 //! | into another height, inside the window | `BadSignature` | `g6_t4_a_vote_replayed_into_another_height_is_refused` |
-//! | into a height outside the window | `OutsideWindow` | the same |
+//! | into a height below the window | `OutsideWindow`, unverified | the same |
+//! | above the window: a message its validator signed | `Ahead`, naming it, each time it comes | `above_the_window_only_a_signed_message_says_its_signer_is_ahead` |
+//! | above the window: a forged or misaddressed one (G7 D30) | as inside it, never `Ahead` | the same |
+//! | a height at the end of `u64` | by name, no overflow | `a_height_at_the_end_of_the_range_is_refused_by_name` |
 //! | into another round | `BadSignature` | `g6_t4_a_vote_replayed_into_another_round_is_refused` |
 //! | from another network | `BadSignature` | `g6_t4_a_vote_from_another_network_is_refused` |
 //! | into another epoch | `BadSignature`, or `NoKeyForEpoch` past the last | `g6_t4_a_vote_replayed_into_another_epoch_is_refused` |
@@ -22,6 +25,8 @@
 //! | a fresh block built by another | `WrongProposer` | the same |
 //! | a bad proof-of-lock | `Proposal(…)` | the same |
 //! | forged or future evidence | `Evidence(…)`, `OutsideWindow`, `NotMember` | `evidence_is_checked_by_its_signatures` |
+//! | evidence for a slot held, or against a validator at the cap (G7 D32) | `Duplicate`, `EnoughEvidence` | `d32_evidence_is_taken_once_for_a_slot`, `d32_evidence_against_one_validator_is_capped` |
+//! | causal-regression evidence: passes once, on its proposer's signature (G7 · S2) | `Duplicate`, `Evidence(PrePrepare(…))` | `a_causal_regression_passes_once_on_its_proposers_signature` |
 //!
 //! `WrongSuite` cannot be reached with today's registry: v1 has one `QuorumCert` suite, and a vote
 //! under any other does not decode.
@@ -30,7 +35,8 @@ mod common;
 
 use common::*;
 use hux_consensus::{
-    Checked, Core, Input, Memory, Output, Pipeline, ProposalRefusal, QcRefusal, Refusal,
+    Checked, Core, EVIDENCE_CAP, EvidenceRefusal, Input, Memory, Output, Pipeline, ProposalRefusal,
+    QcRefusal, Refusal,
 };
 use hux_crypto::{
     context::Network,
@@ -41,8 +47,8 @@ use hux_crypto::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        BlockHeader, BlockId, CausalStamp, ConsensusMessage, DoubleSign, Evidence,
-        ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
+        BlockHeader, BlockId, CausalRegression, CausalStamp, ConsensusMessage, DoubleSign,
+        Evidence, ProposalEnvelope, QuorumCertificate, ValidatorId, Vote, VotePhase,
     },
 };
 
@@ -151,16 +157,91 @@ fn g6_t4_a_vote_replayed_into_another_height_is_refused() {
             "inside the window, at {height}"
         );
     }
-    // The window is current − 1 ..= current + 1; past it nothing is verified at all.
-    for height in [H - 2, H + 2] {
+    // The window is current − 1 ..= current + 1; below it nothing is verified at all. Above it,
+    // see `above_the_window_only_a_signed_message_says_its_signer_is_ahead`.
+    let mut below = signed(1, H, 0, PREVOTE, A);
+    below.height = H - 2;
+    for vote in [below, signed(1, H - 2, 0, PREVOTE, A)] {
         assert_eq!(
-            refused(&mut p, H, bytes(signed(1, height, 0, PREVOTE, A))),
-            Refusal::OutsideWindow { height, current: H }
+            refused(&mut p, H, bytes(vote)),
+            Refusal::OutsideWindow {
+                height: H - 2,
+                current: H
+            }
         );
     }
     for height in [H - 1, H + 1] {
         assert!(p.check(H, &bytes(signed(2, height, 0, PREVOTE, A))).is_ok());
     }
+}
+
+/// A node that takes a message for proof that it is behind stops to sync, so `Ahead` must mean
+/// that a validator signed it (G7 · S14, D30).
+#[test]
+fn above_the_window_only_a_signed_message_says_its_signer_is_ahead() {
+    let mut p = pipeline();
+    let ahead = |voter, height| Refusal::Ahead {
+        voter: v(voter),
+        height,
+        current: H,
+    };
+    for height in [H + 2, H + 3, EPOCH + 5] {
+        // Anyone can write a member's name and a height; only the member can sign them.
+        let mut forged = signed(1, H, 0, PREVOTE, A);
+        forged.height = height;
+        assert_eq!(
+            refused(&mut p, H, bytes(forged)),
+            Refusal::BadSignature { voter: v(1) }
+        );
+        let genuine = bytes(signed(1, height, 0, PREVOTE, A));
+        assert_eq!(refused(&mut p, H, genuine.clone()), ahead(1, height));
+        // Not remembered as let through: it says the same each time it comes...
+        assert_eq!(refused(&mut p, H, genuine.clone()), ahead(1, height));
+        // ...and is a vote like any other once the node is there.
+        assert!(pipeline().check(height, &genuine).is_ok());
+        assert!(p.check(height - 1, &genuine).is_ok());
+    }
+    // A proposal is held to the same: its leader's signature, its leader, its builder.
+    let (height, l) = (H + 2, leader(H + 2, 0));
+    let genuine = envelope(l, 0, header(height, l), None);
+    assert_eq!(refused(&mut p, H, genuine), ahead(l, height));
+    let other = (l + 1) % 4;
+    assert!(matches!(
+        refused(&mut p, H, envelope(other, 0, header(height, other), None)),
+        Refusal::NotLeader { .. }
+    ));
+    assert_eq!(
+        refused(&mut p, H, envelope(l, 0, header(height, other), None)),
+        Refusal::WrongProposer { proposer: v(other) }
+    );
+    let id = header(height, l).id();
+    let mut pre_prepare = signed(l, height, 0, VotePhase::PrePrepare, id);
+    pre_prepare.sig = signed(other, height, 0, VotePhase::PrePrepare, id).sig;
+    let forged = ProposalEnvelope::new(pre_prepare, None, None, header(height, l)).unwrap();
+    assert_eq!(
+        refused(&mut p, H, ConsensusMessage::Proposal(forged).encode()),
+        Refusal::BadSignature { voter: v(l) }
+    );
+}
+
+/// The height is the sender's word until its signature verifies, so no arithmetic on it may
+/// overflow: `height + 1` would stop a debug build on one unsigned message.
+#[test]
+fn a_height_at_the_end_of_the_range_is_refused_by_name() {
+    let mut p = pipeline();
+    for current in [1, H] {
+        let mut last = signed(1, H, 0, PREVOTE, A);
+        last.height = u64::MAX;
+        assert_eq!(
+            refused(&mut p, current, bytes(last)),
+            Refusal::NoKeyForEpoch {
+                voter: v(1),
+                epoch: u64::MAX / EPOCH
+            }
+        );
+    }
+    // At height 1 the window reaches down to genesis and no further.
+    assert!(p.check(1, &bytes(signed(1, 0, 0, PREVOTE, A))).is_ok());
 }
 
 #[test]
@@ -381,7 +462,7 @@ fn dropped(outputs: Vec<Output>) -> Vec<Memory> {
 #[test]
 fn d41_what_the_core_lets_go_is_checked_again() {
     let me = leader(H, 3);
-    let core = || Core::new(set(), v(me), H, Vec::new()).unwrap().0;
+    let core = || Core::new(set(), v(me), H, Vec::new(), None).unwrap().0;
     let (mut node, mut p) = (core(), pipeline());
     // X, round 1's leader: its round-1 proposal and prevote, above round 0, kept as X's one
     // future round.
@@ -490,15 +571,12 @@ fn envelopes_are_checked_by_name() {
         refused(&mut p, H, mismatched.encode()),
         Refusal::Proposal(ProposalRefusal::ProofMismatch)
     );
-    // An envelope outside the window is refused before the leader is even looked at.
+    // An envelope below the window is refused before the leader is even looked at.
+    let other = (leader(H - 2, 0) + 1) % 4;
     assert_eq!(
-        refused(
-            &mut p,
-            H,
-            envelope(leader(H + 2, 0), 0, header(H + 2, leader(H + 2, 0)), None)
-        ),
+        refused(&mut p, H, envelope(other, 0, header(H - 2, other), None)),
         Refusal::OutsideWindow {
-            height: H + 2,
+            height: H - 2,
             current: H
         }
     );
@@ -559,4 +637,104 @@ fn evidence_is_checked_by_its_signatures() {
         refused(&mut p, H, against_stranger.encode()),
         Refusal::NotMember(ValidatorId([0xEE; 32]))
     );
+}
+
+/// Validator `i`'s double prevote at `(h, r)`, as evidence.
+fn double_prevote(i: usize, h: u64, r: u32, blocks: [BlockId; 2]) -> Evidence {
+    let [a, b] = blocks.map(|block| signed(i, h, r, PREVOTE, block));
+    Evidence::DoubleSign(DoubleSign::new(a, b).unwrap())
+}
+
+/// D32: one piece of evidence for a slot is enough, whichever two blocks it names, and it stays
+/// enough however far the height moves. Before, each new pair of blocks at one slot was verified
+/// and passed on, and every slot was verified again once the window had moved past it.
+#[test]
+fn d32_evidence_is_taken_once_for_a_slot() {
+    let mut p = pipeline();
+    let message = |blocks| ConsensusMessage::Evidence(double_prevote(3, H, 0, blocks)).encode();
+    assert!(p.check(H, &message([A, B])).is_ok());
+    for current in [H, H + 50] {
+        for blocks in [[A, B], [A, C], [B, NIL]] {
+            assert_eq!(
+                refused(&mut p, current, message(blocks)),
+                Refusal::Duplicate
+            );
+        }
+    }
+    // The same round's other phase is another slot.
+    let [a, b] = [A, B].map(|block| signed(3, H, 0, PRECOMMIT, block));
+    let other = Evidence::DoubleSign(DoubleSign::new(a, b).unwrap());
+    assert!(
+        p.check(H, &ConsensusMessage::Evidence(other).encode())
+            .is_ok()
+    );
+}
+
+/// D32: a validator can sign against itself at every slot there is, so evidence against one is
+/// taken [`EVIDENCE_CAP`] times and no more, however it came: from the network, found by the
+/// node, or held by its store. The refusal comes before any signature work, and another
+/// validator's count is its own.
+#[test]
+fn d32_evidence_against_one_validator_is_capped() {
+    let mut p = pipeline();
+    let message = |i, r| ConsensusMessage::Evidence(double_prevote(i, H, r, [A, B])).encode();
+    let cap = u32::try_from(EVIDENCE_CAP).unwrap();
+    // Half of them found by the node, half received.
+    for r in 0..cap / 2 {
+        assert!(p.hold_evidence(&double_prevote(3, H, r, [A, B])));
+        assert!(
+            !p.hold_evidence(&double_prevote(3, H, r, [A, C])),
+            "held already"
+        );
+        assert_eq!(refused(&mut p, H, message(3, r)), Refusal::Duplicate);
+    }
+    for r in cap / 2..cap {
+        assert!(p.check(H, &message(3, r)).is_ok(), "piece {r}");
+    }
+    let enough = Refusal::EnoughEvidence { offender: v(3) };
+    assert_eq!(refused(&mut p, H, message(3, cap)), enough);
+    assert!(!p.hold_evidence(&double_prevote(3, H, cap, [A, B])));
+    // A forged piece is refused the same way: its signatures were not looked at.
+    let mut forged = signed(3, H, cap, PREVOTE, A);
+    forged.sig = signed(3, H, cap, PREVOTE, NIL).sig;
+    let forged =
+        Evidence::DoubleSign(DoubleSign::new(forged, signed(3, H, cap, PREVOTE, B)).unwrap());
+    assert_eq!(
+        refused(&mut p, H, ConsensusMessage::Evidence(forged).encode()),
+        enough
+    );
+    // One held is still a duplicate, and validator 2's first piece is taken.
+    assert_eq!(refused(&mut p, H, message(3, 0)), Refusal::Duplicate);
+    assert!(p.check(H, &message(2, 0)).is_ok());
+}
+
+#[test]
+fn a_causal_regression_passes_once_on_its_proposers_signature() {
+    let mut p = pipeline();
+    // The parent's stamp is empty (counter 0), and so is its child's: the counter did not advance.
+    let parent = header(H - 1, 0);
+    let proposer = leader(H, 0);
+    let child = BlockHeader {
+        parent: parent.id(),
+        ..header(H, proposer)
+    };
+    let regression = |pre_prepare: Vote| {
+        ConsensusMessage::Evidence(Evidence::CausalRegression(Box::new(
+            CausalRegression::new(pre_prepare, child.clone(), parent.clone()).unwrap(),
+        )))
+        .encode()
+    };
+    let honest = signed(proposer, H, 0, VotePhase::PrePrepare, child.id());
+    assert!(matches!(
+        p.check(H, &regression(honest.clone())),
+        Ok(Checked::Evidence(_))
+    ));
+    assert_eq!(refused(&mut p, H, regression(honest)), Refusal::Duplicate);
+    // Another validator's signature under the proposer's name convicts no one.
+    let mut forged = signed(proposer, H, 1, VotePhase::PrePrepare, child.id());
+    forged.sig = signed((proposer + 1) % 4, H, 1, VotePhase::PrePrepare, child.id()).sig;
+    assert!(matches!(
+        refused(&mut p, H, regression(forged)),
+        Refusal::Evidence(EvidenceRefusal::PrePrepare(_))
+    ));
 }

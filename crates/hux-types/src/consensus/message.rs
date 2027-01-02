@@ -35,12 +35,9 @@
 //! fit a gossip envelope), so the pipeline can check the header against the proposal, and a fresh
 //! proposal's `header.proposer` against its signer, before any body is fetched.
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{self, SeqAccess, Visitor},
-    ser::SerializeTuple,
-};
+use serde::{Deserialize, Serialize, Serializer, de};
 
+use super::kinded::{element, kinded, kinded_deserialize};
 use super::{
     Block, BlockHeader, BlockId, Evidence, MAX_BLOCK_LEN, MAX_QC_LEN, QuorumCertificate, Vote,
     VotePhase,
@@ -164,53 +161,6 @@ impl TryFrom<EnvelopeWire> for ProposalEnvelope {
     fn try_from(w: EnvelopeWire) -> Result<Self, EnvelopeFault> {
         ProposalEnvelope::new(w.pre_prepare, w.valid_round, w.proof, w.header)
     }
-}
-
-// ── Kinded enums ──────────────────────────────────────────────────────────────────────────────
-
-/// Serialises `(kind, payload)` as a two-element tuple, which the canonical codec writes as the
-/// kind byte followed by the payload.
-fn kinded<S: Serializer, T: Serialize>(s: S, kind: u8, payload: &T) -> Result<S::Ok, S::Error> {
-    let mut t = s.serialize_tuple(2)?;
-    t.serialize_element(&kind)?;
-    t.serialize_element(payload)?;
-    t.end()
-}
-
-/// Reads the next element of a kinded tuple, or fails as a short one.
-fn element<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
-    seq: &mut A,
-    at: usize,
-) -> Result<T, A::Error> {
-    seq.next_element()?
-        .ok_or_else(|| de::Error::invalid_length(at, &"a kind and its payload"))
-}
-
-/// Implements `Deserialize` for a kinded type: `$body` reads the kind (bound to `$kind`) and
-/// decodes the payload with `element(&mut $seq, 1)`, refusing an unknown kind by name.
-macro_rules! kinded_deserialize {
-    ($ty:ty, $what:literal, |$kind:ident, $seq:ident| $body:expr) => {
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct KindVisitor;
-
-                impl<'de> Visitor<'de> for KindVisitor {
-                    type Value = $ty;
-
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str(concat!("a ", $what, " kind and its payload"))
-                    }
-
-                    fn visit_seq<A: SeqAccess<'de>>(self, mut $seq: A) -> Result<$ty, A::Error> {
-                        let $kind: u8 = element(&mut $seq, 0)?;
-                        $body
-                    }
-                }
-
-                d.deserialize_tuple(2, KindVisitor)
-            }
-        }
-    };
 }
 
 // ── ConsensusMessage ──────────────────────────────────────────────────────────────────────────

@@ -257,6 +257,8 @@ impl Snapshot {
             commitment_nodes: commitments.take_changes(),
             nullifier_nodes: nullifiers.take_changes(),
             block: None,
+            // A restore applies no transaction, so it burns nothing.
+            burned: 0,
         };
         store.restore(changes, self.header.clone())?;
         Ok(())

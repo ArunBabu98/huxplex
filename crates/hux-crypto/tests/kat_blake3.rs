@@ -134,11 +134,13 @@ fn the_registry_is_append_only() {
         "huxplex:builtin-logic:v1",   // G3
         "huxplex:program-hash:v1",    // G4 · S1 (ADR-0025 §4)
         "huxplex:chain-spec:v1",      // G6 · S1 (ADR-0026, first amendment)
+        "huxplex:label:v1",           // G7 · S3 (ADR-0027 §2)
     ];
     let registry: Vec<&str> = HashDomain::ALL.iter().map(|d| d.as_str()).collect();
     assert_eq!(registry, REGISTERED);
     assert_eq!(HashDomain::PROGRAM_HASH.as_str(), "huxplex:program-hash:v1");
     assert_eq!(HashDomain::CHAIN_SPEC.as_str(), "huxplex:chain-spec:v1");
+    assert_eq!(HashDomain::LABEL.as_str(), "huxplex:label:v1");
 }
 
 #[test]
