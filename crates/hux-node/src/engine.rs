@@ -39,6 +39,17 @@
 //! *names* the tip), and the ledger's `check_block` accepts it. A body fetched for a header must
 //! have the header's id and `tx_root`; one that does not costs the peer that sent it.
 //!
+//! **A bad copy is not a bad block** (G7 · S14, D31). The id covers the header, the transactions'
+//! bodies and the state they lead to, but not the parent's certificate or any witness, so a peer
+//! can damage those and keep the id. What is wrong is the block's only if it is wrong in every
+//! copy ([`InvalidBlock::holds_for_every_copy`](hux_state::ledger::InvalidBlock::holds_for_every_copy)).
+//! Otherwise there is no verdict: the copy is dropped, its sender is penalised and not asked for
+//! this block again, and the other sources are asked at once. If no good copy comes, the round
+//! ends as it does with no body, in a `nil` prevote on the propose timeout. Taking the copy's
+//! fault for the block's let one leader halt the chain: it handed one validator a damaged copy,
+//! let two others lock on the block, and fell silent; the two accept nothing else, and the third
+//! had refused it for good.
+//!
 //! A block judged invalid gets a `nil` prevote from the core, and is recorded locally (D5, D34):
 //! the leader's `PrePrepare` that proposed it, its header and why, under the leader's slot in the
 //! consensus store ([`InvalidProposal`]). The record is for this operator and the research data,
@@ -94,7 +105,8 @@
 //! An envelope carries the header; the body is fetched ([`Effect::Fetch`]) from every source
 //! known at once: the peers that relayed the envelope, the builder's registered transport peer,
 //! and those of the validators whose vote named the block, who judged it and so held it. The
-//! first body that matches wins. Each request waits at most `fetch_request`, and a block is not
+//! first body that matches wins, and if it proves a bad copy the rest are asked again without its
+//! sender (D31). Each request waits at most `fetch_request`, and a block is not
 //! fetched again while a fetch for it may still be running. Asking one source after another,
 //! each for the block protocol's 30 s, let one unreachable peer (cut off, or restarted on a new
 //! port) hold a body back for many rounds while another source held it, with a new request to
@@ -429,6 +441,31 @@ pub enum ApplyError {
 #[derive(Debug, Default)]
 struct Sources {
     peers: Vec<PeerId>,
+    /// Peers that handed over a bad copy of this block, never asked for it again (G7 D31).
+    bad: BTreeSet<PeerId>,
+}
+
+impl Sources {
+    fn add(&mut self, peer: PeerId) {
+        if !self.peers.contains(&peer) && !self.bad.contains(&peer) {
+            self.peers.push(peer);
+        }
+    }
+
+    fn drop_bad(&mut self, peer: PeerId) {
+        self.peers.retain(|p| *p != peer);
+        self.bad.insert(peer);
+    }
+}
+
+/// What the engine makes of a copy of a block (G7 · S14, D31).
+enum Judgement {
+    Valid,
+    /// The block is invalid, in every copy, and why.
+    Invalid(String),
+    /// Something the block's id does not cover is wrong: this copy is bad, and the block may be
+    /// valid.
+    BadCopy,
 }
 
 /// A validator's engine. See the module documentation.
@@ -978,21 +1015,56 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         }
         if block.id() != id || block.compute_tx_root() != block.header.tx_root {
-            if let Some(peer) = from {
-                self.penalize(peer, Offence::BadBlockResponse);
-            }
+            self.bad_copy(now, from, id);
             return Ok(());
         }
-        self.awaiting.remove(&id);
-        let valid = self.judge(&block)?;
-        self.candidates.insert(id, block);
-        self.feed(
-            now,
-            Input::Verdict {
-                block_id: id,
-                valid,
-            },
-        )
+        match self.take_body(now, from, block)? {
+            Some(verdict) => self.feed(now, verdict),
+            None => Ok(()),
+        }
+    }
+
+    /// Judges `block`, a body whose id and `tx_root` are its header's, and keeps it: the verdict
+    /// for the core. None for a bad copy, which is not kept, so this node never hands it on; the
+    /// block is asked of the other sources.
+    fn take_body(
+        &mut self,
+        now: Now,
+        from: Option<PeerId>,
+        block: Block,
+    ) -> Result<Option<Input>, EngineError> {
+        let block_id = block.id();
+        let valid = match self.assess(&block)? {
+            Judgement::Valid => true,
+            Judgement::Invalid(reason) => {
+                self.record_invalid(block_id, reason)?;
+                false
+            }
+            Judgement::BadCopy => {
+                self.bad_copy(now, from, block_id);
+                return Ok(None);
+            }
+        };
+        self.awaiting.remove(&block_id);
+        self.candidates.insert(block_id, block);
+        Ok(Some(Input::Verdict { block_id, valid }))
+    }
+
+    /// A copy of `id` that is not the block its leader could have built: its sender, if it has
+    /// one, is penalised and not asked for this block again, and the other sources are asked at
+    /// once rather than at the next re-broadcast, since a round waits for the body. Each sender
+    /// can do this once for a block, so it cannot hold the body back for good.
+    ///
+    /// Safe to penalise: an honest node hands over only copies it has judged, here, and every
+    /// node judges a copy the same.
+    fn bad_copy(&mut self, now: Now, from: Option<PeerId>, id: BlockId) {
+        self.candidates.remove(&id);
+        self.awaiting.insert(id);
+        if let Some(peer) = from {
+            self.penalize(peer, Offence::BadBlockResponse);
+            self.sources.entry(id).or_default().drop_bad(peer);
+        }
+        self.fetch(now, id);
     }
 
     /// The answer to a peer's block request.
@@ -1312,8 +1384,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let (builder, me) = (transport(&header.proposer), transport(&self.me));
         let sources = self.sources.entry(header.id()).or_default();
         for peer in relay.into_iter().chain(builder) {
-            if Some(peer) != me && !sources.peers.contains(&peer) {
-                sources.peers.push(peer);
+            if Some(peer) != me {
+                sources.add(peer);
             }
         }
     }
@@ -1332,10 +1404,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }) else {
             return;
         };
-        if let Some(sources) = self.sources.get_mut(&vote.block_id)
-            && !sources.peers.contains(&peer)
-        {
-            sources.peers.push(peer);
+        if let Some(sources) = self.sources.get_mut(&vote.block_id) {
+            sources.add(peer);
         }
     }
 
@@ -1457,13 +1527,8 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 self.store.save_valid(block, &proof)?;
             }
             Output::Validate(id) => {
-                if let Some(block) = self.candidates.get(&id) {
-                    let block = block.clone();
-                    let valid = self.judge(&block)?;
-                    back.push(Input::Verdict {
-                        block_id: id,
-                        valid,
-                    });
+                if let Some(block) = self.candidates.get(&id).cloned() {
+                    back.extend(self.take_body(now, None, block)?);
                 } else {
                     self.awaiting.insert(id);
                     self.fetch(now, id);
@@ -1622,19 +1687,6 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         }
     }
 
-    /// Whether `block` is a valid value for the current height (the module documentation's
-    /// rules), recording it if not (D34). Adopts its parent certificate as the tip's if that is
-    /// still missing.
-    fn judge(&mut self, block: &Block) -> Result<bool, EngineError> {
-        match self.assess(block)? {
-            Ok(()) => Ok(true),
-            Err(reason) => {
-                self.record_invalid(block.id(), reason)?;
-                Ok(false)
-            }
-        }
-    }
-
     /// Records the proposal of `id` as invalid for `reason`, if an envelope for it was seen at
     /// this height; the first record per leader's slot is kept (D34). An own block judged
     /// invalid has no envelope from another validator and is not recorded: that is this node's
@@ -1703,22 +1755,27 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         Ok(())
     }
 
-    /// The module documentation's rules for a valid block: `Ok(Ok(()))` if `block` is valid,
-    /// `Ok(Err(reason))` if not, and an error only for this node's own failures. Adopts the
-    /// block's parent certificate as the tip's if that is still missing.
-    fn assess(&mut self, block: &Block) -> Result<Result<(), String>, EngineError> {
+    /// The module documentation's rules for a valid block, and an error only for this node's own
+    /// failures. Adopts a valid block's parent certificate as the tip's if that is still missing.
+    ///
+    /// What is wrong is the block's only if it is wrong in every copy. The parent's certificate
+    /// and the transactions' witnesses are not under the block's id, so whoever sent this copy
+    /// may have damaged them: then it is the copy that is bad (G7 D31).
+    fn assess(&mut self, block: &Block) -> Result<Judgement, EngineError> {
         if block.header.height != self.height() {
-            return Ok(Err(format!(
+            return Ok(Judgement::Invalid(format!(
                 "the block is for height {}, not {}",
                 block.header.height,
                 self.height()
             )));
         }
         if !self.set.contains(&block.header.proposer) {
-            return Ok(Err("the block's proposer is not a validator".into()));
+            return Ok(Judgement::Invalid(
+                "the block's proposer is not a validator".into(),
+            ));
         }
         let Some(parent) = block.qc.clone() else {
-            return Ok(Err("the block carries no parent certificate".into()));
+            return Ok(Judgement::BadCopy);
         };
         // Its signatures and quorum here; that it names the tip is the ledger's check 3.
         let start = Instant::now();
@@ -1726,7 +1783,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         self.meter.judged(block.id(), start.elapsed());
         let parent = match parent {
             Ok(parent) => parent,
-            Err(e) => return Ok(Err(format!("the parent certificate: {e}"))),
+            Err(_) => return Ok(Judgement::BadCopy),
         };
         let (checked, validation) = self.ledger.check_block_on(block, self.ledger.workers());
         self.meter.checked(block.id(), &validation);
@@ -1736,7 +1793,11 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                 if matches!(why, InvalidBlock::CausalRegression(_)) {
                     self.convict_regression(block)?;
                 }
-                return Ok(Err(format!("the ledger: {why}")));
+                return Ok(if why.holds_for_every_copy() {
+                    Judgement::Invalid(format!("the ledger: {why}"))
+                } else {
+                    Judgement::BadCopy
+                });
             }
             Err(BlockError::Store(e)) => return Err(e.into()),
         }
@@ -1752,7 +1813,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             self.tip_commit = Some(commit);
             self.tip_votes.clear();
         }
-        Ok(Ok(()))
+        Ok(Judgement::Valid)
     }
 
     /// The pipeline's check of a consensus message at the current height, timed for the meter

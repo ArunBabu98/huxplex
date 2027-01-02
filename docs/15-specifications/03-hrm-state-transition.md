@@ -427,6 +427,15 @@ transaction. An invalid block changes nothing.
 
 Applying a block to a store with no genesis is refused (`NoGenesis`).
 
+**A refusal of the block, or of one copy** (G7 D31). The header commits to check 5's `TxId`s and check
+8's state, not to check 3's QC or to any witness. So `MissingQc`, `QcNotForParent`, `TxRootMismatch`,
+an `OverLimit` in bytes or scalar weight (computed from a length that counts witnesses), and a
+transaction refused for its witnesses, its length, or what a program made of them say only that
+*this copy* is bad. Every other refusal holds for every copy.
+`InvalidBlock::holds_for_every_copy` and `InvalidTx::holds_for_every_copy` say which is which, with
+no default: a new refusal has to be placed. Consensus acts on the difference
+([04 §9.2](04-consensus-spec.md)).
+
 **`tx_root` (D5)** is a binary Merkle tree over the body's `TxId`s in block order:
 
 ```

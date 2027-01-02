@@ -37,6 +37,15 @@
 //! other shards' entries (open item 6). The rule is written once, in `hux-types`, and shared with
 //! causal-regression evidence, so the ledger and a slash can never disagree on what regresses.
 //!
+//! # A block and its copies (G7 · S14, D31)
+//!
+//! A `BlockId` is the header's hash, and the header covers the body's `TxId`s and the state they
+//! lead to. It does not cover the parent's certificate ([`Block::qc`]) or any witness, so that
+//! both can be pruned or come from different signers. Whoever hands over a block can therefore
+//! damage either without changing its id. [`InvalidBlock::holds_for_every_copy`] tells a refusal
+//! of the block from one that may be only this copy's: a validator that took the second for the
+//! first would vote against a valid block for good.
+//!
 //! # Genesis
 //!
 //! Genesis has no transactions: supply is **allocated** (ADR-0024 §4), each allocation obeying
@@ -164,6 +173,51 @@ pub enum InvalidBlock {
     SecondParameters { allocation: usize },
     #[error("validator {} holds no bond, and min_bond is above 0 (G7 D3)", hex(&.0.0))]
     Unbonded(ValidatorId),
+}
+
+impl InvalidBlock {
+    /// Whether this refusal holds for **every** copy of the block, one with the same `BlockId`,
+    /// or might be this copy's alone: its certificate, its witnesses, or a body that is not the
+    /// header's (see the module documentation, and [`InvalidTx::holds_for_every_copy`]).
+    ///
+    /// Transactions are applied in order and a refusal names the first that fails, so a
+    /// transaction refused for its body is refused in every copy: a copy whose earlier
+    /// transactions pass reaches the same state before it, and the same refusal.
+    ///
+    /// No wildcard: a new refusal has to be placed.
+    pub fn holds_for_every_copy(&self) -> bool {
+        use InvalidBlock as E;
+        match self {
+            // The header, or the state it leads to.
+            E::UnsupportedSuite
+            | E::WrongHeight { .. }
+            | E::WrongParent
+            | E::WrongShard(_)
+            | E::CausalRegression(_)
+            | E::StateRootMismatch { .. }
+            // The ledger's own state, or genesis: no copy of a block is concerned.
+            | E::AlreadyInitialized
+            | E::NoGenesis
+            | E::Allocation(_)
+            | E::AuthorityMismatch
+            | E::BondForNonValidator { .. }
+            | E::SecondBond { .. }
+            | E::BondBelowMinimum { .. }
+            | E::SecondParameters { .. }
+            | E::Unbonded(_) => true,
+            E::MissingQc | E::QcNotForParent | E::TxRootMismatch => false,
+            // Computed, not declared (check 6), so witnesses count in the length, and the length
+            // in the scalar weight.
+            E::OverLimit(dimension) => match dimension {
+                Dimension::Bytes | Dimension::Scalar => false,
+                Dimension::Inputs
+                | Dimension::Outputs
+                | Dimension::WasmGas
+                | Dimension::CausalComplexity => true,
+            },
+            E::Transaction { error, .. } => error.holds_for_every_copy(),
+        }
+    }
 }
 
 /// Lowercase hex, for messages.

@@ -480,6 +480,23 @@ sources; "none" and silence cost nothing. A node runs one fetch per block at a t
 at the next re-broadcast once the last ended or outlived `fetch_request`. Fetched bodies are not
 persisted: they can be fetched again (D26).
 
+**A bad copy is not a bad block** (G7 D31). A `BlockId` covers the header, the transactions' bodies
+and the state, but not the parent's certificate or any witness, so a peer can damage either under
+a good id. A validator MUST NOT take such a fault for the block's. It refuses a block only for
+what is wrong in every copy: the header, a transaction's body, its outputs, the evidence and the
+signers a body names, or the state
+(`InvalidBlock::holds_for_every_copy`, [03 §4](03-hrm-state-transition.md)). Anything reached by
+reading the certificate, a witness, a length that counts witnesses, or a program's answer (programs
+read witnesses) gives **no verdict**: the copy is dropped and never handed on, its sender is
+penalised `BadBlockResponse` and not asked for this block again, and the other sources are asked
+at once. An honest node hands over only copies it has judged, so it never pays this. If no good
+copy comes, the round ends as with no body, in a `nil` prevote on timeout.
+
+Before D31 such a copy earned the block a refusal for good. A leader could hand one validator a
+damaged copy and two others a good one, vote with them until they locked, and fall silent: the
+locked two accept no other block, the third never accepted theirs, and the chain halted with one
+faulty validator of four.
+
 Asking one source after another, each for 30 s, let a source that was cut off or had restarted
 hold a body back for many rounds while another source held it: a body judged after the propose
 timeout earns a `nil` prevote, and the soak's stall was the round lost each time, in its cycle
@@ -616,7 +633,7 @@ totals, rendered as OpenMetrics text (`Validator::metrics`).
 |---|---|---|
 | **Double-sign** | two valid votes by one validator for the same `(height, round, phase)` with different `block_id`s, `nil` included | ✅ `Evidence::DoubleSign`: detected by the core, verified with the set alone (§4.3), gossiped, persisted in the consensus store, exported (`Validator::evidence`). On a bonded chain, **slashed** (G7 · S4, below) |
 | **Causal regression** (G7) | a signed `PrePrepare` for a header whose causal stamp does not follow its parent's (§6) | ✅ `Evidence::CausalRegression` (G7 · S2): the `PrePrepare`, the header and the parent header, checked from the two headers and the set alone (§4.3), with no parent state and no certificate. A node builds it when the ledger refuses a proposal it received for its stamp (G7 · S4): from the leader's `PrePrepare`, the header and its own tip's header. Then kept, gossiped and **slashed** as a double-sign is |
-| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression is also evidence, above, since G7 · S4) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed, and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
+| **Invalid proposal** | a signed `PrePrepare` for a block the ledger refuses (a causal regression is also evidence, above, since G7 · S4) | ✅ **detected and recorded locally** (D34): honest validators prevote `nil`, so the block is never committed (a fault that may be only the copy's gives no verdict and no record: the leader signed nothing wrong, §9.2, G7 D31), and each keeps the leader's signed `PrePrepare`, the block's header and the reason, the first per leader's slot `(height, round)`, in the consensus store, exported by `Validator::invalid_proposals`. The header, not the body: a body may be 16 MiB, and the header names it by id and `tx_root`. Not gossiped and never slashed: checking it needs the parent state |
 | ~~Conflicting commit~~ | ~~`Commit` votes for two blocks at one height~~ | **Withdrawn** (ADR-0026 §5): an honest validator may precommit different blocks in different rounds after a newer proof-of-lock releases its lock. Its intent, *amnesia*, needs justification-carrying evidence: research |
 
 The signer's guard (§8) prevents double-signing before the fact; evidence is the record after

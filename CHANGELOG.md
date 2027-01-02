@@ -365,6 +365,13 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   message is now verified first, a forged one costs its author, and a catch-up starts only when
   `f + 1` validators are known to be ahead. An unsigned height of `u64::MAX` no longer stops a
   debug build.
+- **One leader could halt the chain with a damaged copy of a valid block** (G7 · S14, D31, found by
+  the self-review). A block's id does not cover its parent's certificate or its transactions'
+  signatures, and a validator handed a copy with either damaged refused the block for good. A
+  leader that did this to one validator, let two others lock on the block and fell silent left no
+  quorum for anything. Such a copy now gives no verdict: it is dropped, its sender is penalised and
+  not asked again, and another source is asked at once. It is no longer recorded as the leader's
+  invalid proposal. New: `InvalidBlock::holds_for_every_copy`, `InvalidTx::holds_for_every_copy`.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the

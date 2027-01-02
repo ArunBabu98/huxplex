@@ -11,8 +11,10 @@
 //! | messages for the next height, arriving between heights, are held and replayed into it | `messages_for_the_next_height_wait_for_it` |
 //! | a decision kept above the ledger's tip (a crash between the writes) is applied at start | `a_decision_kept_above_the_ledger_is_applied_at_start` |
 //! | a proposer restarted after proposing re-broadcasts the same proposal | `a_restarted_proposer_rebroadcasts_the_same_proposal` |
-//! | a block with a short parent certificate, or one the ledger refuses, gets a `nil` prevote | `a_short_parent_certificate_gets_a_nil_prevote`, `a_block_the_ledger_refuses_gets_a_nil_prevote` |
+//! | a block the ledger refuses gets a `nil` prevote at once; one whose only copy has a short parent certificate gets it when the propose timeout fires (G7 D31) | `a_block_the_ledger_refuses_gets_a_nil_prevote`, `a_short_parent_certificate_gets_a_nil_prevote` |
 //! | a body that is not the header's costs the peer and is not judged | `a_body_that_is_not_the_headers_costs_the_peer` |
+//! | a copy damaged where the block's id does not reach costs the peer, gives no verdict and no record, and the other sources are asked at once, that peer never again (G7 D31) | `d31_a_damaged_copy_costs_its_sender_and_is_asked_of_another` |
+//! | four engines: a leader that hands one validator a damaged copy, lets the others lock and falls silent does not halt the chain (G7 D31) | `d31_a_leader_cannot_halt_the_chain_with_a_damaged_copy` |
 //! | a body is asked of its relay, its builder and its voters at once, and again only once the last fetch ended or outlived its bound (D39) | `d39_a_body_is_fetched_from_its_voters_too_and_once_at_a_time` |
 //! | a gossiped transaction is forwarded only when admitted; junk and bad signatures cost its author, nothing else costs anyone (G7 D23) | `d23_a_gossiped_transaction_is_forwarded_only_when_admitted` |
 //! | a re-broadcast re-sends own messages of the current round and own precommits for a block of earlier rounds, with own `Commit` votes at the tip; no earlier proposal, prevote or `nil` precommit (G7 D22) | `d22_a_rebroadcast_resends_the_current_round_and_precommits_for_a_block` |
@@ -63,7 +65,7 @@ mod common;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use common::{Chain, Harness, NET, TempDir, agree, memory_ledger, params, payment};
+use common::{Chain, Damage, Harness, NET, TempDir, agree, memory_ledger, params, payment};
 use hux_consensus::verify_qc;
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
@@ -387,15 +389,20 @@ impl Verdict {
         QuorumCertificate::from_votes(&votes).unwrap()
     }
 
-    /// Block 1 built by the leader on `parent`.
+    /// Block 1 built by the leader on `parent`, empty.
     fn block(&self, parent: QuorumCertificate) -> Block {
+        self.block_of(parent, Vec::new())
+    }
+
+    /// Block 1 built by the leader on `parent` from `txs`.
+    fn block_of(&self, parent: QuorumCertificate, txs: Vec<Transaction>) -> Block {
         let tip = self.ledger.tip().unwrap().unwrap();
         let mut causal_stamp = tip.causal_stamp.clone();
         *causal_stamp.vclock.entry(0).or_default() += 1;
         causal_stamp.hlc += 1;
         self.ledger
             .propose(
-                Vec::new(),
+                txs,
                 Proposal {
                     qc: parent,
                     proposer: self.chain.keys[self.leader].id,
@@ -476,7 +483,18 @@ fn a_short_parent_certificate_gets_a_nil_prevote() {
     let mut verdict = Verdict::new();
     let block = verdict.block(verdict.genesis_certificate(2));
     verdict.propose(&block);
-    assert_eq!(verdict.deliver(block.id(), block), Some(BlockId([0; 32])));
+    // The certificate is not under the block's id, so the copy is at fault, not yet the block
+    // (G7 D31). No good copy comes, so the round ends as with no body at all: nil, in time.
+    assert_eq!(verdict.deliver(block.id(), block), None);
+    let timeout = Now {
+        mono: common::FAST.propose,
+        wall_ms: NOW.wall_ms,
+    };
+    verdict.engine.tick(timeout).unwrap();
+    assert_eq!(
+        Verdict::prevote(&verdict.engine.take_effects()),
+        Some(BlockId::NIL)
+    );
     assert!(!verdict.engine.status().certified);
 }
 
@@ -499,13 +517,13 @@ fn d34_an_invalid_proposal_is_recorded_with_why() {
     assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
     assert_eq!(verdict.engine.status().invalid_proposals, 0);
 
-    // A short parent certificate, then a root the ledger refuses: each recorded, with why.
-    for (short, why) in [(true, "the parent certificate"), (false, "the ledger")] {
+    // A root, then a shard, the ledger refuses: each recorded, with why. (What may be a bad copy
+    // is not recorded against the leader: `d31_a_damaged_copy_costs_its_sender_…`.)
+    for (shard, why) in [(0, "the ledger: state_root"), (1, "the ledger: shard 1")] {
         let mut verdict = Verdict::new();
-        let mut block = verdict.block(verdict.genesis_certificate(if short { 2 } else { 3 }));
-        if !short {
-            block.header.state_root = [0xEE; 32];
-        }
+        let mut block = verdict.block(verdict.genesis_certificate(3));
+        block.header.shard_id = shard;
+        block.header.state_root = [0xEE; 32];
         verdict.propose(&block);
         assert_eq!(
             verdict.deliver(block.id(), block.clone()),
@@ -558,6 +576,166 @@ fn a_body_that_is_not_the_headers_costs_the_peer() {
     );
     // The right body still counts when it comes.
     assert_eq!(verdict.deliver(block.id(), block.clone()), Some(block.id()));
+}
+
+/// Damage where a block's id does not reach, each keeping the id and the `tx_root`.
+fn damages() -> [(&'static str, Damage); 3] {
+    [
+        ("no parent certificate", |block| block.qc = None),
+        ("a certificate with another's signature", |block| {
+            let qc = block.qc.take().unwrap();
+            let mut votes: Vec<Vote> = qc.votes().collect();
+            votes[0].sig = votes[1].sig.clone();
+            block.qc = Some(QuorumCertificate::from_votes(&votes).unwrap());
+        }),
+        ("an altered witness", |block| {
+            block.body[0].witnesses[0].bytes[17] ^= 1;
+        }),
+    ]
+}
+
+/// A block's id does not cover its parent's certificate or its witnesses, so a peer can hand
+/// over a damaged copy under a good id. Until G7 D31 the engine took the damage for the block's,
+/// and voted against a valid block for good.
+#[test]
+fn d31_a_damaged_copy_costs_its_sender_and_is_asked_of_another() {
+    for (what, damage) in damages() {
+        let mut verdict = Verdict::new();
+        let chain = verdict.chain.clone();
+        let block = verdict.block_of(verdict.genesis_certificate(3), vec![payment(0)]);
+        verdict.propose(&block);
+        let leader = chain.keys[verdict.leader].peer;
+        let voters = [2, 3].map(|k| (verdict.leader + k) % 4);
+        let hear = |verdict: &mut Verdict, v: usize| {
+            let peer = chain.keys[v].peer;
+            let bytes = vote_bytes(&chain, v, 1, 0, VotePhase::Prepare, block.id());
+            verdict
+                .engine
+                .on_consensus(NOW, peer, peer, &bytes)
+                .unwrap();
+        };
+        hear(&mut verdict, voters[0]);
+        verdict.engine.take_effects();
+        let mut copy = block.clone();
+        damage(&mut copy);
+        assert_eq!(copy.id(), block.id());
+        let hand_over = |verdict: &mut Verdict, v: PeerId, body: &Block| {
+            verdict
+                .engine
+                .on_block(NOW, Some(v), block.id(), Some(body.clone()))
+                .unwrap();
+            verdict.engine.take_effects()
+        };
+        // The sender pays, no vote is cast, and the voter who held the block is asked at once.
+        let penalty = |peer| Effect::Penalize {
+            peer,
+            offence: Offence::BadBlockResponse,
+        };
+        let first = chain.keys[voters[0]].peer;
+        assert_eq!(
+            hand_over(&mut verdict, leader, &copy),
+            vec![
+                penalty(leader),
+                Effect::Fetch {
+                    block: block.id(),
+                    from: vec![first]
+                }
+            ],
+            "{what}"
+        );
+        // Not recorded against the leader: nothing it signed is wrong (D34). Nor handed on.
+        assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
+        assert_eq!(
+            verdict.engine.answer(&BlockRequest::GetBlock(block.id())),
+            BlockResponse::Block(None),
+            "{what}"
+        );
+        // Another bad copy, with no one left to ask: the next voter heard is asked at the next
+        // re-broadcast, and neither sender ever again, whatever it votes.
+        assert_eq!(
+            hand_over(&mut verdict, first, &copy),
+            vec![penalty(first)],
+            "{what}"
+        );
+        hear(&mut verdict, voters[1]);
+        let builder = verdict.leader;
+        hear(&mut verdict, builder);
+        let later = Now {
+            mono: common::FAST.rebroadcast,
+            wall_ms: NOW.wall_ms,
+        };
+        verdict.engine.tick(later).unwrap();
+        let second = chain.keys[voters[1]].peer;
+        assert_eq!(
+            fetches(&verdict.engine.take_effects()),
+            vec![(block.id(), vec![second])],
+            "{what}"
+        );
+        // A good copy is judged as if no other had come.
+        hand_over(&mut verdict, second, &block);
+        let status = verdict.engine.status();
+        assert_eq!(
+            (status.awaiting, status.proposal_verdict),
+            (0, Some((block.id(), Some(true)))),
+            "{what}"
+        );
+    }
+}
+
+/// The attack D31 closes, whole. The leader of height 1 hands validator `victim` a damaged copy
+/// and the other two a good one, votes with them until they lock on its block, and falls silent.
+/// Every later quorum needs the victim, and the locked two accept no other block: a victim that
+/// had condemned the block would have halted the chain for good.
+#[test]
+fn d31_a_leader_cannot_halt_the_chain_with_a_damaged_copy() {
+    for (what, damage) in damages() {
+        let chain = Arc::new(Chain::new(4, "devnet-s14-damaged"));
+        let leader = chain
+            .keys
+            .iter()
+            .position(|k| k.id == chain.set.leader(1, 0))
+            .unwrap();
+        let [victim, a, b] = [1, 2, 3].map(|k| (leader + k) % 4);
+        let mut harness = Harness::memory(chain.clone());
+        harness.damage = Some((leader, victim, damage));
+        harness.submit(leader, &payment(0));
+        // Both of the others have prevoted the block, so each has judged a good copy...
+        let prevoted = |h: &Harness<_>, v: usize| {
+            h.published[v].iter().any(|bytes| {
+                matches!(
+                    ConsensusMessage::decode(bytes),
+                    Ok(ConsensusMessage::Vote(vote))
+                        if (vote.height, vote.phase) == (1, VotePhase::Prepare)
+                            && !vote.block_id.is_nil()
+                )
+            })
+        };
+        harness.run_until(10_000, |h| prevoted(h, a) && prevoted(h, b));
+        // ...and nothing the leader says or holds reaches anyone from here on. Its prevote has.
+        harness.cut = (0..4).map(|to| (to, leader)).collect();
+        harness.run_until(10_000, |h| {
+            [a, b].iter().all(|&v| h.engine(v).status().lock.is_some())
+        });
+        assert!(
+            [a, b].iter().all(|&v| harness.engine(v).tip().height == 0),
+            "{what}: locked, and nothing decided yet"
+        );
+        harness.stop(leader);
+        harness.run_to(5);
+        assert!(agree(&harness, 5), "{what}");
+        let block = harness.engine(victim).ledger().store().block(1).unwrap();
+        assert_eq!(
+            block.unwrap().header.proposer,
+            chain.keys[leader].id,
+            "{what}: the block they locked on was decided"
+        );
+        // Only the leader paid, and only to its victim.
+        assert_eq!(
+            harness.penalties,
+            vec![(victim, chain.keys[leader].peer, Offence::BadBlockResponse)],
+            "{what}"
+        );
+    }
 }
 
 /// D40: what the engine tells the network to forward. A vote or proposal the pipeline lets

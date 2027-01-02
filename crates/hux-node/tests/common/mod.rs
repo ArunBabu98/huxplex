@@ -50,7 +50,7 @@ use hux_state::{
 use hux_types::{
     codec::Codec,
     consensus::{
-        BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec, Hash32,
+        Block, BlockRequest, BlockResponse, CausalStamp, ChainName, ChainSpec, Hash32,
         MAX_COMMITTED_BATCH, RegistrationTerms, Resource, Transaction, ValidatorId,
         ValidatorRegistration,
     },
@@ -531,6 +531,9 @@ pub enum Delivery {
     NoBlock(hux_types::consensus::BlockId),
 }
 
+/// What a validator does to a copy of a block before handing it over.
+pub type Damage = fn(&mut Block);
+
 /// Engines over an in-process bus on virtual time: every message is delivered in the order it
 /// was sent, at once; time advances only to the next deadline when nothing is in flight. Single
 /// threaded and seedless, so a run is the same run every time and on every architecture.
@@ -542,6 +545,8 @@ pub struct Harness<S: StateStore> {
     queue: VecDeque<(usize, usize, Delivery)>,
     /// `(to, from)` pairs whose messages are dropped.
     pub cut: Vec<(usize, usize)>,
+    /// A validator that hands over damaged copies of blocks: who, to whom, and the damage.
+    pub damage: Option<(usize, usize, Damage)>,
     /// Offences reported, by the reporter's index.
     pub penalties: Vec<(usize, PeerId, Offence)>,
     /// What each validator published on the consensus topic, by index.
@@ -635,7 +640,14 @@ impl<S: StateStore> Harness<S> {
                                 .as_ref()?
                                 .answer(&BlockRequest::GetBlock(block))
                             {
-                                BlockResponse::Block(Some(b)) => Some((j, *b)),
+                                BlockResponse::Block(Some(mut b)) => {
+                                    if let Some((server, victim, damage)) = self.damage
+                                        && (server, victim) == (j, i)
+                                    {
+                                        damage(&mut b);
+                                    }
+                                    Some((j, *b))
+                                }
                                 _ => None,
                             }
                         });
@@ -803,6 +815,7 @@ impl<S: StateStore> Harness<S> {
             clock: Duration::ZERO,
             queue: VecDeque::new(),
             cut: Vec::new(),
+            damage: None,
             penalties: Vec::new(),
         }
     }

@@ -282,6 +282,90 @@ pub enum InvalidTx {
     UnusedWitness { witness: usize },
 }
 
+impl InvalidTx {
+    /// Whether this refusal holds for **every** copy of the transaction, one with the same
+    /// [`TxId`](hux_types::consensus::TxId), or might be this copy's alone (G7 · S14, D31).
+    ///
+    /// A `TxId` covers the body, and through `created` the outputs, but not the witnesses, so
+    /// whoever hands a transaction over can change them without changing its id. A refusal
+    /// reached by reading a witness, or the transaction's length, which counts them, says nothing
+    /// about another copy. Programs read witnesses (`verify_witness`), so how one ended is such a
+    /// refusal too, whatever the program did with them. Where the variant alone cannot tell, the
+    /// answer is `false`: then a caller asks for another copy, where a wrong `true` would
+    /// condemn a transaction that is valid.
+    ///
+    /// No wildcard: a new refusal has to be placed.
+    pub fn holds_for_every_copy(&self) -> bool {
+        use InvalidTx as E;
+        match self {
+            // The body, the outputs it fixes, or the state.
+            E::UnsupportedSuite
+            | E::NoInputs
+            | E::NullifierCount { .. }
+            | E::ProofCount { .. }
+            | E::DuplicateInput { .. }
+            | E::DuplicateNullifier { .. }
+            | E::DuplicateOutput { .. }
+            | E::InputNotLive { .. }
+            | E::WrongNullifier { .. }
+            | E::AlreadySpent { .. }
+            | E::CodeNotSpendable { .. }
+            | E::ProofKindMismatch { .. }
+            | E::ProgramNotDeployed { .. }
+            | E::MalformedOwner { .. }
+            | E::SlashNotOffender { .. }
+            | E::OutputEphemeral { .. }
+            | E::OutputSuiteMismatch { .. }
+            | E::OutputTooLarge { .. }
+            | E::OutputProgramUnavailable { .. }
+            | E::OutputMalformedOwner { .. }
+            | E::OutputBond { .. }
+            | E::OutputMalformedBond { .. }
+            | E::OutputParameters { .. }
+            | E::OutputMalformedParameters { .. }
+            | E::ParametersUnsafe { .. }
+            | E::NonCanonicalCode { .. }
+            | E::InvalidProgram { .. }
+            | E::OutputNotFresh { .. }
+            | E::OutputAlreadySpent { .. }
+            | E::Unbalanced { .. }
+            | E::BalanceOverflow { .. }
+            | E::FeeOverflow
+            | E::Underpaid { .. }
+            // The evidence and the quorum's signers are in the body's proofs.
+            | E::BadEvidence { .. }
+            | E::QuorumUnsorted { .. }
+            | E::QuorumDuplicateSigner { .. }
+            | E::QuorumNonValidator { .. }
+            | E::QuorumShort { .. }
+            // Checked only once the computed weight is the declared one, which the body fixes.
+            | E::OverLimit(_) => true,
+            // Only the length counts witnesses: a declaration wrong in any other dimension is
+            // wrong in every copy.
+            E::WeightMismatch { declared, computed } => {
+                *declared
+                    != TxWeight {
+                        bytes: declared.bytes,
+                        ..*computed
+                    }
+            }
+            // The witnesses: how many, whose, and what a program made of them. The two shapes
+            // count them among other things.
+            E::SlashShape
+            | E::QuorumShape
+            | E::MissingWitness { .. }
+            | E::BadWitness { .. }
+            | E::QuorumBadSignature { .. }
+            | E::ProgramRejected { .. }
+            | E::ProgramTrapped { .. }
+            | E::OutOfGas { .. }
+            | E::StackExhausted { .. }
+            | E::GasMismatch { .. }
+            | E::UnusedWitness { .. } => false,
+        }
+    }
+}
+
 /// A transaction could not be applied: either it is invalid (its fault), or the store failed
 /// (the node's fault). Callers MUST keep them apart; see [`StoreError`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
