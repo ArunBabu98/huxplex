@@ -25,6 +25,7 @@
 //! | a fresh block built by another | `WrongProposer` | the same |
 //! | a bad proof-of-lock | `Proposal(…)` | the same |
 //! | forged or future evidence | `Evidence(…)`, `OutsideWindow`, `NotMember` | `evidence_is_checked_by_its_signatures` |
+//! | evidence for a slot held, or against a validator at the cap (G7 D32) | `Duplicate`, `EnoughEvidence` | `d32_evidence_is_taken_once_for_a_slot`, `d32_evidence_against_one_validator_is_capped` |
 //! | causal-regression evidence: passes once, on its proposer's signature (G7 · S2) | `Duplicate`, `Evidence(PrePrepare(…))` | `a_causal_regression_passes_once_on_its_proposers_signature` |
 //!
 //! `WrongSuite` cannot be reached with today's registry: v1 has one `QuorumCert` suite, and a vote
@@ -34,8 +35,8 @@ mod common;
 
 use common::*;
 use hux_consensus::{
-    Checked, Core, EvidenceRefusal, Input, Memory, Output, Pipeline, ProposalRefusal, QcRefusal,
-    Refusal,
+    Checked, Core, EVIDENCE_CAP, EvidenceRefusal, Input, Memory, Output, Pipeline, ProposalRefusal,
+    QcRefusal, Refusal,
 };
 use hux_crypto::{
     context::Network,
@@ -636,6 +637,75 @@ fn evidence_is_checked_by_its_signatures() {
         refused(&mut p, H, against_stranger.encode()),
         Refusal::NotMember(ValidatorId([0xEE; 32]))
     );
+}
+
+/// Validator `i`'s double prevote at `(h, r)`, as evidence.
+fn double_prevote(i: usize, h: u64, r: u32, blocks: [BlockId; 2]) -> Evidence {
+    let [a, b] = blocks.map(|block| signed(i, h, r, PREVOTE, block));
+    Evidence::DoubleSign(DoubleSign::new(a, b).unwrap())
+}
+
+/// D32: one piece of evidence for a slot is enough, whichever two blocks it names, and it stays
+/// enough however far the height moves. Before, each new pair of blocks at one slot was verified
+/// and passed on, and every slot was verified again once the window had moved past it.
+#[test]
+fn d32_evidence_is_taken_once_for_a_slot() {
+    let mut p = pipeline();
+    let message = |blocks| ConsensusMessage::Evidence(double_prevote(3, H, 0, blocks)).encode();
+    assert!(p.check(H, &message([A, B])).is_ok());
+    for current in [H, H + 50] {
+        for blocks in [[A, B], [A, C], [B, NIL]] {
+            assert_eq!(
+                refused(&mut p, current, message(blocks)),
+                Refusal::Duplicate
+            );
+        }
+    }
+    // The same round's other phase is another slot.
+    let [a, b] = [A, B].map(|block| signed(3, H, 0, PRECOMMIT, block));
+    let other = Evidence::DoubleSign(DoubleSign::new(a, b).unwrap());
+    assert!(
+        p.check(H, &ConsensusMessage::Evidence(other).encode())
+            .is_ok()
+    );
+}
+
+/// D32: a validator can sign against itself at every slot there is, so evidence against one is
+/// taken [`EVIDENCE_CAP`] times and no more, however it came: from the network, found by the
+/// node, or held by its store. The refusal comes before any signature work, and another
+/// validator's count is its own.
+#[test]
+fn d32_evidence_against_one_validator_is_capped() {
+    let mut p = pipeline();
+    let message = |i, r| ConsensusMessage::Evidence(double_prevote(i, H, r, [A, B])).encode();
+    let cap = u32::try_from(EVIDENCE_CAP).unwrap();
+    // Half of them found by the node, half received.
+    for r in 0..cap / 2 {
+        assert!(p.hold_evidence(&double_prevote(3, H, r, [A, B])));
+        assert!(
+            !p.hold_evidence(&double_prevote(3, H, r, [A, C])),
+            "held already"
+        );
+        assert_eq!(refused(&mut p, H, message(3, r)), Refusal::Duplicate);
+    }
+    for r in cap / 2..cap {
+        assert!(p.check(H, &message(3, r)).is_ok(), "piece {r}");
+    }
+    let enough = Refusal::EnoughEvidence { offender: v(3) };
+    assert_eq!(refused(&mut p, H, message(3, cap)), enough);
+    assert!(!p.hold_evidence(&double_prevote(3, H, cap, [A, B])));
+    // A forged piece is refused the same way: its signatures were not looked at.
+    let mut forged = signed(3, H, cap, PREVOTE, A);
+    forged.sig = signed(3, H, cap, PREVOTE, NIL).sig;
+    let forged =
+        Evidence::DoubleSign(DoubleSign::new(forged, signed(3, H, cap, PREVOTE, B)).unwrap());
+    assert_eq!(
+        refused(&mut p, H, ConsensusMessage::Evidence(forged).encode()),
+        enough
+    );
+    // One held is still a duplicate, and validator 2's first piece is taken.
+    assert_eq!(refused(&mut p, H, message(3, 0)), Refusal::Duplicate);
+    assert!(p.check(H, &message(2, 0)).is_ok());
 }
 
 #[test]

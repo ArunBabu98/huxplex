@@ -15,8 +15,8 @@ mod common;
 
 use common::*;
 use hux_consensus::{
-    Core, CoreError, Ignored, Input, Output, QcRefusal, Step, VoteRequest, verify_proposal,
-    verify_qc,
+    Core, CoreError, EVIDENCE_CAP, Ignored, Input, Output, QcRefusal, Step, VoteRequest,
+    verify_proposal, verify_qc,
 };
 use hux_types::consensus::{Evidence, ValidatorId, VotePhase};
 
@@ -611,6 +611,122 @@ fn a_double_vote_is_reported_once_and_its_first_conflict_counted() {
     let out = feed(&mut core, [vote(3, H, 0, PREVOTE, NIL)]);
     assert!(out.contains(&ask(H, 0, PRECOMMIT, NIL)), "{out:?}");
     assert_eq!(core.step(), Step::Precommit);
+}
+
+/// D32: a voter that signs two ways at ever more rounds is reported [`EVIDENCE_CAP`] times in a
+/// height, not once for each, and its votes are still counted as D30 says.
+#[test]
+fn d32_one_voter_is_reported_a_bounded_number_of_times() {
+    let (mut core, _) = core(0, H);
+    let rounds = u32::try_from(EVIDENCE_CAP).unwrap() + 4;
+    let reported: Vec<bool> = (1..=rounds)
+        .map(|r| {
+            feed(
+                &mut core,
+                [vote(1, H, r, PREVOTE, A), vote(1, H, r, PREVOTE, B)],
+            )
+            .iter()
+            .any(|o| matches!(o, Output::Evidence(_)))
+        })
+        .collect();
+    let (within, past) = reported.split_at(EVIDENCE_CAP);
+    assert!(within.iter().all(|r| *r), "{reported:?}");
+    assert!(past.iter().all(|r| !r), "{reported:?}");
+    assert_eq!(
+        core.voters(rounds, PREVOTE),
+        vec![(v(1), A), (v(1), B)],
+        "both votes are kept past the cap"
+    );
+    // Another voter's count is its own.
+    let out = feed(
+        &mut core,
+        [vote(2, H, 0, PREVOTE, A), vote(2, H, 0, PREVOTE, B)],
+    );
+    assert!(matches!(out.as_slice(), [Output::Evidence(_)]), "{out:?}");
+}
+
+// ── A round is validated once it is reached (G7 D32) ───────────────────────────────────────────
+
+/// The blocks the core asked the ledger about among `outputs`.
+fn validated(outputs: &[Output]) -> Vec<hux_types::consensus::BlockId> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Validate(block) => Some(*block),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D32: one validator can propose at every round it leads, all at once. None of its blocks is
+/// fetched or executed while the core is below their rounds.
+#[test]
+fn d32_proposals_for_rounds_not_reached_are_not_validated() {
+    let (mut core, _) = core(0, H);
+    // Every fourth round has the same leader.
+    for (k, block) in [A, B, C, A, B].into_iter().enumerate() {
+        let round = 1 + 4 * u32::try_from(k).unwrap();
+        let out = feed(&mut core, [propose(H, round, block, None)]);
+        assert_eq!(validated(&out), vec![], "round {round}");
+        assert!(core.holds_proposal(block), "the newest is kept");
+        assert_eq!(core.round(), 0);
+    }
+    assert!(!core.holds_proposal(C), "round 9's was replaced");
+}
+
+/// D32: once the core gets to a round, by a timeout or by a skip, it asks about the proposals
+/// that were waiting there, each block once.
+#[test]
+fn d32_a_waiting_proposal_is_validated_when_its_round_is_reached() {
+    // By timeoutPrecommit, from round 0 to round 1.
+    let (mut first, _) = core(0, H);
+    assert_eq!(
+        validated(&feed(&mut first, [propose(H, 1, A, None)])),
+        vec![]
+    );
+    let out = feed(&mut first, [timeout(H, 0, Step::Precommit)]);
+    assert_eq!((first.round(), validated(&out)), (1, vec![A]));
+    let out = feed(&mut first, [verdict(A, true)]);
+    assert!(out.contains(&ask(H, 1, PREVOTE, A)), "{out:?}");
+
+    // By a skip to round 1, then to round 2, whose leader proposes two blocks: both are kept, as
+    // line 49 may decide either (D30), so both are asked about.
+    let (mut second, _) = core(0, H);
+    let out = feed(
+        &mut second,
+        [propose(H, 1, A, None), propose(H, 2, B, None)],
+    );
+    // f + 1 validators are ahead, the (f + 1)-th highest at round 1.
+    assert_eq!((second.round(), validated(&out)), (1, vec![A]));
+    let out = feed(
+        &mut second,
+        [
+            propose(H, 2, C, None),
+            propose(H, 2, B, Some(0)),
+            vote(leader(H, 1), H, 3, PREVOTE, NIL),
+        ],
+    );
+    assert_eq!(
+        (second.round(), validated(&out)),
+        (2, vec![B, C]),
+        "each once, the leader's first first"
+    );
+}
+
+/// D32 costs no decision: a whole round's messages that arrive while the core is below it move
+/// it there, and the block is then validated and decided.
+#[test]
+fn d32_a_round_decided_ahead_is_still_decided() {
+    let (mut core, _) = core(0, H);
+    let out = feed(&mut core, [propose(H, 1, A, None)]);
+    assert_eq!(validated(&out), vec![]);
+    let out = feed(&mut core, [1, 2, 3].map(|i| vote(i, H, 1, PRECOMMIT, A)));
+    assert_eq!((core.round(), validated(&out)), (1, vec![A]));
+    let out = feed(&mut core, [verdict(A, true)]);
+    assert!(
+        matches!(out.last(), Some(Output::Decide(d)) if (d.round, d.block_id) == (1, A)),
+        "{out:?}"
+    );
 }
 
 /// G6-T1's stall (D30): this node holds a two-faced voter's `nil` precommit first; another node

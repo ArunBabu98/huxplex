@@ -436,7 +436,8 @@ impl ConsensusStore {
     /// Keeps `evidence` under its offender's slot ([`Evidence::slot`]). Returns whether it is
     /// new: one piece per slot is kept, as the core reports one per slot. A double-sign's slot is
     /// keyed by its phase code and a causal regression's by a tag above every phase code, so the
-    /// rows kept before G7 keep their keys.
+    /// rows kept before G7 keep their keys. How many are kept against one validator is the
+    /// pipeline's to bound (`hux_consensus::EVIDENCE_CAP`, G7 D32), before this is called.
     pub fn save_evidence(&mut self, evidence: &Evidence) -> Result<bool, ConsensusStoreError> {
         let slot = evidence.slot();
         let key = (slot.height, slot.round, slot.tag, slot.offender.0);

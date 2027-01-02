@@ -16,7 +16,7 @@
 //! | S3 · proposals verified against the set: the leader, the proof-of-lock | [`qc`] |
 //! | S3 · the core: Algorithm 1 for one height, the lock derived from this validator's votes | [`machine`] |
 //! | S3 · every message of a height, tallied, with a bound on future rounds | `keeper` |
-//! | S3 · double-sign detection, once per slot | `evidence` |
+//! | S3 · double-sign detection, once per slot; the cap on evidence against one validator (G7 D32) | `evidence` |
 //! | S5 · the D10 message pipeline: bytes in, a verified message or a named refusal out | [`pipeline`] |
 //! | S5 · catch-up's checks on a batch of committed blocks | [`sync`] |
 //!
@@ -41,6 +41,7 @@ pub mod qc;
 pub mod set;
 pub mod sync;
 
+pub use evidence::EVIDENCE_CAP;
 pub use machine::{Core, CoreError, Decision, Ignored, Input, Output, Step, Timeout, VoteRequest};
 pub use pipeline::{Checked, Memory, Pipeline, Refusal};
 pub use qc::{

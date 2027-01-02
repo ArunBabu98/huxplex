@@ -43,6 +43,15 @@
 //! starts the next height with a new core: line 53's reset of the lock and `validValue` is that
 //! construction.
 //!
+//! # Only a round that is reached is validated (G7 D32)
+//!
+//! Having the ledger judge a proposal means fetching its body, executing it and keeping it. A
+//! faulty validator leads a round in every `n`, without end, and can propose in all of them at
+//! once. So a proposal above the current round is kept (the keeper's bound: one round for each
+//! voter) but the ledger is asked about it only once the core reaches its round, which takes
+//! honest validators to get to. Nothing is lost by waiting: a quorum at a higher round moves the
+//! core there first (line 55), and then the block is judged and, if it is decided, decided.
+//!
 //! # Deviations, each for liveness only (D22)
 //!
 //! - The proposer schedules `timeoutPropose` too (line 18 schedules it only for the others), so a
@@ -53,7 +62,10 @@
 //! None changes what is voted for, only when a round moves, so Algorithm 1's safety argument
 //! applies unchanged.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
 
 use hux_types::consensus::{BlockId, Evidence, QuorumCertificate, ValidatorId, Vote, VotePhase};
 
@@ -135,7 +147,8 @@ pub enum Output {
     /// [`Core::new`] at a restart (G7 D29).
     KeepValid(QuorumCertificate),
     /// Check this block against the parent state, fetching it first if need be, and answer
-    /// with [`Input::Verdict`].
+    /// with [`Input::Verdict`]. Asked once for each block, when the core holds a proposal of it
+    /// at a round it has reached (G7 D32).
     Validate(BlockId),
     /// Deliver this timeout back when its duration, the node's configuration, has passed.
     Schedule(Timeout),
@@ -344,16 +357,9 @@ impl Core {
         match input {
             Input::Proposal(proposal) => {
                 self.check_height(proposal.height())?;
-                let block_id = proposal.block_id();
                 let added = self.keeper.add_proposal(proposal);
                 self.dropped(&added, &mut out);
-                // Only a kept proposal needs the ledger's verdict, a leader's conflicting one
-                // included: line 49 may decide it (D30).
-                let kept = matches!(added, Added::New | Added::Conflict { counted: true, .. });
-                if kept && !self.verdicts.contains_key(&block_id) {
-                    self.verdicts.insert(block_id, None);
-                    out.push(Output::Validate(block_id));
-                }
+                self.ask_verdicts(&mut out);
                 Self::added(added, &mut out)?;
             }
             Input::Vote(vote) => {
@@ -563,6 +569,22 @@ impl Core {
         })
     }
 
+    /// Asks for the ledger's verdict on every kept proposal of a round the core has reached that
+    /// it has not asked about, in round order. Only a kept one needs it, a leader's conflicting
+    /// one included, as line 49 may decide it (D30); one above the current round waits until its
+    /// round is reached (G7 D32, the module documentation).
+    fn ask_verdicts(&mut self, out: &mut Vec<Output>) {
+        for (round, proposal) in self.keeper.proposals() {
+            if round > self.round {
+                break;
+            }
+            if let Entry::Vacant(unasked) = self.verdicts.entry(proposal.block_id()) {
+                unasked.insert(None);
+                out.push(Output::Validate(proposal.block_id()));
+            }
+        }
+    }
+
     /// Lines 11–21: StartRound.
     fn start_round(&mut self, round: u32, out: &mut Vec<Output>) {
         self.round = round;
@@ -590,6 +612,8 @@ impl Core {
         }
         // Line 18, for every validator, the proposer included (D22).
         out.push(Output::Schedule(self.timeout(Step::Propose)));
+        // This round's proposals, if they came before it was reached.
+        self.ask_verdicts(out);
     }
 
     /// Line 16: asks for the round's `PrePrepare`.
@@ -751,6 +775,14 @@ impl Core {
     /// its first. For a node's diagnosis: which voter a phase short of `2f + 1` lacks.
     pub fn voters(&self, round: u32, phase: VotePhase) -> Vec<(ValidatorId, BlockId)> {
         self.keeper.voters(round, phase)
+    }
+
+    /// Whether a proposal of `block_id` is kept, at any round: whether this core may still need
+    /// the block. For the node, to let go of what it knows of proposals the core let go (D32).
+    pub fn holds_proposal(&self, block_id: BlockId) -> bool {
+        self.keeper
+            .proposals()
+            .any(|(_, proposal)| proposal.block_id() == block_id)
     }
 
     /// The block of the leader's proposal at `round`, if kept, and the ledger's verdict on it

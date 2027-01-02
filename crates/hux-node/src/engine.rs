@@ -75,6 +75,9 @@
 //!   evidence is slashed again, in case a crash lost the mempool before its slash was included.
 //!   A full mempool never refuses it: a slash is held outside the caps and proposed before any
 //!   payment (G7 · S6, plan D17), so no flood of payments can hold it off.
+//! - **Enough is enough.** A validator can make new, valid evidence against itself without end, so
+//!   at most [`hux_consensus::EVIDENCE_CAP`] pieces against any one are kept, gossiped and passed
+//!   on, received and found together (G7 · S14, plan D32). One already burns its bond.
 //!
 //! # A signer that does not answer (G7 · S7, plan D18)
 //!
@@ -348,7 +351,7 @@ pub struct Status {
     pub certified: bool,
     /// Transactions in the mempool.
     pub mempool: usize,
-    /// Evidence kept.
+    /// Evidence kept: at most [`hux_consensus::EVIDENCE_CAP`] pieces against any one validator.
     pub evidence: usize,
     /// Invalid proposals recorded (D34).
     pub invalid_proposals: usize,
@@ -700,6 +703,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
         let kept = engine.store.evidence()?;
         engine.evidence = kept.len();
         for evidence in &kept {
+            // Counted against its offender's cap. A store from before the cap may hold more: all
+            // of it stays, and no more is taken (G7 D32).
+            engine.pipeline.hold_evidence(evidence);
             engine.slash(evidence)?;
         }
         engine.invalid_proposals = engine.store.invalid_proposals()?.len();
@@ -768,6 +774,13 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     /// The engine's timeouts, as configured.
     pub fn timeouts(&self) -> Timeouts {
         self.timeouts
+    }
+
+    /// How many proposed blocks of the current height this node remembers the proposal of, or
+    /// where to fetch: those its core keeps, so at most two for each round reached and two for
+    /// each voter's one round above (G7 D32). For diagnosis, and for the test of that bound.
+    pub fn known_proposals(&self) -> usize {
+        self.proposals.len().max(self.sources.len())
     }
 
     /// The evidence kept, in slot order.
@@ -949,6 +962,7 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
                     }
                     PipelineRefusal::Duplicate => {}
                     PipelineRefusal::OutsideWindow { .. } => {}
+                    PipelineRefusal::EnoughEvidence { .. } => {}
                     PipelineRefusal::Ahead { voter, .. } => self.saw_ahead(now, voter, relay),
                     PipelineRefusal::Undecodable(_) => self.penalize(author, Offence::Malformed),
                     _ => self.penalize(author, Offence::InvalidSignature),
@@ -1333,12 +1347,10 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         }
         let memory = Pipeline::memory(&checked);
+        let mut proposed = None;
         let input = match checked {
             Checked::Proposal { proposal, header } => {
-                self.learn_sources(relay, &header);
-                self.proposals
-                    .entry(header.id())
-                    .or_insert_with(|| (proposal.vote().clone(), header));
+                proposed = Some((proposal.vote().clone(), header));
                 Input::Proposal(proposal)
             }
             Checked::Vote(vote) => {
@@ -1352,7 +1364,18 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             return Ok(());
         };
         match core.handle(input) {
-            Ok(outputs) => self.run(now, outputs),
+            Ok(outputs) => {
+                // Learnt before the outputs run: they may ask for the body. And only from a
+                // proposal the core kept, so a leader signing ever more of them leaves nothing
+                // here (G7 D32).
+                if let Some((pre_prepare, header)) = proposed {
+                    self.learn_sources(relay, &header);
+                    self.proposals
+                        .entry(header.id())
+                        .or_insert((pre_prepare, header));
+                }
+                self.run(now, outputs)
+            }
             // Dropped by the keeper's bound: forgotten, so its voter's next re-broadcast is
             // checked again and counted once its round is kept (D38).
             Err(Ignored::Stale) => {
@@ -1558,10 +1581,16 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
             }
             Output::Evidence(evidence) => self.keep_evidence(evidence)?,
             // Kept, then let go by the keeper's bound: forgotten, so the voter's re-broadcast is
-            // checked again and counted once its round is reached (D41).
+            // checked again and counted once its round is reached (D41). What this node knows of a
+            // proposal let go goes with it, or a leader proposing at ever higher rounds would
+            // leave a header and a signature here for each (G7 D32).
             Output::Dropped(memories) => {
                 for memory in memories {
                     self.pipeline.forget(memory);
+                }
+                if let Some(core) = &self.core {
+                    self.proposals.retain(|id, _| core.holds_proposal(*id));
+                    self.sources.retain(|id, _| core.holds_proposal(*id));
                 }
             }
         }
@@ -1707,8 +1736,9 @@ impl<S: StateStore, V: VoteSigner> Engine<S, V> {
     }
 
     /// Keeps `evidence` this node found, and if it is new, gossips it and slashes its offender.
+    /// Once enough is held against the offender, nothing is done with more (G7 D32).
     fn keep_evidence(&mut self, evidence: Evidence) -> Result<(), EngineError> {
-        if self.store.save_evidence(&evidence)? {
+        if self.pipeline.hold_evidence(&evidence) && self.store.save_evidence(&evidence)? {
             self.evidence += 1;
             self.slash(&evidence)?;
             let bytes = ConsensusMessage::Evidence(evidence).encode();
@@ -2080,6 +2110,7 @@ pub fn refusal_kind(refusal: &PipelineRefusal) -> &'static str {
         PipelineRefusal::WrongProposer { .. } => "wrong_proposer",
         PipelineRefusal::Proposal(_) => "proposal",
         PipelineRefusal::Evidence(_) => "evidence",
+        PipelineRefusal::EnoughEvidence { .. } => "enough_evidence",
     }
 }
 

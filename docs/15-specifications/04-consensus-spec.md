@@ -206,8 +206,14 @@ G6-T4 tests them one by one:
   until then, so nothing is computed from it that could overflow.
 - A `PrePrepare` travels only inside an envelope (`LoneProposal`).
 - Evidence is checked by its signatures (§4.3), at any height up to `current + 1`
-  (`Evidence`); above it, it is `OutsideWindow`, unverified, and starts nothing. Its duplicate slot is `(height, round, tag, offender)`, where a double-sign's
-  tag is its phase and a causal regression's is `0x82`, so the two never shadow each other.
+  (`Evidence`); above it, it is `OutsideWindow`, unverified, and starts nothing. Its duplicate
+  slot is `(height, round, tag, offender)`, where a double-sign's tag is its phase and a causal
+  regression's is `0x82`, so the two never shadow each other. The slot alone counts: a second
+  piece for it is a `Duplicate` whichever two blocks it names, and stays one however far the
+  height moves (G7 D32).
+- At most **16** pieces of evidence (`EVIDENCE_CAP`) are taken against one validator; one more is
+  refused as `EnoughEvidence`, before any signature work, and costs nobody anything, since its
+  sender may hold less (G7 D32, §10).
 - Penalties cost the gossip envelope's author, never a relay; duplicates and window misses
   cost nothing (D26).
 - The duplicate memory forgets heights below `current − 1` and empties itself at 100,000
@@ -278,6 +284,11 @@ back as an input, as anyone's would.
 - **The valid value (lines 42–43).** The newest block a quorum prevoted in the validator's current
   round, with that `Prepare` QC. Both MUST be durable **before** the `Commit` vote that locks the
   block is signed (G7 D29): a lock whose proof is lost can hold the height for good (§5.3).
+- **A round is validated once it is reached** (G7 D32). The core keeps a proposal above its
+  current round (§5.4) but asks the ledger about it (`Validate`) only when it gets there. One
+  validator leads a round in every `n`, without end, and can propose in all of them at once; a
+  body fetched, executed and kept for each would cost every node without bound. No decision waits
+  on it: a quorum at a higher round moves the core there first (line 55).
 - **Re-proposal (line 15).** A leader with a `validValue` re-proposes it with its round as `vr`
   and the `Prepare` QC for it as proof; otherwise it asks the node for a value (`GetValue`). A
   re-proposed block keeps its header, so its `proposer` may be an earlier round's leader.
@@ -316,7 +327,10 @@ store and re-broadcasts the **same** envelope (§9.5; G6-T3).
   cannot fill memory with future rounds. A vote dropped by this bound, and the messages of a
   voter's lower future round replaced by its higher one, are forgotten by the pipeline, so the
   voter's re-broadcast is counted once the round is reached (D38, D41, §4.1).
-- A voter's two different votes at one slot are reported once as `Evidence::DoubleSign`.
+- A voter's two different votes at one slot are reported once as `Evidence::DoubleSign`, and one
+  voter at most `EVIDENCE_CAP` times in a height (G7 D32).
+- What the node remembers of a proposal beside the core (its `PrePrepare`, its header, whom to ask
+  for the body) is kept only while the core keeps the proposal (G7 D32).
 
 ## 6. Timing
 
@@ -638,6 +652,15 @@ totals, rendered as OpenMetrics text (`Validator::metrics`).
 
 The signer's guard (§8) prevents double-signing before the fact; evidence is the record after
 it, and from G7 the penalty.
+
+**How much evidence is kept** (G7 D32). A faulty validator can sign two blocks at every round of
+every height there has been, and each pair is valid evidence against it. So a node keeps, gossips
+and forwards at most `EVIDENCE_CAP` = 16 pieces against any one validator, over the life of its
+consensus store, received and found together. One piece burns the whole bond, so more would change
+nothing; the rest are a record of what else it did, and a spare if a slash is lost. Nodes may hold
+different sixteen: each convicts alike, and every slash of one bond claims the same nullifier. The
+cap is node policy, not a rule about blocks: a slash is valid whatever a node holds. It is to be
+revisited if a validator can ever bond again.
 
 **The slash** (G7 · S4; [ADR-0027](../adr/0027-g7-economy-and-devnet-foundations.md) §3). A
 chain may bond each validator at genesis: one bond of HUX under the stake logic

@@ -372,6 +372,15 @@ Plan: [`docs/18-implementation-plan/09-g7-devnet.md`](docs/18-implementation-pla
   quorum for anything. Such a copy now gives no verdict: it is dropped, its sender is penalised and
   not asked again, and another source is asked at once. It is no longer recorded as the leader's
   invalid proposal. New: `InvalidBlock::holds_for_every_copy`, `InvalidTx::holds_for_every_copy`.
+- **One validator could fill every node's disk and memory** (G7 · S14, D32, found by the
+  self-review), at the price of its own signatures. Each pair of votes it signed at any past slot
+  was new evidence, written to disk for good and passed on by every node; now a node keeps and
+  forwards at most 16 pieces against one validator (`EVIDENCE_CAP`), and refuses more before
+  checking a signature (`Refusal::EnoughEvidence`). And each proposal it signed for a round far
+  ahead had its block fetched, executed and held in memory; now a block is validated only when the
+  node reaches its round, and a node remembers only the proposals its core keeps. New:
+  `Pipeline::hold_evidence`, `Core::holds_proposal`, `Engine::known_proposals`. The simulated
+  chain's pin (`sim_replay_v1.txt`) moved with the time a block is asked about.
 
 #### Changed
 - **Each store's page cache is capped** (G7 · S13, D27): 64 MiB for the ledger, 16 MiB for the

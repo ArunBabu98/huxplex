@@ -35,6 +35,8 @@
 //! | What | Test |
 //! |---|---|
 //! | the engine's authority is its validator set: the chain it names, its members, evidence verified under their keys | `the_set_authority_names_the_chain_and_verifies_evidence_under_the_set` |
+//! | evidence against one validator is kept and passed on up to a cap, found and received together, across a restart (G7 D32) | `d32_evidence_against_one_validator_is_kept_and_forwarded_up_to_a_cap` |
+//! | a proposal for a round not reached costs no fetch, no execution and no record, and only kept proposals are remembered (G7 D32) | `d32_proposals_for_rounds_not_reached_cost_no_body` |
 //! | **G7-E2**, deterministically: a double vote becomes a slash at once; it is gossiped, committed once, burns the offender's bond on every ledger and no honest one; later evidence against it is kept but slashes nothing; every meter reports the one slash, at its height and in `hux_slashes_total` (G7 · S9) | `g7_e2_a_double_vote_on_a_bonded_chain_burns_the_bond_once` |
 //! | on an unbonded chain evidence is kept and published as before, and nothing slashed | `evidence_on_an_unbonded_chain_slashes_nothing` |
 //! | **G7-E3**: a block the ledger refuses for its causal stamp becomes evidence against its proposer, from the `PrePrepare`, its header and the tip's header, and a slash of its bond | `g7_e3_a_causal_regression_is_convicted_from_headers_and_slashed` |
@@ -66,7 +68,7 @@ mod common;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{Chain, Damage, Harness, NET, TempDir, agree, memory_ledger, params, payment};
-use hux_consensus::verify_qc;
+use hux_consensus::{EVIDENCE_CAP, verify_qc};
 use hux_crypto::suite::{AlgoSuite, SigRole, SuiteVersion};
 use hux_network::{node::Propagation, peer::PeerId, peers::Offence};
 use hux_node::{ConsensusStore, Effect, Engine, Now, Refusal, authority::SetAuthority};
@@ -1676,6 +1678,167 @@ fn a_double_vote_is_kept_and_published_as_evidence() {
     assert_eq!(published[0].offender(), chain.keys[v].id);
     assert_eq!(verdict.engine.evidence().unwrap(), published, "and kept");
     assert_eq!(verdict.engine.status().evidence, 1);
+}
+
+/// `v`'s double prevote at `(1, round)`, as evidence, in bytes.
+fn double_prevote(chain: &Chain, v: usize, round: u32) -> Vec<u8> {
+    let vote = |block| {
+        let bytes = vote_bytes(chain, v, 1, round, VotePhase::Prepare, block);
+        match ConsensusMessage::decode(&bytes) {
+            Ok(ConsensusMessage::Vote(vote)) => vote,
+            other => panic!("not a vote: {other:?}"),
+        }
+    };
+    let double = DoubleSign::new(vote(BlockId([5; 32])), vote(BlockId([6; 32]))).unwrap();
+    ConsensusMessage::Evidence(Evidence::DoubleSign(double)).encode()
+}
+
+/// D32: a validator can make a new, valid piece of evidence against itself at every slot there
+/// is, and before the cap every node wrote each to disk for good and passed it on. Now each keeps
+/// and passes on [`EVIDENCE_CAP`] against one validator, received and found together, across a
+/// restart. More is refused at nobody's cost: whoever sent it may hold less.
+#[test]
+fn d32_evidence_against_one_validator_is_kept_and_forwarded_up_to_a_cap() {
+    let chain = Arc::new(Chain::new(4, "devnet-g7-d32"));
+    let (me, v, other, relay) = (0, 1, 2, chain.keys[3].peer);
+    let dir = TempDir::new("d32");
+    let path = dir.path().join("consensus.redb");
+    let open = || {
+        Engine::open(
+            chain.config(me, common::FAST),
+            memory_ledger(),
+            chain.signer(me, dir.path()),
+            ConsensusStore::open(&path, NET, chain.set.spec_id()).unwrap(),
+            NOW,
+        )
+        .unwrap()
+    };
+    let cap = u32::try_from(EVIDENCE_CAP).unwrap();
+
+    let mut engine = open();
+    engine.take_effects();
+    // All but one received; the slot each is for is free to its offender.
+    for round in 1..cap {
+        let bytes = double_prevote(&chain, v, round);
+        let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        assert_eq!(judged, Propagation::Forward, "piece {round}");
+    }
+    drop(engine);
+
+    // After a restart the count goes on from the store. The last one is found here, from two
+    // votes, and published; the next is found too, and nothing is done with it.
+    let mut engine = open();
+    engine.take_effects();
+    for (round, published) in [(0, 1), (cap, 0)] {
+        for block in [BlockId([5; 32]), BlockId([6; 32])] {
+            let bytes = vote_bytes(&chain, v, 1, round, VotePhase::Prepare, block);
+            engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        }
+        let evidence = engine
+            .take_effects()
+            .iter()
+            .filter(|e| {
+                matches!(e, Effect::PublishConsensus(bytes)
+                    if matches!(ConsensusMessage::decode(bytes), Ok(ConsensusMessage::Evidence(_))))
+            })
+            .count();
+        assert_eq!(evidence, published, "round {round}");
+        assert_eq!(engine.status().evidence, EVIDENCE_CAP);
+    }
+    // Received past the cap: withheld, counted by name, and no one pays.
+    for round in cap + 1..cap + 4 {
+        let bytes = double_prevote(&chain, v, round);
+        let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+        assert_eq!(judged, Propagation::Withhold);
+    }
+    assert_eq!(engine.status().refused_by.get("enough_evidence"), Some(&3));
+    assert!(engine.take_effects().is_empty());
+    assert_eq!(engine.evidence().unwrap().len(), EVIDENCE_CAP);
+
+    // Another validator's count is its own.
+    let bytes = double_prevote(&chain, other, 1);
+    let judged = engine.on_consensus(NOW, relay, relay, &bytes).unwrap();
+    assert_eq!(judged, Propagation::Forward);
+    assert_eq!(engine.evidence().unwrap().len(), EVIDENCE_CAP + 1);
+}
+
+/// D32: a validator can propose at once in every round it leads, and two ways or more in each.
+/// What that leaves at a node is bounded: no body of a round not reached is fetched, executed or
+/// recorded, and only the proposals the core keeps are remembered. Once the round is reached,
+/// the body is fetched from who relayed it.
+#[test]
+fn d32_proposals_for_rounds_not_reached_cost_no_body() {
+    let mut verdict = Verdict::new();
+    let chain = verdict.chain.clone();
+    let good = verdict.block(verdict.genesis_certificate(3));
+    let relay = chain.keys[(verdict.leader + 2) % 4].peer;
+    // Each a block of its own, by its timestamp, and one the ledger would refuse.
+    let send = |verdict: &mut Verdict, round: u32, k: u64| {
+        let mut block = good.clone();
+        block.header.timestamp += k;
+        block.header.state_root = [0xEE; 32];
+        let keys = &chain.keys[verdict.leader];
+        let pre_prepare = Vote::sign(
+            &keys.vote_key(0),
+            qc_suite(),
+            NET,
+            1,
+            round,
+            VotePhase::PrePrepare,
+            block.id(),
+            keys.id,
+        )
+        .unwrap();
+        let envelope = ProposalEnvelope::new(pre_prepare, None, None, block.header.clone());
+        let bytes = ConsensusMessage::Proposal(envelope.unwrap()).encode();
+        verdict
+            .engine
+            .on_consensus(NOW, relay, relay, &bytes)
+            .unwrap();
+        block.id()
+    };
+    // Every fourth round has one leader. Twenty rounds, two blocks in each.
+    let mut last = Vec::new();
+    for k in 1..=20 {
+        let round = 4 * u32::try_from(k).unwrap();
+        last = vec![
+            send(&mut verdict, round, 2 * k),
+            send(&mut verdict, round, 2 * k + 1),
+        ];
+    }
+    assert_eq!(fetches(&verdict.engine.take_effects()), vec![]);
+    assert_eq!(verdict.engine.known_proposals(), 2, "the newest round's");
+    assert!(verdict.engine.invalid_proposals().unwrap().is_empty());
+
+    // In the round the node is in, the leader's first two are kept, and only those are fetched.
+    let mut now = Vec::new();
+    for k in 100..105 {
+        now.push(send(&mut verdict, 0, k));
+    }
+    let asked: Vec<BlockId> = fetches(&verdict.engine.take_effects())
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect();
+    assert_eq!(asked, now[..2]);
+    assert_eq!(verdict.engine.known_proposals(), 4);
+
+    // A second validator at round 80 takes the node there: now both of its blocks are fetched.
+    let voter = (verdict.leader + 3) % 4;
+    let bytes = vote_bytes(&chain, voter, 1, 80, VotePhase::Prepare, BlockId::NIL);
+    let peer = chain.keys[voter].peer;
+    verdict
+        .engine
+        .on_consensus(NOW, peer, peer, &bytes)
+        .unwrap();
+    assert_eq!(verdict.engine.status().round, Some(80));
+    let builder = chain.keys[verdict.leader].peer;
+    assert_eq!(
+        fetches(&verdict.engine.take_effects()),
+        vec![
+            (last[0], vec![relay, builder]),
+            (last[1], vec![relay, builder])
+        ]
+    );
 }
 
 // ─── Slashing (G7 · S4) ──────────────────────────────────────────────────────────────────────

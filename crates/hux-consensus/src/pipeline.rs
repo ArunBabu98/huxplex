@@ -22,6 +22,16 @@
 //! signatures, at any height up to `current + 1` ([`Refusal::Evidence`]); above it, it is
 //! [`Refusal::OutsideWindow`], unverified.
 //!
+//! # Evidence already held
+//!
+//! Evidence is wanted once for each slot, and at most [`EVIDENCE_CAP`](crate::EVIDENCE_CAP) times
+//! against one validator (G7 · S14, D32). A second piece for a slot is a [`Refusal::Duplicate`]
+//! whichever two blocks it names, and one more against a validator at the cap is
+//! [`Refusal::EnoughEvidence`]; both before any signature work. Unlike other messages, held slots
+//! are not forgotten as the height moves: evidence about a past height can come at any time. The
+//! node gives the pipeline what its store holds, at start, and what it finds itself
+//! ([`Pipeline::hold_evidence`]), so one count covers every way evidence reaches the store.
+//!
 //! # Above the window
 //!
 //! A vote or proposal above the window is no use to the core, but it is how a node learns that it
@@ -58,12 +68,13 @@ use std::{collections::BTreeSet, sync::Arc};
 use hux_types::{
     codec::{Codec, CodecError},
     consensus::{
-        BlockHeader, BlockId, ConsensusMessage, Evidence, ProposalEnvelope, ValidatorId, Vote,
-        VotePhase,
+        BlockHeader, BlockId, ConsensusMessage, Evidence, EvidenceSlot, ProposalEnvelope,
+        ValidatorId, Vote, VotePhase,
     },
 };
 
 use crate::{
+    evidence::{Docket, Need},
     qc::{
         EvidenceRefusal, ProposalRefusal, VerifiedEvidence, VerifiedProposal, VerifiedVote,
         VoteRefusal, verify_evidence, verify_proposal, verify_vote,
@@ -115,6 +126,10 @@ pub enum Refusal {
     Proposal(ProposalRefusal),
     #[error("the evidence: {0}")]
     Evidence(EvidenceRefusal),
+    /// As much evidence against `offender` is held as is wanted ([`crate::EVIDENCE_CAP`]).
+    /// Nothing was verified, and it is no fault of whoever sent it: another node may hold less.
+    #[error("enough evidence against {offender:?} is held")]
+    EnoughEvidence { offender: ValidatorId },
 }
 
 /// A message that passed every step, ready for the core (or, for evidence, for the node's store).
@@ -146,45 +161,12 @@ enum Seen {
         block: BlockId,
         valid_round: Option<u32>,
     },
-    Evidence {
-        height: u64,
-        round: u32,
-        /// The slot's tag ([`hux_types::consensus::EvidenceSlot::tag`]): a double-sign's phase,
-        /// or the causal-regression tag.
-        tag: u8,
-        offender: ValidatorId,
-        /// A double-sign's two blocks; a causal regression's block and its parent.
-        blocks: (BlockId, BlockId),
-    },
 }
 
 impl Seen {
     fn height(&self) -> u64 {
         match self {
-            Seen::Vote { height, .. }
-            | Seen::Proposal { height, .. }
-            | Seen::Evidence { height, .. } => *height,
-        }
-    }
-
-    fn evidence(evidence: &Evidence) -> Self {
-        let slot = evidence.slot();
-        let blocks = match evidence {
-            Evidence::DoubleSign(double) => {
-                let (a, b) = double.votes();
-                (a.block_id, b.block_id)
-            }
-            Evidence::CausalRegression(regression) => (
-                regression.pre_prepare().block_id,
-                regression.header().parent,
-            ),
-        };
-        Seen::Evidence {
-            height: slot.height,
-            round: slot.round,
-            tag: slot.tag,
-            offender: slot.offender,
-            blocks,
+            Seen::Vote { height, .. } | Seen::Proposal { height, .. } => *height,
         }
     }
 
@@ -203,22 +185,30 @@ impl Seen {
 /// [`Pipeline::forget`] when the message was not kept downstream (D38), or was kept and later
 /// let go (D41, [`crate::Output::Dropped`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Memory(Seen);
+pub struct Memory(Remembered);
+
+/// Where a message is remembered: with the messages of its height, or, for evidence, by its slot
+/// for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remembered {
+    Message(Seen),
+    Evidence(EvidenceSlot),
+}
 
 impl Memory {
     /// What [`Pipeline::check`] remembered of this prevote or precommit.
     pub(crate) fn of_vote(vote: &VerifiedVote) -> Self {
-        Memory(Seen::vote(vote.vote()))
+        Memory(Remembered::Message(Seen::vote(vote.vote())))
     }
 
     /// What [`Pipeline::check`] remembered of this proposal.
     pub(crate) fn of_proposal(proposal: &VerifiedProposal) -> Self {
-        Memory(Seen::Proposal {
+        Memory(Remembered::Message(Seen::Proposal {
             height: proposal.height(),
             round: proposal.round(),
             block: proposal.block_id(),
             valid_round: proposal.valid_round(),
-        })
+        }))
     }
 }
 
@@ -227,6 +217,8 @@ impl Memory {
 pub struct Pipeline {
     set: Arc<ValidatorSet>,
     seen: BTreeSet<Seen>,
+    /// The evidence held (D32).
+    evidence: Docket,
 }
 
 impl Pipeline {
@@ -234,6 +226,7 @@ impl Pipeline {
         Pipeline {
             set,
             seen: BTreeSet::new(),
+            evidence: Docket::default(),
         }
     }
 
@@ -259,9 +252,9 @@ impl Pipeline {
                 (seen, self.proposal(current, envelope)?)
             }
             ConsensusMessage::Evidence(evidence) => {
-                let seen = Seen::evidence(&evidence);
-                self.fresh(&seen)?;
-                (seen, Checked::Evidence(self.evidence(current, evidence)?))
+                let checked = self.evidence(current, evidence)?;
+                self.evidence.hold(checked.evidence().slot());
+                return Ok(Checked::Evidence(checked));
             }
         };
         if self.seen.len() >= SEEN_CAP {
@@ -276,14 +269,26 @@ impl Pipeline {
         match message {
             Checked::Vote(vote) => Memory::of_vote(vote),
             Checked::Proposal { proposal, .. } => Memory::of_proposal(proposal),
-            Checked::Evidence(evidence) => Memory(Seen::evidence(evidence.evidence())),
+            Checked::Evidence(evidence) => Memory(Remembered::Evidence(evidence.evidence().slot())),
         }
     }
 
     /// Forgets a message it let through, so a later copy is checked again instead of refused as
     /// a duplicate: for a message the node did not keep (D38), or kept and then let go (D41).
     pub fn forget(&mut self, memory: Memory) {
-        self.seen.remove(&memory.0);
+        match memory.0 {
+            Remembered::Message(seen) => {
+                self.seen.remove(&seen);
+            }
+            Remembered::Evidence(slot) => self.evidence.forget(&slot),
+        }
+    }
+
+    /// Counts evidence that did not come through [`Self::check`]: what the node's store holds,
+    /// when it starts, and what the node found itself. Returns whether it is wanted, so to be
+    /// kept and passed on: not if its slot is held, or enough against its offender is (D32).
+    pub fn hold_evidence(&mut self, evidence: &Evidence) -> bool {
+        self.evidence.hold(evidence.slot())
     }
 
     /// Forgets messages below `height`: the window has moved past them.
@@ -381,6 +386,12 @@ impl Pipeline {
                 height: evidence.height(),
                 current,
             });
+        }
+        // Before the signatures: what is not wanted costs no more than its decode.
+        match self.evidence.need(&evidence.slot()) {
+            Need::Wanted => {}
+            Need::Held => return Err(Refusal::Duplicate),
+            Need::Enough => return Err(Refusal::EnoughEvidence { offender }),
         }
         verify_evidence(&self.set, evidence).map_err(Refusal::Evidence)
     }
